@@ -1,6 +1,7 @@
 // Storage contract for the zhixu registry: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, and VisibilityPolicyRecord.
 
 import type {
+  ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
@@ -29,6 +30,9 @@ export interface ZhixuRegistryStore {
   ): Promise<SupplierKybAttestationRecord>;
   listSupplierKybAttestations(
     query: ListSupplierKybAttestationsQuery
+  ): Promise<readonly SupplierKybAttestationRecord[]>;
+  listLatestSupplierKybAttestations(
+    query: ListLatestSupplierKybAttestationsQuery
   ): Promise<readonly SupplierKybAttestationRecord[]>;
   registerVisibilityPolicy(input: SignedVisibilityPolicyRecordInput): Promise<VisibilityPolicyRecord>;
   getLatestVisibilityPolicy(key: VisibilityPolicyLookupKey): Promise<VisibilityPolicyRecord | undefined>;

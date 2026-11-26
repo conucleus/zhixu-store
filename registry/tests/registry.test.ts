@@ -14,6 +14,7 @@ import {
   RegistryValidationError,
   REGISTRY_MAX_LIST_ITEMS,
   REGISTRY_MAX_QUERY_LIMIT,
+  REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS,
   REGISTRY_MAX_QUERY_SIDS,
   REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
@@ -39,6 +40,7 @@ const fixedNow = new Date("2026-10-26T12:00:00.000Z");
 const chainId = 31337;
 const alice = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const bob = privateKeyToAccount(`0x${"22".repeat(32)}`);
+const carol = privateKeyToAccount(`0x${"33".repeat(32)}`);
 
 let admin: Client;
 let pool: Pool;
@@ -550,6 +552,166 @@ describe("supplier kyb attestations", () => {
           error instanceof RegistryValidationError && error.code === "registry_input_invalid"
       );
     }
+  });
+
+  it("filters by registrarAccounts to block lower-address eclipse spam and rejects invalid registrarAccounts queries", async () => {
+    const sid = randomPlanId();
+    const [attacker, authRegistrarA, authRegistrarB] = [alice, bob, carol].sort((left, right) =>
+      left.address.toLowerCase().localeCompare(right.address.toLowerCase())
+    );
+    assert.ok(attacker && authRegistrarA && authRegistrarB);
+
+    for (let version = 1; version <= 6; version += 1) {
+      const spamFields = supplierKybFields({
+        sid,
+        version,
+        status: "attested",
+        registrarName: `Spam ${version}`,
+        registrarAccount: attacker.address.toLowerCase()
+      });
+      await store.registerSupplierKybAttestation({
+        ...spamFields,
+        signature: await signSupplierKyb(spamFields, attacker)
+      });
+    }
+
+    const authAV1Fields = supplierKybFields({
+      sid,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-02-01T00:00:00.000Z",
+      registrarAccount: authRegistrarA.address.toLowerCase()
+    });
+    const authAV2Fields = supplierKybFields({
+      sid,
+      version: 2,
+      status: "revoked",
+      attestedAt: "2026-05-01T00:00:00.000Z",
+      registrarAccount: authRegistrarA.address.toLowerCase()
+    });
+    const authBV1Fields = supplierKybFields({
+      sid,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-03-01T00:00:00.000Z",
+      registrarAccount: authRegistrarB.address.toLowerCase()
+    });
+
+    const authAV1 = await store.registerSupplierKybAttestation({
+      ...authAV1Fields,
+      signature: await signSupplierKyb(authAV1Fields, authRegistrarA)
+    });
+    const authAV2 = await store.registerSupplierKybAttestation({
+      ...authAV2Fields,
+      signature: await signSupplierKyb(authAV2Fields, authRegistrarA)
+    });
+    const authBV1 = await store.registerSupplierKybAttestation({
+      ...authBV1Fields,
+      signature: await signSupplierKyb(authBV1Fields, authRegistrarB)
+    });
+
+    const unfiltered = await store.listSupplierKybAttestations({ chainId, sid, limit: 5 });
+    assert.equal(unfiltered.length, 5);
+    assert.ok(unfiltered.every((row) => row.registrarAccount === attacker.address.toLowerCase()));
+
+    const filtered = await store.listSupplierKybAttestations({
+      chainId,
+      sid,
+      registrarAccounts: [authRegistrarB.address, authRegistrarA.address],
+      limit: 5
+    });
+    assert.deepEqual(filtered, [authAV1, authAV2, authBV1]);
+
+    const latestFiltered = await store.listLatestSupplierKybAttestations({
+      chainId,
+      sid,
+      registrarAccounts: [authRegistrarB.address, authRegistrarA.address],
+      limit: 5
+    });
+    assert.deepEqual(latestFiltered, [authAV2, authBV1]);
+
+    assert.deepEqual(
+      await store.listSupplierKybAttestations({ chainId, sid, registrarAccounts: [] }),
+      []
+    );
+
+    const tooManyRegistrars = Array.from(
+      { length: REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS + 1 },
+      () => alice.address
+    );
+    await assert.rejects(
+      store.listSupplierKybAttestations({ chainId, sid, registrarAccounts: tooManyRegistrars }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+    await assert.rejects(
+      store.listSupplierKybAttestations({ chainId, sid, registrarAccounts: ["not-an-address"] }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+  });
+
+  it("returns the latest revoked version per (sid, registrarAccount) even when history exceeds default LIMIT 500", async () => {
+    const sid = randomPlanId();
+    const totalVersions = 505;
+    let v504: Awaited<ReturnType<typeof store.registerSupplierKybAttestation>> | undefined;
+    let v505: Awaited<ReturnType<typeof store.registerSupplierKybAttestation>> | undefined;
+
+    for (let version = 1; version <= totalVersions; version += 1) {
+      const isRevoked = version === totalVersions;
+      const fields = supplierKybFields({
+        sid,
+        version,
+        status: isRevoked ? "revoked" : "attested",
+        attestedAt: isRevoked ? "2026-06-01T00:00:00.000Z" : "2026-01-01T00:00:00.000Z",
+        registrarAccount: alice.address.toLowerCase()
+      });
+      const record = await store.registerSupplierKybAttestation({
+        ...fields,
+        signature: await signSupplierKyb(fields, alice)
+      });
+      if (version === 504) {
+        v504 = record;
+      } else if (version === totalVersions) {
+        v505 = record;
+      }
+    }
+    assert.ok(v504 && v505);
+
+    const defaultHistory = await store.listSupplierKybAttestations({
+      chainId,
+      sid,
+      registrarAccounts: [alice.address]
+    });
+    assert.equal(defaultHistory.length, 500);
+    assert.equal(defaultHistory[defaultHistory.length - 1]?.version, 500);
+
+    assert.deepEqual(
+      await store.listSupplierKybAttestations({
+        chainId,
+        sid,
+        registrarAccounts: [alice.address],
+        latestPerPair: true
+      }),
+      [v505]
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierKybAttestations({
+        chainId,
+        sid,
+        registrarAccounts: [alice.address]
+      }),
+      [v505]
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierKybAttestations({
+        chainId,
+        sid,
+        registrarAccounts: [alice.address],
+        asOf: "2026-03-01T00:00:00.000Z"
+      }),
+      [v504]
+    );
   });
 });
 

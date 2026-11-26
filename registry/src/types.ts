@@ -148,9 +148,16 @@ export interface ListSupplierKybAttestationsQuery {
   readonly sid?: string;
   readonly sids?: readonly string[];
   readonly registrarAccount?: string;
+  readonly registrarAccounts?: readonly string[];
   readonly asOf?: string;
+  readonly latestPerPair?: boolean;
   readonly limit?: number;
 }
+
+export type ListLatestSupplierKybAttestationsQuery = Omit<
+  ListSupplierKybAttestationsQuery,
+  "latestPerPair"
+>;
 
 export interface VisibilityPolicyLookupKey {
   readonly chainId: number;

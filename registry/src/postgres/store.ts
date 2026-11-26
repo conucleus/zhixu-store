@@ -17,6 +17,7 @@ import {
 import { RegistryEntryConflictError, RegistryStorageError } from "../errors.js";
 import type { ZhixuRegistryStore } from "../store.js";
 import type {
+  ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
@@ -443,6 +444,22 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   async listSupplierKybAttestations(
     query: ListSupplierKybAttestationsQuery
   ): Promise<readonly SupplierKybAttestationRecord[]> {
+    return this.#listSupplierKybAttestations("listSupplierKybAttestations", query);
+  }
+
+  async listLatestSupplierKybAttestations(
+    query: ListLatestSupplierKybAttestationsQuery
+  ): Promise<readonly SupplierKybAttestationRecord[]> {
+    return this.#listSupplierKybAttestations("listLatestSupplierKybAttestations", {
+      ...query,
+      latestPerPair: true
+    });
+  }
+
+  async #listSupplierKybAttestations(
+    operation: string,
+    query: ListSupplierKybAttestationsQuery
+  ): Promise<readonly SupplierKybAttestationRecord[]> {
     const normalized = normalizeListSupplierKybAttestationsQuery(query);
     const params: unknown[] = [normalized.chainId];
     const conditions = ["chain_id = $1"];
@@ -458,20 +475,27 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
       params.push(normalized.registrarAccount);
       conditions.push(`registrar_account = $${params.length}`);
     }
+    if (normalized.registrarAccounts !== undefined) {
+      params.push(normalized.registrarAccounts);
+      conditions.push(`registrar_account = ANY($${params.length}::text[])`);
+    }
     if (normalized.asOf !== undefined) {
       params.push(normalized.asOf);
       conditions.push(`attested_at <= $${params.length}`);
     }
     params.push(normalized.limit);
     const limitParam = params.length;
-    const result = await this.#query<SupplierKybAttestationRow>(
-      "listSupplierKybAttestations",
-      `SELECT ${SUPPLIER_KYB_ATTESTATION_COLUMNS} FROM zhixu_registry_supplier_kyb_attestations
-       WHERE ${conditions.join(" AND ")}
-       ORDER BY sid ASC, registrar_account ASC, version ASC
-       LIMIT $${limitParam}`,
-      params
-    );
+    const sql = normalized.latestPerPair
+      ? `SELECT DISTINCT ON (sid, registrar_account) ${SUPPLIER_KYB_ATTESTATION_COLUMNS}
+         FROM zhixu_registry_supplier_kyb_attestations
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY sid ASC, registrar_account ASC, version DESC
+         LIMIT $${limitParam}`
+      : `SELECT ${SUPPLIER_KYB_ATTESTATION_COLUMNS} FROM zhixu_registry_supplier_kyb_attestations
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY sid ASC, registrar_account ASC, version ASC
+         LIMIT $${limitParam}`;
+    const result = await this.#query<SupplierKybAttestationRow>(operation, sql, params);
     return result.rows.map(supplierKybAttestationFromRow);
   }
 

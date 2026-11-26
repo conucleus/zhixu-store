@@ -39,6 +39,7 @@ export const REGISTRY_MAX_TEXT_BYTES = 2_048;
 export const REGISTRY_MAX_RULES_JSON_BYTES = 65_536;
 export const REGISTRY_MAX_LIST_ITEMS = 64;
 export const REGISTRY_MAX_QUERY_SIDS = 500;
+export const REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS = 500;
 export const REGISTRY_DEFAULT_QUERY_LIMIT = 500;
 export const REGISTRY_MAX_QUERY_LIMIT = 1_000;
 
@@ -200,7 +201,9 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
   readonly sid?: Hex;
   readonly sids?: readonly Hex[];
   readonly registrarAccount?: Address;
+  readonly registrarAccounts?: readonly Address[];
   readonly asOf?: string;
+  readonly latestPerPair: boolean;
   readonly limit: number;
 } {
   return asRegistryValidation(() => {
@@ -212,14 +215,18 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
       query.registrarAccount !== undefined
         ? normalizeZhixuRegistryAddress(query.registrarAccount, "registrarAccount")
         : undefined;
+    const registrarAccounts = normalizeOptionalRegistrarAccountList(query.registrarAccounts);
     const asOf = normalizeOptionalIsoUtcTimestamp(query.asOf, "asOf");
+    const latestPerPair = normalizeOptionalBoolean(query.latestPerPair, "latestPerPair");
     const limit = normalizeQueryLimit(query.limit);
     return {
       chainId,
       ...(sid !== undefined ? { sid } : {}),
       ...(sids !== undefined ? { sids } : {}),
       ...(registrarAccount !== undefined ? { registrarAccount } : {}),
+      ...(registrarAccounts !== undefined ? { registrarAccounts } : {}),
       ...(asOf !== undefined ? { asOf } : {}),
+      latestPerPair,
       limit,
     };
   });
@@ -257,6 +264,35 @@ function normalizeOptionalSidList(sids: readonly string[] | undefined): readonly
     );
   }
   return sids.map((sid, index) => normalizeZhixuRegistryBytes32(sid, `sids[${index}]`));
+}
+
+function normalizeOptionalRegistrarAccountList(
+  accounts: readonly string[] | undefined
+): readonly Address[] | undefined {
+  if (accounts === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(accounts)) {
+    throw new TypeError("registrarAccounts must be an array of EVM addresses");
+  }
+  if (accounts.length > REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS) {
+    throw new RegistryValidationError(
+      `registrarAccounts must contain at most ${REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS} items`,
+    );
+  }
+  return accounts.map((account, index) =>
+    normalizeZhixuRegistryAddress(account, `registrarAccounts[${index}]`),
+  );
+}
+
+function normalizeOptionalBoolean(value: boolean | undefined, field: string): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  if (typeof value !== "boolean") {
+    throw new RegistryValidationError(`${field} must be a boolean when present`);
+  }
+  return value;
 }
 
 function normalizeOptionalRegisteredByBySid(
