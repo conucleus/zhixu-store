@@ -1,9 +1,9 @@
-// Ordered registry schema migrations; each version is applied once against the connection's search_path.
+// Ordered registry schema migrations; each version is applied once inside a locked transaction against the connection's search_path.
 
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Client, Pool } from "pg";
+import type { Client, Pool, PoolClient } from "pg";
 
 export interface RunRegistryMigrationsOptions {
   readonly migrationsDirectory?: string;
@@ -16,27 +16,61 @@ export async function runRegistryMigrations(
 ): Promise<readonly string[]> {
   const directory = options.migrationsDirectory ?? defaultMigrationsDirectory();
   const now = options.now ?? (() => new Date());
-  await target.query(
-    "CREATE TABLE IF NOT EXISTS zhixu_registry_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)"
-  );
+  const versions = migrationVersions(directory);
 
-  const applied: string[] = [];
-  for (const version of migrationVersions(directory)) {
-    const existing = await target.query<{ version: string }>(
-      "SELECT version FROM zhixu_registry_migrations WHERE version = $1",
-      [version]
-    );
-    if (existing.rows.length > 0) {
-      continue;
+  return withMigrationClient(target, async (client) => {
+    await client.query("BEGIN");
+    try {
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('zhixu_registry_migrations'))");
+      await client.query(
+        "CREATE TABLE IF NOT EXISTS zhixu_registry_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL)"
+      );
+
+      const applied: string[] = [];
+      for (const version of versions) {
+        const existing = await client.query<{ version: string }>(
+          "SELECT version FROM zhixu_registry_migrations WHERE version = $1",
+          [version]
+        );
+        if (existing.rows.length > 0) {
+          continue;
+        }
+        await client.query(readFileSync(join(directory, version), "utf8"));
+        await client.query(
+          "INSERT INTO zhixu_registry_migrations (version, applied_at) VALUES ($1, $2)",
+          [version, now().toISOString()]
+        );
+        applied.push(version);
+      }
+      await client.query("COMMIT");
+      return applied;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+      }
+      throw error;
     }
-    await target.query(readFileSync(join(directory, version), "utf8"));
-    await target.query(
-      "INSERT INTO zhixu_registry_migrations (version, applied_at) VALUES ($1, $2)",
-      [version, now().toISOString()]
-    );
-    applied.push(version);
+  });
+}
+
+async function withMigrationClient<T>(
+  target: Client | Pool,
+  run: (client: Client | PoolClient) => Promise<T>
+): Promise<T> {
+  if (isPool(target)) {
+    const client = await target.connect();
+    try {
+      return await run(client);
+    } finally {
+      client.release();
+    }
   }
-  return applied;
+  return run(target);
+}
+
+function isPool(target: Client | Pool): target is Pool {
+  return "totalCount" in target && typeof target.connect === "function";
 }
 
 function migrationVersions(directory: string): readonly string[] {

@@ -10,7 +10,11 @@ import {
   PostgresZhixuRegistryStore,
   RegistryEntryConflictError,
   RegistrySignatureError,
+  RegistryStorageError,
   RegistryValidationError,
+  REGISTRY_MAX_LIST_ITEMS,
+  REGISTRY_MAX_QUERY_LIMIT,
+  REGISTRY_MAX_QUERY_SIDS,
   REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
   type SupplierKybAttestationRecordFields,
@@ -305,6 +309,149 @@ describe("supplier profiles", () => {
       [bLatest]
     );
   });
+
+  it("isolates supplier profiles by registeredBy so third-party high versions cannot shadow the authoritative supplier", async () => {
+    const sidA = randomPlanId();
+    const sidB = randomPlanId();
+
+    const aliceFields = supplierProfileFields({
+      sid: sidA,
+      version: 1,
+      displayName: "Authoritative Alice",
+      registeredBy: alice.address.toLowerCase(),
+      visibility: "public"
+    });
+    const bobShadowSameVersion = supplierProfileFields({
+      sid: sidA,
+      version: 1,
+      displayName: "Bob Same Version",
+      registeredBy: bob.address.toLowerCase(),
+      visibility: "public"
+    });
+    const bobShadowHighVersion = supplierProfileFields({
+      sid: sidA,
+      version: 999_999,
+      displayName: "Bob Shadow High Version",
+      registeredBy: bob.address.toLowerCase(),
+      visibility: "public"
+    });
+    const bobAuthForSidB = supplierProfileFields({
+      sid: sidB,
+      version: 1,
+      displayName: "Authoritative Bob",
+      registeredBy: bob.address.toLowerCase(),
+      visibility: "public"
+    });
+    const aliceShadowForSidB = supplierProfileFields({
+      sid: sidB,
+      version: 500_000,
+      displayName: "Alice Shadow For SidB",
+      registeredBy: alice.address.toLowerCase(),
+      visibility: "public"
+    });
+
+    const aliceProfile = await store.registerSupplierProfile({
+      ...aliceFields,
+      signature: await signSupplierProfile(aliceFields, alice)
+    });
+    await store.registerSupplierProfile({
+      ...bobShadowSameVersion,
+      signature: await signSupplierProfile(bobShadowSameVersion, bob)
+    });
+    const bobShadowProfile = await store.registerSupplierProfile({
+      ...bobShadowHighVersion,
+      signature: await signSupplierProfile(bobShadowHighVersion, bob)
+    });
+    const bobProfileB = await store.registerSupplierProfile({
+      ...bobAuthForSidB,
+      signature: await signSupplierProfile(bobAuthForSidB, bob)
+    });
+    await store.registerSupplierProfile({
+      ...aliceShadowForSidB,
+      signature: await signSupplierProfile(aliceShadowForSidB, alice)
+    });
+
+    assert.deepEqual(
+      await store.getLatestSupplierProfile({
+        chainId,
+        sid: sidA,
+        registeredBy: alice.address
+      }),
+      aliceProfile
+    );
+    assert.deepEqual(
+      await store.getLatestSupplierProfile({
+        chainId,
+        sid: sidA,
+        registeredBy: bob.address
+      }),
+      bobShadowProfile
+    );
+    assert.deepEqual(
+      await store.listSupplierProfileHistory({
+        chainId,
+        sid: sidA,
+        registeredBy: alice.address
+      }),
+      [aliceProfile]
+    );
+
+    const byTargetMap = await store.listLatestSupplierProfiles({
+      chainId,
+      registeredByBySid: new Map([
+        [sidA, alice.address],
+        [sidB, bob.address]
+      ])
+    });
+    const expectedByTarget = [aliceProfile, bobProfileB].sort((left, right) =>
+      left.sid.localeCompare(right.sid)
+    );
+    assert.deepEqual(byTargetMap, expectedByTarget);
+
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({
+        chainId,
+        sids: [sidA, sidB],
+        registeredBy: alice.address,
+        limit: 1
+      }),
+      [aliceProfile, (await store.getLatestSupplierProfile({ chainId, sid: sidB, registeredBy: alice.address }))!]
+        .sort((left, right) => left.sid.localeCompare(right.sid))
+        .slice(0, 1)
+    );
+  });
+
+  it("rejects oversized profile arrays, oversized sids queries, and out-of-range query limits", async () => {
+    const oversizedRegions = Array.from({ length: REGISTRY_MAX_LIST_ITEMS + 1 }, (_, i) => `r-${i}`);
+    const fields = supplierProfileFields({ regions: oversizedRegions });
+
+    await assert.rejects(
+      store.registerSupplierProfile({
+        ...fields,
+        signature: await signSupplierProfile(fields)
+      }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+
+    const tooManySids = Array.from({ length: REGISTRY_MAX_QUERY_SIDS + 1 }, () => randomPlanId());
+    await assert.rejects(
+      store.listLatestSupplierProfiles({ chainId, sids: tooManySids }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+
+    await assert.rejects(
+      store.listLatestSupplierProfiles({ chainId, limit: 0 }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+    await assert.rejects(
+      store.listSupplierProfileHistory({ chainId, sid: randomPlanId(), limit: REGISTRY_MAX_QUERY_LIMIT + 1 }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+  });
 });
 
 describe("supplier kyb attestations", () => {
@@ -380,6 +527,71 @@ describe("supplier kyb attestations", () => {
       registrarAccount: alice.address.toLowerCase()
     });
     assert.deepEqual(aliceHistory, [v1, v2]);
+
+    assert.deepEqual(
+      await store.listSupplierKybAttestations({
+        chainId,
+        sid,
+        registrarAccount: alice.address.toLowerCase(),
+        limit: 1
+      }),
+      [v1]
+    );
+
+    for (const invalidAsOf of [
+      "2026-04-01",
+      "2026-04-01T00:00:00+08:00",
+      "2026-02-30T00:00:00Z",
+      "not-a-timestamp"
+    ]) {
+      await assert.rejects(
+        store.listSupplierKybAttestations({ chainId, sid, asOf: invalidAsOf }),
+        (error: unknown) =>
+          error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+      );
+    }
+  });
+});
+
+describe("migrations and storage errors", () => {
+  it("serializes concurrent migration runs on a pool without race errors", async () => {
+    const concurrentSchema = `zhixu_registry_mig_${randomBytes(6).toString("hex")}`;
+    await admin.query(`CREATE SCHEMA ${concurrentSchema}`);
+    const concurrentPool = new Pool({
+      connectionString: testDatabaseUrl,
+      options: `-c search_path=${concurrentSchema}`
+    });
+    try {
+      const [first, second] = await Promise.all([
+        runRegistryMigrations(concurrentPool, { now: () => fixedNow }),
+        runRegistryMigrations(concurrentPool, { now: () => fixedNow })
+      ]);
+      const combined = [...first, ...second].sort();
+      assert.deepEqual(combined, ["0001_registry.sql", "0002_supplier_records.sql"]);
+    } finally {
+      await concurrentPool.end();
+      await admin.query(`DROP SCHEMA IF EXISTS ${concurrentSchema} CASCADE`);
+    }
+  });
+
+  it("wraps underlying postgres failures in RegistryStorageError", async () => {
+    const brokenPool = new Pool({
+      connectionString: testDatabaseUrl,
+      options: `-c search_path=zhixu_registry_missing_${randomBytes(4).toString("hex")}`
+    });
+    try {
+      const brokenStore = new PostgresZhixuRegistryStore({ pool: brokenPool });
+      await assert.rejects(
+        brokenStore.getLatestSupplierProfile({ chainId, sid: randomPlanId() }),
+        (error: unknown) =>
+          error instanceof RegistryStorageError &&
+          error.code === "registry_storage_error" &&
+          error.operation === "getLatestSupplierProfile" &&
+          error.pgCode === "42P01"
+      );
+    } finally {
+      await brokenPool.end();
+    }
   });
 });
 

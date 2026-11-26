@@ -51,19 +51,23 @@ jobs:
 
       # 子仓无 pnpm-lock.yaml（锁定在伞仓根），不能开 pnpm cache。
       - name: Install dependencies
+        working-directory: zhixu-store
         run: pnpm install --no-frozen-lockfile
         timeout-minutes: 5
 
       - name: Typecheck
+        working-directory: zhixu-store
         run: pnpm run typecheck
         timeout-minutes: 8
 
       - name: Test
+        working-directory: zhixu-store
         run: pnpm run test
         timeout-minutes: 10
         env:
           ZHIXU_REGISTRY_POSTGRES_TEST_URL: postgres://postgres:test@127.0.0.1:5432/postgres
 
       - name: Build
+        working-directory: zhixu-store
         run: pnpm run build
         timeout-minutes: 8

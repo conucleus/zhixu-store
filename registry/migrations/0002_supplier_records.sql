@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_profiles (
   registered_by TEXT NOT NULL CHECK (octet_length(registered_by) = 42),
   signature TEXT NOT NULL CHECK (octet_length(signature) = 132),
   created_at TIMESTAMPTZ NOT NULL,
-  PRIMARY KEY (chain_id, sid, version)
+  PRIMARY KEY (chain_id, sid, registered_by, version)
 );
 
 CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_kyb_attestations (

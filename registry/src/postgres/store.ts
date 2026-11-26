@@ -1,9 +1,10 @@
 // Postgres-backed registry: verifies wallet signatures, then appends immutable rows per key.
 
-import type { Pool, QueryResultRow } from "pg";
+import type { Pool, QueryResult, QueryResultRow } from "pg";
 import {
   normalizeListLatestSupplierProfilesQuery,
   normalizeListSupplierKybAttestationsQuery,
+  normalizeListSupplierProfileHistoryQuery,
   normalizeSupplierKybAttestationRecordFields,
   normalizeSupplierProfileLookupKey,
   normalizeSupplierProfileRecordFields,
@@ -13,11 +14,12 @@ import {
   normalizeZhixuRecordKey,
   requireSignature
 } from "../canonical.js";
-import { RegistryEntryConflictError } from "../errors.js";
+import { RegistryEntryConflictError, RegistryStorageError } from "../errors.js";
 import type { ZhixuRegistryStore } from "../store.js";
 import type {
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
+  ListSupplierProfileHistoryQuery,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
@@ -173,12 +175,25 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     this.#now = options.now ?? (() => new Date());
   }
 
+  async #query<T extends QueryResultRow>(
+    operation: string,
+    text: string,
+    values?: unknown[]
+  ): Promise<QueryResult<T>> {
+    try {
+      return await this.#pool.query<T>(text, values);
+    } catch (error) {
+      throw wrapPostgresError(operation, error);
+    }
+  }
+
   async registerZhixuRecord(input: SignedZhixuRecordInput): Promise<ZhixuRecord> {
     const fields = normalizeZhixuRecordFields(input);
     const signature = requireSignature(input.signature);
     await assertZhixuRecordSignature(fields, signature);
 
-    const result = await this.#pool.query<ZhixuRecordRow>(
+    const result = await this.#query<ZhixuRecordRow>(
+      "registerZhixuRecord",
       `INSERT INTO zhixu_registry_zhixu_records (chain_id, plan_id, plan_hash, descriptor_uri, descriptor_hash, schema_hash, version, registered_by, signature, created_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (chain_id, plan_id, plan_hash, registered_by) DO NOTHING
@@ -210,7 +225,8 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
 
   async getZhixuRecord(key: ZhixuRecordKey): Promise<ZhixuRecord | undefined> {
     const normalized = normalizeZhixuRecordKey(key);
-    const result = await this.#pool.query<ZhixuRecordRow>(
+    const result = await this.#query<ZhixuRecordRow>(
+      "getZhixuRecord",
       `SELECT ${ZHIXU_RECORD_COLUMNS} FROM zhixu_registry_zhixu_records
        WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4`,
       [normalized.chainId, normalized.planId, normalized.planHash, normalized.registeredBy]
@@ -226,10 +242,11 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const signature = requireSignature(input.signature);
     await assertSupplierProfileRecordSignature(fields, signature);
 
-    const result = await this.#pool.query<SupplierProfileRow>(
+    const result = await this.#query<SupplierProfileRow>(
+      "registerSupplierProfile",
       `INSERT INTO zhixu_registry_supplier_profiles (${SUPPLIER_PROFILE_COLUMNS})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-       ON CONFLICT (chain_id, sid, version) DO NOTHING
+       ON CONFLICT (chain_id, sid, registered_by, version) DO NOTHING
        RETURNING ${SUPPLIER_PROFILE_COLUMNS}`,
       [
         fields.chainId,
@@ -252,10 +269,11 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const row = result.rows[0];
     if (!row) {
       throw new RegistryEntryConflictError(
-        "supplier profile record already exists for this chainId/sid/version",
+        "supplier profile record already exists for this chainId/sid/registeredBy/version",
         {
           chainId: fields.chainId,
           sid: fields.sid,
+          registeredBy: fields.registeredBy,
           version: fields.version
         }
       );
@@ -267,12 +285,19 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     key: SupplierProfileLookupKey
   ): Promise<SupplierProfileRecord | undefined> {
     const normalized = normalizeSupplierProfileLookupKey(key);
-    const result = await this.#pool.query<SupplierProfileRow>(
+    const params: unknown[] = [normalized.chainId, normalized.sid];
+    const conditions = ["chain_id = $1", "sid = $2"];
+    if (normalized.registeredBy !== undefined) {
+      params.push(normalized.registeredBy);
+      conditions.push(`registered_by = $${params.length}`);
+    }
+    const result = await this.#query<SupplierProfileRow>(
+      "getLatestSupplierProfile",
       `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM zhixu_registry_supplier_profiles
-       WHERE chain_id = $1 AND sid = $2
-       ORDER BY version DESC
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY version DESC, registered_by ASC
        LIMIT 1`,
-      [normalized.chainId, normalized.sid]
+      params
     );
     const row = result.rows[0];
     return row ? supplierProfileFromRow(row) : undefined;
@@ -287,6 +312,25 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     if (normalized.sids !== undefined) {
       params.push(normalized.sids);
       innerConditions.push(`sid = ANY($${params.length}::text[])`);
+    }
+    if (normalized.registeredBy !== undefined) {
+      params.push(normalized.registeredBy);
+      innerConditions.push(`registered_by = $${params.length}`);
+    }
+    if (normalized.registeredByBySid !== undefined) {
+      const targetSids: string[] = [];
+      const targetAddresses: string[] = [];
+      for (const [sid, address] of normalized.registeredByBySid.entries()) {
+        targetSids.push(sid);
+        targetAddresses.push(address);
+      }
+      params.push(targetSids);
+      const sidsParam = params.length;
+      params.push(targetAddresses);
+      const addressesParam = params.length;
+      innerConditions.push(
+        `(sid, registered_by) IN (SELECT * FROM unnest($${sidsParam}::text[], $${addressesParam}::text[]))`
+      );
     }
 
     const outerConditions: string[] = [];
@@ -307,31 +351,46 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
       outerConditions.push(`latest.visibility = $${params.length}`);
     }
 
+    params.push(normalized.limit);
+    const limitParam = params.length;
+
     const outerWhere =
       outerConditions.length > 0 ? `WHERE ${outerConditions.join(" AND ")}` : "";
-    const result = await this.#pool.query<SupplierProfileRow>(
+    const result = await this.#query<SupplierProfileRow>(
+      "listLatestSupplierProfiles",
       `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM (
          SELECT DISTINCT ON (sid) ${SUPPLIER_PROFILE_COLUMNS}
          FROM zhixu_registry_supplier_profiles
          WHERE ${innerConditions.join(" AND ")}
-         ORDER BY sid ASC, version DESC
+         ORDER BY sid ASC, version DESC, registered_by ASC
        ) AS latest
        ${outerWhere}
-       ORDER BY latest.sid ASC`,
+       ORDER BY latest.sid ASC
+       LIMIT $${limitParam}`,
       params
     );
     return result.rows.map(supplierProfileFromRow);
   }
 
   async listSupplierProfileHistory(
-    key: SupplierProfileLookupKey
+    query: ListSupplierProfileHistoryQuery
   ): Promise<readonly SupplierProfileRecord[]> {
-    const normalized = normalizeSupplierProfileLookupKey(key);
-    const result = await this.#pool.query<SupplierProfileRow>(
+    const normalized = normalizeListSupplierProfileHistoryQuery(query);
+    const params: unknown[] = [normalized.chainId, normalized.sid];
+    const conditions = ["chain_id = $1", "sid = $2"];
+    if (normalized.registeredBy !== undefined) {
+      params.push(normalized.registeredBy);
+      conditions.push(`registered_by = $${params.length}`);
+    }
+    params.push(normalized.limit);
+    const limitParam = params.length;
+    const result = await this.#query<SupplierProfileRow>(
+      "listSupplierProfileHistory",
       `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM zhixu_registry_supplier_profiles
-       WHERE chain_id = $1 AND sid = $2
-       ORDER BY version ASC`,
-      [normalized.chainId, normalized.sid]
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY version ASC, registered_by ASC
+       LIMIT $${limitParam}`,
+      params
     );
     return result.rows.map(supplierProfileFromRow);
   }
@@ -343,7 +402,8 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const signature = requireSignature(input.signature);
     await assertSupplierKybAttestationRecordSignature(fields, signature);
 
-    const result = await this.#pool.query<SupplierKybAttestationRow>(
+    const result = await this.#query<SupplierKybAttestationRow>(
+      "registerSupplierKybAttestation",
       `INSERT INTO zhixu_registry_supplier_kyb_attestations (${SUPPLIER_KYB_ATTESTATION_COLUMNS})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        ON CONFLICT (chain_id, sid, registrar_account, version) DO NOTHING
@@ -402,10 +462,14 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
       params.push(normalized.asOf);
       conditions.push(`attested_at <= $${params.length}`);
     }
-    const result = await this.#pool.query<SupplierKybAttestationRow>(
+    params.push(normalized.limit);
+    const limitParam = params.length;
+    const result = await this.#query<SupplierKybAttestationRow>(
+      "listSupplierKybAttestations",
       `SELECT ${SUPPLIER_KYB_ATTESTATION_COLUMNS} FROM zhixu_registry_supplier_kyb_attestations
        WHERE ${conditions.join(" AND ")}
-       ORDER BY sid ASC, registrar_account ASC, version ASC`,
+       ORDER BY sid ASC, registrar_account ASC, version ASC
+       LIMIT $${limitParam}`,
       params
     );
     return result.rows.map(supplierKybAttestationFromRow);
@@ -418,7 +482,8 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const signature = requireSignature(input.signature);
     await assertVisibilityPolicyRecordSignature(fields, signature);
 
-    const result = await this.#pool.query<VisibilityPolicyRow>(
+    const result = await this.#query<VisibilityPolicyRow>(
+      "registerVisibilityPolicy",
       `INSERT INTO zhixu_registry_visibility_policies (${VISIBILITY_POLICY_COLUMNS})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (chain_id, plan_id, plan_hash, registered_by, version) DO NOTHING
@@ -454,7 +519,8 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     key: VisibilityPolicyLookupKey
   ): Promise<VisibilityPolicyRecord | undefined> {
     const normalized = normalizeVisibilityPolicyLookupKey(key);
-    const result = await this.#pool.query<VisibilityPolicyRow>(
+    const result = await this.#query<VisibilityPolicyRow>(
+      "getLatestVisibilityPolicy",
       `SELECT ${VISIBILITY_POLICY_COLUMNS} FROM zhixu_registry_visibility_policies
        WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4
        ORDER BY version DESC
@@ -464,6 +530,27 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const row = result.rows[0];
     return row ? visibilityPolicyFromRow(row) : undefined;
   }
+}
+
+function wrapPostgresError(operation: string, error: unknown): RegistryStorageError {
+  const pgCode = extractPgCode(error);
+  const detail = error instanceof Error ? error.message : String(error);
+  const suffix = pgCode ? ` (pg:${pgCode})` : "";
+  return new RegistryStorageError(
+    operation,
+    `registry storage ${operation} failed${suffix}: ${detail}`,
+    { cause: error, ...(pgCode !== undefined ? { pgCode } : {}) }
+  );
+}
+
+function extractPgCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code;
+    if (typeof code === "string" && code.length > 0) {
+      return code;
+    }
+  }
+  return undefined;
 }
 
 function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {

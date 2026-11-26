@@ -9,7 +9,7 @@
 
 - 写时验签：签名覆盖全部登记字段（EIP-712 domain `UVPZhixuRegistry/1` + `chainId`）：
   - `ZhixuRecord` 由 `registeredBy` 签名（唯一键 `(chainId, planId, planHash, registeredBy)`）；
-  - `SupplierProfileRecord` 由 `registeredBy` 签名（唯一键 `(chainId, sid, version)`，`visibility` 默认 `"private"`）；
+  - `SupplierProfileRecord` 由 `registeredBy` 签名（唯一键 `(chainId, sid, registeredBy, version)`，`visibility` 默认 `"private"`）；
   - `SupplierKybAttestationRecord` 由 `registrarAccount` 签名（唯一键 `(chainId, sid, registrarAccount, version)`）；
   - `VisibilityPolicyRecord` 由 `registeredBy` 签名（唯一键 `(chainId, planId, planHash, registeredBy, version)`）。
 - 只存自述、背书摘要与 opaque refs：`descriptorUri/hash`、`codeAuditUri`、`metadataUri`、

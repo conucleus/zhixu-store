@@ -21,6 +21,7 @@ import { RegistrySignatureError, RegistryValidationError } from "./errors.js";
 import type {
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
+  ListSupplierProfileHistoryQuery,
   SupplierKybAttestationRecordFields,
   SupplierProfileLookupKey,
   SupplierProfileRecordFields,
@@ -31,9 +32,15 @@ import type {
 } from "./types.js";
 
 const SIGNATURE_PATTERN = /^0x[0-9a-fA-F]{130}$/;
+const ISO_8601_UTC_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
 export const REGISTRY_MAX_TEXT_BYTES = 2_048;
 export const REGISTRY_MAX_RULES_JSON_BYTES = 65_536;
+export const REGISTRY_MAX_LIST_ITEMS = 64;
+export const REGISTRY_MAX_QUERY_SIDS = 500;
+export const REGISTRY_DEFAULT_QUERY_LIMIT = 500;
+export const REGISTRY_MAX_QUERY_LIMIT = 1_000;
 
 export function normalizeZhixuRecordFields(fields: ZhixuRecordFields): ZhixuRecordFields {
   const normalized = asRegistryValidation(() => normalizeZhixuRecordTypedDataInput(fields));
@@ -72,24 +79,58 @@ export function normalizeSupplierProfileRecordFields(
 export function normalizeSupplierProfileLookupKey(key: SupplierProfileLookupKey): {
   readonly chainId: number;
   readonly sid: Hex;
+  readonly registeredBy?: Address;
 } {
-  return asRegistryValidation(() => ({
-    chainId: normalizeZhixuRegistryChainId(key.chainId),
-    sid: normalizeZhixuRegistryBytes32(key.sid, "sid"),
-  }));
+  return asRegistryValidation(() => {
+    const chainId = normalizeZhixuRegistryChainId(key.chainId);
+    const sid = normalizeZhixuRegistryBytes32(key.sid, "sid");
+    const registeredBy =
+      key.registeredBy !== undefined
+        ? normalizeZhixuRegistryAddress(key.registeredBy, "registeredBy")
+        : undefined;
+    return {
+      chainId,
+      sid,
+      ...(registeredBy !== undefined ? { registeredBy } : {}),
+    };
+  });
+}
+
+export function normalizeListSupplierProfileHistoryQuery(
+  query: ListSupplierProfileHistoryQuery
+): {
+  readonly chainId: number;
+  readonly sid: Hex;
+  readonly registeredBy?: Address;
+  readonly limit: number;
+} {
+  const key = normalizeSupplierProfileLookupKey(query);
+  const limit = normalizeQueryLimit(query.limit);
+  return {
+    ...key,
+    limit,
+  };
 }
 
 export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSupplierProfilesQuery): {
   readonly chainId: number;
   readonly sids?: readonly Hex[];
+  readonly registeredBy?: Address;
+  readonly registeredByBySid?: ReadonlyMap<Hex, Address>;
   readonly region?: string;
   readonly category?: string;
   readonly capability?: string;
   readonly visibility?: SupplierProfileVisibility;
+  readonly limit: number;
 } {
   return asRegistryValidation(() => {
     const chainId = normalizeZhixuRegistryChainId(query.chainId);
     const sids = normalizeOptionalSidList(query.sids);
+    const registeredBy =
+      query.registeredBy !== undefined
+        ? normalizeZhixuRegistryAddress(query.registeredBy, "registeredBy")
+        : undefined;
+    const registeredByBySid = normalizeOptionalRegisteredByBySid(query.registeredByBySid);
     const region = optionalFilterText(query.region, "region");
     const category = optionalFilterText(query.category, "category");
     const capability = optionalFilterText(query.capability, "capability");
@@ -97,13 +138,17 @@ export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSuppli
       query.visibility !== undefined
         ? normalizeSupplierProfileVisibility(query.visibility)
         : undefined;
+    const limit = normalizeQueryLimit(query.limit);
     return {
       chainId,
       ...(sids !== undefined ? { sids } : {}),
+      ...(registeredBy !== undefined ? { registeredBy } : {}),
+      ...(registeredByBySid !== undefined ? { registeredByBySid } : {}),
       ...(region !== undefined ? { region } : {}),
       ...(category !== undefined ? { category } : {}),
       ...(capability !== undefined ? { capability } : {}),
       ...(visibility !== undefined ? { visibility } : {}),
+      limit,
     };
   });
 }
@@ -156,6 +201,7 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
   readonly sids?: readonly Hex[];
   readonly registrarAccount?: Address;
   readonly asOf?: string;
+  readonly limit: number;
 } {
   return asRegistryValidation(() => {
     const chainId = normalizeZhixuRegistryChainId(query.chainId);
@@ -166,15 +212,29 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
       query.registrarAccount !== undefined
         ? normalizeZhixuRegistryAddress(query.registrarAccount, "registrarAccount")
         : undefined;
-    const asOf = optionalFilterText(query.asOf, "asOf");
+    const asOf = normalizeOptionalIsoUtcTimestamp(query.asOf, "asOf");
+    const limit = normalizeQueryLimit(query.limit);
     return {
       chainId,
       ...(sid !== undefined ? { sid } : {}),
       ...(sids !== undefined ? { sids } : {}),
       ...(registrarAccount !== undefined ? { registrarAccount } : {}),
       ...(asOf !== undefined ? { asOf } : {}),
+      limit,
     };
   });
+}
+
+export function normalizeQueryLimit(limit: number | undefined): number {
+  if (limit === undefined) {
+    return REGISTRY_DEFAULT_QUERY_LIMIT;
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > REGISTRY_MAX_QUERY_LIMIT) {
+    throw new RegistryValidationError(
+      `limit must be an integer between 1 and ${REGISTRY_MAX_QUERY_LIMIT}`,
+    );
+  }
+  return limit;
 }
 
 export function requireSignature(value: string): Hex {
@@ -191,7 +251,93 @@ function normalizeOptionalSidList(sids: readonly string[] | undefined): readonly
   if (!Array.isArray(sids)) {
     throw new TypeError("sids must be an array of 32-byte hex values");
   }
+  if (sids.length > REGISTRY_MAX_QUERY_SIDS) {
+    throw new RegistryValidationError(
+      `sids must contain at most ${REGISTRY_MAX_QUERY_SIDS} items`,
+    );
+  }
   return sids.map((sid, index) => normalizeZhixuRegistryBytes32(sid, `sids[${index}]`));
+}
+
+function normalizeOptionalRegisteredByBySid(
+  map: ReadonlyMap<string, string> | undefined
+): ReadonlyMap<Hex, Address> | undefined {
+  if (map === undefined) {
+    return undefined;
+  }
+  if (!(map instanceof Map)) {
+    throw new RegistryValidationError("registeredByBySid must be a Map of sid to address");
+  }
+  if (map.size > REGISTRY_MAX_QUERY_SIDS) {
+    throw new RegistryValidationError(
+      `registeredByBySid must contain at most ${REGISTRY_MAX_QUERY_SIDS} entries`,
+    );
+  }
+  const normalized = new Map<Hex, Address>();
+  let index = 0;
+  for (const [sid, address] of map.entries()) {
+    const normalizedSid = normalizeZhixuRegistryBytes32(sid, `registeredByBySid[${index}].sid`);
+    const normalizedAddress = normalizeZhixuRegistryAddress(
+      address,
+      `registeredByBySid[${index}].registeredBy`,
+    );
+    normalized.set(normalizedSid, normalizedAddress);
+    index += 1;
+  }
+  return normalized;
+}
+
+function normalizeOptionalIsoUtcTimestamp(
+  value: string | undefined,
+  field: string
+): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new RegistryValidationError(`${field} must be an ISO-8601 UTC timestamp string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const match = ISO_8601_UTC_PATTERN.exec(trimmed);
+  if (!match) {
+    throw new RegistryValidationError(
+      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    throw new RegistryValidationError(
+      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
+    );
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    throw new RegistryValidationError(
+      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
+    );
+  }
+  return trimmed;
 }
 
 function optionalFilterText(value: string | undefined, field: string): string | undefined {
@@ -206,6 +352,11 @@ function optionalFilterText(value: string | undefined, field: string): string | 
 }
 
 function assertTextListBounds(values: readonly string[], field: string): void {
+  if (values.length > REGISTRY_MAX_LIST_ITEMS) {
+    throw new RegistryValidationError(
+      `${field} must contain at most ${REGISTRY_MAX_LIST_ITEMS} items`,
+    );
+  }
   for (let i = 0; i < values.length; i += 1) {
     assertTextBounds(values[i], `${field}[${i}]`);
   }

@@ -44,9 +44,17 @@ export interface ZhixuRecord extends ZhixuRecordFields {
 export interface SupplierProfileLookupKey {
   readonly chainId: number;
   readonly sid: string;
+  readonly registeredBy?: string;
 }
 
-export interface SupplierProfileRecordKey extends SupplierProfileLookupKey {
+export interface ListSupplierProfileHistoryQuery extends SupplierProfileLookupKey {
+  readonly limit?: number;
+}
+
+export interface SupplierProfileRecordKey {
+  readonly chainId: number;
+  readonly sid: string;
+  readonly registeredBy: string;
   readonly version: number;
 }
 
@@ -60,7 +68,6 @@ export interface SupplierProfileRecordFields extends SupplierProfileRecordKey {
   readonly codeAuditUri?: string;
   readonly metadataUri?: string;
   readonly visibility?: SupplierProfileVisibility;
-  readonly registeredBy: string;
 }
 
 export interface SignedSupplierProfileRecordInput extends SupplierProfileRecordFields {
@@ -88,10 +95,13 @@ export interface SupplierProfileRecord {
 export interface ListLatestSupplierProfilesQuery {
   readonly chainId: number;
   readonly sids?: readonly string[];
+  readonly registeredBy?: string;
+  readonly registeredByBySid?: ReadonlyMap<string, string>;
   readonly region?: string;
   readonly category?: string;
   readonly capability?: string;
   readonly visibility?: SupplierProfileVisibility;
+  readonly limit?: number;
 }
 
 export interface SupplierKybAttestationRecordKey {
@@ -139,6 +149,7 @@ export interface ListSupplierKybAttestationsQuery {
   readonly sids?: readonly string[];
   readonly registrarAccount?: string;
   readonly asOf?: string;
+  readonly limit?: number;
 }
 
 export interface VisibilityPolicyLookupKey {

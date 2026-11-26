@@ -3,6 +3,7 @@
 import type {
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
+  ListSupplierProfileHistoryQuery,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
@@ -22,7 +23,7 @@ export interface ZhixuRegistryStore {
   registerSupplierProfile(input: SignedSupplierProfileRecordInput): Promise<SupplierProfileRecord>;
   getLatestSupplierProfile(key: SupplierProfileLookupKey): Promise<SupplierProfileRecord | undefined>;
   listLatestSupplierProfiles(query: ListLatestSupplierProfilesQuery): Promise<readonly SupplierProfileRecord[]>;
-  listSupplierProfileHistory(key: SupplierProfileLookupKey): Promise<readonly SupplierProfileRecord[]>;
+  listSupplierProfileHistory(query: ListSupplierProfileHistoryQuery): Promise<readonly SupplierProfileRecord[]>;
   registerSupplierKybAttestation(
     input: SignedSupplierKybAttestationRecordInput
   ): Promise<SupplierKybAttestationRecord>;
