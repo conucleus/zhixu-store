@@ -1,4 +1,4 @@
-// Registry behavior: signed permissionless registration, immutable duplicates, bounded payloads.
+// Registry behavior: signed append-only ZhixuRecord, SupplierProfileRecord, and SupplierKybAttestationRecord.
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -13,9 +13,17 @@ import {
   RegistryValidationError,
   REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
+  type SupplierKybAttestationRecordFields,
+  type SupplierProfileRecordFields,
+  type VisibilityPolicyRecordFields,
   type ZhixuRecordFields
 } from "@uvp-eth/zhixu-registry";
-import { buildZhixuRecordTypedData } from "@uvp-eth/protocol-bindings";
+import {
+  buildSupplierKybAttestationRecordTypedData,
+  buildSupplierProfileRecordTypedData,
+  buildVisibilityPolicyRecordTypedData,
+  buildZhixuRecordTypedData
+} from "@uvp-eth/protocol-bindings";
 
 const testDatabaseUrl = process.env.ZHIXU_REGISTRY_POSTGRES_TEST_URL;
 if (!testDatabaseUrl) {
@@ -154,6 +162,320 @@ describe("zhixu records", () => {
   });
 });
 
+describe("supplier profiles", () => {
+  it("appends versions, reads latest and history, and rejects duplicate (chainId, sid, version)", async () => {
+    const sid = randomPlanId();
+    const v1Fields = supplierProfileFields({
+      sid,
+      version: 1,
+      displayName: "Acme v1",
+      regions: ["cn-east", "eu-west"],
+      categories: ["logistics"],
+      capabilities: ["cold-chain"]
+    });
+    const v2Fields = supplierProfileFields({
+      sid,
+      version: 2,
+      displayName: "Acme v2",
+      regions: ["eu-west"],
+      categories: ["inspection"],
+      capabilities: ["customs"]
+    });
+
+    const v1 = await store.registerSupplierProfile({
+      ...v1Fields,
+      signature: await signSupplierProfile(v1Fields)
+    });
+    const v2 = await store.registerSupplierProfile({
+      ...v2Fields,
+      signature: await signSupplierProfile(v2Fields)
+    });
+
+    assert.deepEqual(await store.getLatestSupplierProfile({ chainId, sid }), v2);
+    assert.deepEqual(await store.listSupplierProfileHistory({ chainId, sid }), [v1, v2]);
+
+    const duplicate = supplierProfileFields({
+      sid,
+      version: 2,
+      displayName: "Acme v2 conflicting"
+    });
+    await assert.rejects(
+      store.registerSupplierProfile({
+        ...duplicate,
+        signature: await signSupplierProfile(duplicate)
+      }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+    );
+    assert.deepEqual(await store.getLatestSupplierProfile({ chainId, sid }), v2);
+  });
+
+  it("rejects supplier profile signature from a wallet other than registeredBy", async () => {
+    const sid = randomPlanId();
+    const fields = supplierProfileFields({ sid, registeredBy: alice.address.toLowerCase() });
+
+    await assert.rejects(
+      store.registerSupplierProfile({
+        ...fields,
+        signature: await signSupplierProfile(fields, bob)
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    assert.equal(await store.getLatestSupplierProfile({ chainId, sid }), undefined);
+  });
+
+  it("filters latest supplier profiles by sids, region, category, capability, and visibility without matching superseded versions", async () => {
+    const sidA = randomPlanId();
+    const sidB = randomPlanId();
+
+    const aV1 = supplierProfileFields({
+      sid: sidA,
+      version: 1,
+      regions: ["us-west"],
+      categories: ["warehousing"],
+      capabilities: ["bonded"],
+      visibility: "public"
+    });
+    const aV2 = supplierProfileFields({
+      sid: sidA,
+      version: 2,
+      regions: ["ap-southeast"],
+      categories: ["freight"],
+      capabilities: ["air-cargo"],
+      visibility: "public"
+    });
+    const bV1 = supplierProfileFields({
+      sid: sidB,
+      version: 1,
+      regions: ["ap-southeast", "eu-central"],
+      categories: ["freight"],
+      capabilities: ["sea-cargo"]
+    });
+
+    await store.registerSupplierProfile({ ...aV1, signature: await signSupplierProfile(aV1) });
+    const aLatest = await store.registerSupplierProfile({
+      ...aV2,
+      signature: await signSupplierProfile(aV2)
+    });
+    const bLatest = await store.registerSupplierProfile({
+      ...bV1,
+      signature: await signSupplierProfile(bV1)
+    });
+
+    assert.equal(aLatest.visibility, "public");
+    assert.equal(bLatest.visibility, "private");
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({ chainId, sids: [sidA, sidB], visibility: "public" }),
+      [aLatest]
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({ chainId, sids: [sidA, sidB], visibility: "private" }),
+      [bLatest]
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({ chainId, sids: [sidA, sidB], region: "us-west" }),
+      []
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({
+        chainId,
+        sids: [sidA, sidB],
+        region: "ap-southeast",
+        category: "freight",
+        capability: "air-cargo"
+      }),
+      [aLatest]
+    );
+    const byRegion = await store.listLatestSupplierProfiles({
+      chainId,
+      sids: [sidA, sidB],
+      region: "ap-southeast"
+    });
+    assert.deepEqual(
+      byRegion.map((item) => item.sid),
+      [sidA, sidB].sort()
+    );
+    assert.deepEqual(
+      await store.listLatestSupplierProfiles({
+        chainId,
+        sids: [sidA, sidB],
+        capability: "sea-cargo"
+      }),
+      [bLatest]
+    );
+  });
+});
+
+describe("supplier kyb attestations", () => {
+  it("appends signed attestations, rejects bad signatures and version conflicts, and filters by asOf", async () => {
+    const sid = randomPlanId();
+    const v1Fields = supplierKybFields({
+      sid,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-01-10T00:00:00.000Z",
+      registrarAccount: alice.address.toLowerCase()
+    });
+    const v2Fields = supplierKybFields({
+      sid,
+      version: 2,
+      status: "revoked",
+      attestedAt: "2026-06-15T00:00:00.000Z",
+      registrarAccount: alice.address.toLowerCase()
+    });
+    const bobFields = supplierKybFields({
+      sid,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-03-20T00:00:00.000Z",
+      registrarAccount: bob.address.toLowerCase()
+    });
+
+    await assert.rejects(
+      store.registerSupplierKybAttestation({
+        ...v1Fields,
+        signature: await signSupplierKyb(v1Fields, bob)
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+
+    const v1 = await store.registerSupplierKybAttestation({
+      ...v1Fields,
+      signature: await signSupplierKyb(v1Fields, alice)
+    });
+    const v2 = await store.registerSupplierKybAttestation({
+      ...v2Fields,
+      signature: await signSupplierKyb(v2Fields, alice)
+    });
+    const bobAttestation = await store.registerSupplierKybAttestation({
+      ...bobFields,
+      signature: await signSupplierKyb(bobFields, bob)
+    });
+
+    await assert.rejects(
+      store.registerSupplierKybAttestation({
+        ...v1Fields,
+        level: "L3",
+        signature: await signSupplierKyb({ ...v1Fields, level: "L3" }, alice)
+      }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+    );
+
+    const asOfApril = await store.listSupplierKybAttestations({
+      chainId,
+      sid,
+      asOf: "2026-04-01T00:00:00.000Z"
+    });
+    const expectedAsOfApril = [v1, bobAttestation].sort((left, right) =>
+      left.registrarAccount.localeCompare(right.registrarAccount)
+    );
+    assert.deepEqual(asOfApril, expectedAsOfApril);
+
+    const aliceHistory = await store.listSupplierKybAttestations({
+      chainId,
+      sids: [sid],
+      registrarAccount: alice.address.toLowerCase()
+    });
+    assert.deepEqual(aliceHistory, [v1, v2]);
+  });
+});
+
+describe("visibility policies", () => {
+  it("appends signed visibility policy versions, returns latest with parsed rules, and rejects bad signature or duplicate version", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const viewerStageId = randomPlanId();
+    const targetStageA = randomPlanId();
+    const targetStageB = randomPlanId();
+    const dockId = randomPlanId();
+
+    const v1Fields = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 1,
+      rules: [
+        {
+          viewerStageId,
+          targetStageIds: [targetStageA],
+          includePrevious: true
+        }
+      ]
+    });
+    const v2Fields = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 2,
+      rules: [
+        {
+          viewerStageId,
+          targetStageIds: [targetStageA, targetStageB],
+          includeHistory: true,
+          viaDockId: dockId,
+          dockDirection: "incoming"
+        }
+      ]
+    });
+
+    await assert.rejects(
+      store.registerVisibilityPolicy({
+        ...v1Fields,
+        signature: await signVisibilityPolicy(v1Fields, bob)
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    assert.equal(
+      await store.getLatestVisibilityPolicy({
+        chainId,
+        planId,
+        planHash,
+        registeredBy: alice.address.toLowerCase()
+      }),
+      undefined
+    );
+
+    const v1 = await store.registerVisibilityPolicy({
+      ...v1Fields,
+      signature: await signVisibilityPolicy(v1Fields)
+    });
+    assert.equal(v1.version, 1);
+    assert.deepEqual(v1.rules, [
+      {
+        viewerStageId,
+        targetStageIds: [targetStageA],
+        includePrevious: true
+      }
+    ]);
+    assert.equal(v1.rulesJson, JSON.stringify(v1.rules));
+
+    const v2 = await store.registerVisibilityPolicy({
+      ...v2Fields,
+      signature: await signVisibilityPolicy(v2Fields)
+    });
+    assert.deepEqual(
+      await store.getLatestVisibilityPolicy({
+        chainId,
+        planId,
+        planHash,
+        registeredBy: alice.address.toLowerCase()
+      }),
+      v2
+    );
+
+    await assert.rejects(
+      store.registerVisibilityPolicy({
+        ...v2Fields,
+        signature: await signVisibilityPolicy(v2Fields)
+      }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+    );
+  });
+});
+
 function zhixuFields(overrides: Partial<ZhixuRecordFields> = {}): ZhixuRecordFields {
   return {
     chainId,
@@ -164,6 +486,43 @@ function zhixuFields(overrides: Partial<ZhixuRecordFields> = {}): ZhixuRecordFie
     schemaHash: `0x${"bb".repeat(32)}`,
     version: "1.0.0",
     registeredBy: alice.address.toLowerCase(),
+    ...overrides
+  };
+}
+
+function supplierProfileFields(
+  overrides: Partial<SupplierProfileRecordFields> = {}
+): SupplierProfileRecordFields {
+  return {
+    chainId,
+    sid: randomPlanId(),
+    version: 1,
+    entityType: "organization",
+    displayName: "Acme Supplier",
+    regions: ["cn-east"],
+    categories: ["logistics"],
+    capabilities: ["cold-chain"],
+    metadataUri: "ipfs://supplier-profile",
+    registeredBy: alice.address.toLowerCase(),
+    ...overrides
+  };
+}
+
+function supplierKybFields(
+  overrides: Partial<SupplierKybAttestationRecordFields> = {}
+): SupplierKybAttestationRecordFields {
+  return {
+    chainId,
+    sid: randomPlanId(),
+    version: 1,
+    registrarName: "Registrar Alpha",
+    level: "L2",
+    status: "attested",
+    attestedAt: "2026-05-01T00:00:00.000Z",
+    expiresAt: "2027-05-01T00:00:00.000Z",
+    proofHash: `0x${"cc".repeat(32)}`,
+    proofUri: "ipfs://kyb-proof",
+    registrarAccount: alice.address.toLowerCase(),
     ...overrides
   };
 }
@@ -183,4 +542,44 @@ function randomPlanId(): Hex {
 
 async function signZhixu(fields: ZhixuRecordFields, account = alice): Promise<Hex> {
   return await account.signTypedData(buildZhixuRecordTypedData(fields));
+}
+
+async function signSupplierProfile(
+  fields: SupplierProfileRecordFields,
+  account = alice
+): Promise<Hex> {
+  return await account.signTypedData(buildSupplierProfileRecordTypedData(fields));
+}
+
+async function signSupplierKyb(
+  fields: SupplierKybAttestationRecordFields,
+  account = alice
+): Promise<Hex> {
+  return await account.signTypedData(buildSupplierKybAttestationRecordTypedData(fields));
+}
+
+function visibilityPolicyFields(
+  overrides: Partial<VisibilityPolicyRecordFields> = {}
+): VisibilityPolicyRecordFields {
+  return {
+    chainId,
+    planId: randomPlanId(),
+    planHash: randomPlanId(),
+    version: 1,
+    rules: [
+      {
+        viewerStageId: randomPlanId(),
+        targetStageIds: [randomPlanId()]
+      }
+    ],
+    registeredBy: alice.address.toLowerCase(),
+    ...overrides
+  };
+}
+
+async function signVisibilityPolicy(
+  fields: VisibilityPolicyRecordFields,
+  account = alice
+): Promise<Hex> {
+  return await account.signTypedData(buildVisibilityPolicyRecordTypedData(fields));
 }

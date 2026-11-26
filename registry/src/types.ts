@@ -1,4 +1,22 @@
-// Zhixu registry DTOs: permissionless, content-addressed descriptor records.
+// Zhixu registry DTOs: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, and VisibilityPolicyRecord.
+
+import type {
+  SupplierKybAttestationStatus,
+  SupplierProfileEntityType,
+  SupplierProfileVisibility,
+  VisibilityDockDirection,
+  VisibilityPolicyRule,
+  VisibilityPolicyRuleInput
+} from "@uvp-eth/protocol-bindings";
+
+export type {
+  SupplierKybAttestationStatus,
+  SupplierProfileEntityType,
+  SupplierProfileVisibility,
+  VisibilityDockDirection,
+  VisibilityPolicyRule,
+  VisibilityPolicyRuleInput
+};
 
 export interface ZhixuRecordKey {
   readonly chainId: number;
@@ -19,6 +37,137 @@ export interface SignedZhixuRecordInput extends ZhixuRecordFields {
 }
 
 export interface ZhixuRecord extends ZhixuRecordFields {
+  readonly signature: string;
+  readonly createdAt: string;
+}
+
+export interface SupplierProfileLookupKey {
+  readonly chainId: number;
+  readonly sid: string;
+}
+
+export interface SupplierProfileRecordKey extends SupplierProfileLookupKey {
+  readonly version: number;
+}
+
+export interface SupplierProfileRecordFields extends SupplierProfileRecordKey {
+  readonly entityType: SupplierProfileEntityType;
+  readonly displayName: string;
+  readonly regions?: readonly string[];
+  readonly categories?: readonly string[];
+  readonly capabilities?: readonly string[];
+  readonly ownerSid?: string;
+  readonly codeAuditUri?: string;
+  readonly metadataUri?: string;
+  readonly visibility?: SupplierProfileVisibility;
+  readonly registeredBy: string;
+}
+
+export interface SignedSupplierProfileRecordInput extends SupplierProfileRecordFields {
+  readonly signature: string;
+}
+
+export interface SupplierProfileRecord {
+  readonly chainId: number;
+  readonly sid: string;
+  readonly version: number;
+  readonly entityType: SupplierProfileEntityType;
+  readonly displayName: string;
+  readonly regions: readonly string[];
+  readonly categories: readonly string[];
+  readonly capabilities: readonly string[];
+  readonly ownerSid: string;
+  readonly codeAuditUri?: string;
+  readonly metadataUri?: string;
+  readonly visibility: SupplierProfileVisibility;
+  readonly registeredBy: string;
+  readonly signature: string;
+  readonly createdAt: string;
+}
+
+export interface ListLatestSupplierProfilesQuery {
+  readonly chainId: number;
+  readonly sids?: readonly string[];
+  readonly region?: string;
+  readonly category?: string;
+  readonly capability?: string;
+  readonly visibility?: SupplierProfileVisibility;
+}
+
+export interface SupplierKybAttestationRecordKey {
+  readonly chainId: number;
+  readonly sid: string;
+  readonly registrarAccount: string;
+  readonly version: number;
+}
+
+export interface SupplierKybAttestationRecordFields extends SupplierKybAttestationRecordKey {
+  readonly registrarSid?: string;
+  readonly registrarName: string;
+  readonly level: string;
+  readonly status: SupplierKybAttestationStatus;
+  readonly attestedAt: string;
+  readonly expiresAt?: string;
+  readonly proofHash: string;
+  readonly proofUri?: string;
+}
+
+export interface SignedSupplierKybAttestationRecordInput extends SupplierKybAttestationRecordFields {
+  readonly signature: string;
+}
+
+export interface SupplierKybAttestationRecord {
+  readonly chainId: number;
+  readonly sid: string;
+  readonly version: number;
+  readonly registrarSid: string;
+  readonly registrarName: string;
+  readonly level: string;
+  readonly status: SupplierKybAttestationStatus;
+  readonly attestedAt: string;
+  readonly expiresAt?: string;
+  readonly proofHash: string;
+  readonly proofUri?: string;
+  readonly registrarAccount: string;
+  readonly signature: string;
+  readonly createdAt: string;
+}
+
+export interface ListSupplierKybAttestationsQuery {
+  readonly chainId: number;
+  readonly sid?: string;
+  readonly sids?: readonly string[];
+  readonly registrarAccount?: string;
+  readonly asOf?: string;
+}
+
+export interface VisibilityPolicyLookupKey {
+  readonly chainId: number;
+  readonly planId: string;
+  readonly planHash: string;
+  readonly registeredBy: string;
+}
+
+export interface VisibilityPolicyRecordKey extends VisibilityPolicyLookupKey {
+  readonly version: number;
+}
+
+export interface VisibilityPolicyRecordFields extends VisibilityPolicyRecordKey {
+  readonly rules: readonly VisibilityPolicyRuleInput[];
+}
+
+export interface SignedVisibilityPolicyRecordInput extends VisibilityPolicyRecordFields {
+  readonly signature: string;
+}
+
+export interface VisibilityPolicyRecord {
+  readonly chainId: number;
+  readonly planId: string;
+  readonly planHash: string;
+  readonly version: number;
+  readonly rules: readonly VisibilityPolicyRule[];
+  readonly rulesJson: string;
+  readonly registeredBy: string;
   readonly signature: string;
   readonly createdAt: string;
 }

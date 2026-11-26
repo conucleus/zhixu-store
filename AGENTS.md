@@ -7,9 +7,10 @@
 `zhixu-registry` 是非用户面的数据登记层（原 `zhixu-store` 的商店/运营台 UI 已删除）。
 仓库只有一个包：
 
-- `registry/`：`@uvp-eth/zhixu-registry` —— `ZhixuRecord`（zhixu 自述登记）的
-  库形态数据层。EIP-712 `UVPZhixuRegistry/1`、写时验签、append-only Postgres
-  store + migrations、opaque refs。
+- `registry/`：`@uvp-eth/zhixu-registry` —— `ZhixuRecord`（zhixu 自述登记）、
+  `SupplierProfileRecord`（Supplier 档案，含 `visibility`）、`SupplierKybAttestationRecord`
+  （Registrar KYB 背书摘要）与 `VisibilityPolicyRecord`（秩序跨阶段可见性策略）的库形态数据层。EIP-712 `UVPZhixuRegistry/1`、
+  写时验签、append-only Postgres store + migrations、opaque refs。
 
 边界与不做事项见 [STORE-CHARTER.md](./STORE-CHARTER.md)；包内说明见
 [registry/README.md](./registry/README.md)。
@@ -17,11 +18,11 @@
 ## 硬规则
 
 1. **不加用户面。** 无 UI、无 HTTP server、无 marketplace/推荐/排序。
-2. **当前阶段不审核、不背书、不治理。** 本阶段 schema/API 不含 approval/status/
-   curation/verified/KYC/KYB 字段；登记 permissionless，登记 ≠ 背书。后续阶段的
-   supplier KYC/KYB 资料与审批记录由本组件承载（追加式记录，不改历史）。
+2. **不存证件原件、不做主观评分。** `ZhixuRecord` 与 `SupplierProfileRecord` 登记
+   permissionless（登记 ≠ 背书）；`SupplierKybAttestationRecord` 只承载 Registrar
+   签名的追加式 KYB 背书摘要（含 `proofHash`/`proofUri`），不存证件原件、不做主观评分。
 3. **写必须验签。** 任何写路径先验 EIP-712 签名；签名不符显式失败；只追加、
-   唯一键、重复报错，不提供 update/approve。
+   唯一键、重复报错，不提供 update/delete。
 4. **不当事实来源。** 不解释合约、不裁决真伪、不参与订单授权、不做第二身份登记；
    只存 opaque refs，不存正文/密钥/凭据。
 5. **无兼容层。** 删除即删除：不保留旧 app、旧 store 字段、旧接口 re-export。

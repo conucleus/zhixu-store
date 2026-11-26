@@ -1,7 +1,14 @@
-// Postgres-backed registry: verifies the wallet signature, then appends one immutable row per key.
+// Postgres-backed registry: verifies wallet signatures, then appends immutable rows per key.
 
 import type { Pool, QueryResultRow } from "pg";
 import {
+  normalizeListLatestSupplierProfilesQuery,
+  normalizeListSupplierKybAttestationsQuery,
+  normalizeSupplierKybAttestationRecordFields,
+  normalizeSupplierProfileLookupKey,
+  normalizeSupplierProfileRecordFields,
+  normalizeVisibilityPolicyLookupKey,
+  normalizeVisibilityPolicyRecordFields,
   normalizeZhixuRecordFields,
   normalizeZhixuRecordKey,
   requireSignature
@@ -9,11 +16,30 @@ import {
 import { RegistryEntryConflictError } from "../errors.js";
 import type { ZhixuRegistryStore } from "../store.js";
 import type {
+  ListLatestSupplierProfilesQuery,
+  ListSupplierKybAttestationsQuery,
+  SignedSupplierKybAttestationRecordInput,
+  SignedSupplierProfileRecordInput,
+  SignedVisibilityPolicyRecordInput,
   SignedZhixuRecordInput,
+  SupplierKybAttestationRecord,
+  SupplierKybAttestationStatus,
+  SupplierProfileEntityType,
+  SupplierProfileLookupKey,
+  SupplierProfileRecord,
+  SupplierProfileVisibility,
+  VisibilityPolicyLookupKey,
+  VisibilityPolicyRecord,
+  VisibilityPolicyRule,
   ZhixuRecord,
   ZhixuRecordKey
 } from "../types.js";
-import { assertZhixuRecordSignature } from "../verify.js";
+import {
+  assertSupplierKybAttestationRecordSignature,
+  assertSupplierProfileRecordSignature,
+  assertVisibilityPolicyRecordSignature,
+  assertZhixuRecordSignature
+} from "../verify.js";
 
 const ZHIXU_RECORD_COLUMNS = [
   "chain_id",
@@ -28,6 +54,52 @@ const ZHIXU_RECORD_COLUMNS = [
   "created_at"
 ].join(", ");
 
+const SUPPLIER_PROFILE_COLUMNS = [
+  "chain_id",
+  "sid",
+  "version",
+  "entity_type",
+  "display_name",
+  "regions",
+  "categories",
+  "capabilities",
+  "owner_sid",
+  "code_audit_uri",
+  "metadata_uri",
+  "visibility",
+  "registered_by",
+  "signature",
+  "created_at"
+].join(", ");
+
+const SUPPLIER_KYB_ATTESTATION_COLUMNS = [
+  "chain_id",
+  "sid",
+  "version",
+  "registrar_sid",
+  "registrar_name",
+  "level",
+  "status",
+  "attested_at",
+  "expires_at",
+  "proof_hash",
+  "proof_uri",
+  "registrar_account",
+  "signature",
+  "created_at"
+].join(", ");
+
+const VISIBILITY_POLICY_COLUMNS = [
+  "chain_id",
+  "plan_id",
+  "plan_hash",
+  "version",
+  "rules_json",
+  "registered_by",
+  "signature",
+  "created_at"
+].join(", ");
+
 interface ZhixuRecordRow extends QueryResultRow {
   readonly chain_id: string;
   readonly plan_id: string;
@@ -36,6 +108,52 @@ interface ZhixuRecordRow extends QueryResultRow {
   readonly descriptor_hash: string | null;
   readonly schema_hash: string | null;
   readonly version: string | null;
+  readonly registered_by: string;
+  readonly signature: string;
+  readonly created_at: Date;
+}
+
+interface SupplierProfileRow extends QueryResultRow {
+  readonly chain_id: string;
+  readonly sid: string;
+  readonly version: string;
+  readonly entity_type: SupplierProfileEntityType;
+  readonly display_name: string;
+  readonly regions: readonly string[];
+  readonly categories: readonly string[];
+  readonly capabilities: readonly string[];
+  readonly owner_sid: string;
+  readonly code_audit_uri: string | null;
+  readonly metadata_uri: string | null;
+  readonly visibility: SupplierProfileVisibility;
+  readonly registered_by: string;
+  readonly signature: string;
+  readonly created_at: Date;
+}
+
+interface SupplierKybAttestationRow extends QueryResultRow {
+  readonly chain_id: string;
+  readonly sid: string;
+  readonly version: string;
+  readonly registrar_sid: string;
+  readonly registrar_name: string;
+  readonly level: string;
+  readonly status: SupplierKybAttestationStatus;
+  readonly attested_at: string;
+  readonly expires_at: string | null;
+  readonly proof_hash: string;
+  readonly proof_uri: string | null;
+  readonly registrar_account: string;
+  readonly signature: string;
+  readonly created_at: Date;
+}
+
+interface VisibilityPolicyRow extends QueryResultRow {
+  readonly chain_id: string;
+  readonly plan_id: string;
+  readonly plan_hash: string;
+  readonly version: string;
+  readonly rules_json: string;
   readonly registered_by: string;
   readonly signature: string;
   readonly created_at: Date;
@@ -100,6 +218,252 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     const row = result.rows[0];
     return row ? zhixuRecordFromRow(row) : undefined;
   }
+
+  async registerSupplierProfile(
+    input: SignedSupplierProfileRecordInput
+  ): Promise<SupplierProfileRecord> {
+    const fields = normalizeSupplierProfileRecordFields(input);
+    const signature = requireSignature(input.signature);
+    await assertSupplierProfileRecordSignature(fields, signature);
+
+    const result = await this.#pool.query<SupplierProfileRow>(
+      `INSERT INTO zhixu_registry_supplier_profiles (${SUPPLIER_PROFILE_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       ON CONFLICT (chain_id, sid, version) DO NOTHING
+       RETURNING ${SUPPLIER_PROFILE_COLUMNS}`,
+      [
+        fields.chainId,
+        fields.sid,
+        fields.version,
+        fields.entityType,
+        fields.displayName,
+        fields.regions,
+        fields.categories,
+        fields.capabilities,
+        fields.ownerSid,
+        fields.codeAuditUri ?? null,
+        fields.metadataUri ?? null,
+        fields.visibility,
+        fields.registeredBy,
+        signature,
+        this.#now().toISOString()
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new RegistryEntryConflictError(
+        "supplier profile record already exists for this chainId/sid/version",
+        {
+          chainId: fields.chainId,
+          sid: fields.sid,
+          version: fields.version
+        }
+      );
+    }
+    return supplierProfileFromRow(row);
+  }
+
+  async getLatestSupplierProfile(
+    key: SupplierProfileLookupKey
+  ): Promise<SupplierProfileRecord | undefined> {
+    const normalized = normalizeSupplierProfileLookupKey(key);
+    const result = await this.#pool.query<SupplierProfileRow>(
+      `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM zhixu_registry_supplier_profiles
+       WHERE chain_id = $1 AND sid = $2
+       ORDER BY version DESC
+       LIMIT 1`,
+      [normalized.chainId, normalized.sid]
+    );
+    const row = result.rows[0];
+    return row ? supplierProfileFromRow(row) : undefined;
+  }
+
+  async listLatestSupplierProfiles(
+    query: ListLatestSupplierProfilesQuery
+  ): Promise<readonly SupplierProfileRecord[]> {
+    const normalized = normalizeListLatestSupplierProfilesQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    const innerConditions = ["chain_id = $1"];
+    if (normalized.sids !== undefined) {
+      params.push(normalized.sids);
+      innerConditions.push(`sid = ANY($${params.length}::text[])`);
+    }
+
+    const outerConditions: string[] = [];
+    if (normalized.region !== undefined) {
+      params.push(normalized.region);
+      outerConditions.push(`$${params.length} = ANY(latest.regions)`);
+    }
+    if (normalized.category !== undefined) {
+      params.push(normalized.category);
+      outerConditions.push(`$${params.length} = ANY(latest.categories)`);
+    }
+    if (normalized.capability !== undefined) {
+      params.push(normalized.capability);
+      outerConditions.push(`$${params.length} = ANY(latest.capabilities)`);
+    }
+    if (normalized.visibility !== undefined) {
+      params.push(normalized.visibility);
+      outerConditions.push(`latest.visibility = $${params.length}`);
+    }
+
+    const outerWhere =
+      outerConditions.length > 0 ? `WHERE ${outerConditions.join(" AND ")}` : "";
+    const result = await this.#pool.query<SupplierProfileRow>(
+      `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM (
+         SELECT DISTINCT ON (sid) ${SUPPLIER_PROFILE_COLUMNS}
+         FROM zhixu_registry_supplier_profiles
+         WHERE ${innerConditions.join(" AND ")}
+         ORDER BY sid ASC, version DESC
+       ) AS latest
+       ${outerWhere}
+       ORDER BY latest.sid ASC`,
+      params
+    );
+    return result.rows.map(supplierProfileFromRow);
+  }
+
+  async listSupplierProfileHistory(
+    key: SupplierProfileLookupKey
+  ): Promise<readonly SupplierProfileRecord[]> {
+    const normalized = normalizeSupplierProfileLookupKey(key);
+    const result = await this.#pool.query<SupplierProfileRow>(
+      `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM zhixu_registry_supplier_profiles
+       WHERE chain_id = $1 AND sid = $2
+       ORDER BY version ASC`,
+      [normalized.chainId, normalized.sid]
+    );
+    return result.rows.map(supplierProfileFromRow);
+  }
+
+  async registerSupplierKybAttestation(
+    input: SignedSupplierKybAttestationRecordInput
+  ): Promise<SupplierKybAttestationRecord> {
+    const fields = normalizeSupplierKybAttestationRecordFields(input);
+    const signature = requireSignature(input.signature);
+    await assertSupplierKybAttestationRecordSignature(fields, signature);
+
+    const result = await this.#pool.query<SupplierKybAttestationRow>(
+      `INSERT INTO zhixu_registry_supplier_kyb_attestations (${SUPPLIER_KYB_ATTESTATION_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       ON CONFLICT (chain_id, sid, registrar_account, version) DO NOTHING
+       RETURNING ${SUPPLIER_KYB_ATTESTATION_COLUMNS}`,
+      [
+        fields.chainId,
+        fields.sid,
+        fields.version,
+        fields.registrarSid,
+        fields.registrarName,
+        fields.level,
+        fields.status,
+        fields.attestedAt,
+        fields.expiresAt ?? null,
+        fields.proofHash,
+        fields.proofUri ?? null,
+        fields.registrarAccount,
+        signature,
+        this.#now().toISOString()
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new RegistryEntryConflictError(
+        "supplier kyb attestation record already exists for this chainId/sid/registrarAccount/version",
+        {
+          chainId: fields.chainId,
+          sid: fields.sid,
+          registrarAccount: fields.registrarAccount,
+          version: fields.version
+        }
+      );
+    }
+    return supplierKybAttestationFromRow(row);
+  }
+
+  async listSupplierKybAttestations(
+    query: ListSupplierKybAttestationsQuery
+  ): Promise<readonly SupplierKybAttestationRecord[]> {
+    const normalized = normalizeListSupplierKybAttestationsQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    const conditions = ["chain_id = $1"];
+    if (normalized.sid !== undefined) {
+      params.push(normalized.sid);
+      conditions.push(`sid = $${params.length}`);
+    }
+    if (normalized.sids !== undefined) {
+      params.push(normalized.sids);
+      conditions.push(`sid = ANY($${params.length}::text[])`);
+    }
+    if (normalized.registrarAccount !== undefined) {
+      params.push(normalized.registrarAccount);
+      conditions.push(`registrar_account = $${params.length}`);
+    }
+    if (normalized.asOf !== undefined) {
+      params.push(normalized.asOf);
+      conditions.push(`attested_at <= $${params.length}`);
+    }
+    const result = await this.#pool.query<SupplierKybAttestationRow>(
+      `SELECT ${SUPPLIER_KYB_ATTESTATION_COLUMNS} FROM zhixu_registry_supplier_kyb_attestations
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY sid ASC, registrar_account ASC, version ASC`,
+      params
+    );
+    return result.rows.map(supplierKybAttestationFromRow);
+  }
+
+  async registerVisibilityPolicy(
+    input: SignedVisibilityPolicyRecordInput
+  ): Promise<VisibilityPolicyRecord> {
+    const fields = normalizeVisibilityPolicyRecordFields(input);
+    const signature = requireSignature(input.signature);
+    await assertVisibilityPolicyRecordSignature(fields, signature);
+
+    const result = await this.#pool.query<VisibilityPolicyRow>(
+      `INSERT INTO zhixu_registry_visibility_policies (${VISIBILITY_POLICY_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (chain_id, plan_id, plan_hash, registered_by, version) DO NOTHING
+       RETURNING ${VISIBILITY_POLICY_COLUMNS}`,
+      [
+        fields.chainId,
+        fields.planId,
+        fields.planHash,
+        fields.version,
+        fields.rulesJson,
+        fields.registeredBy,
+        signature,
+        this.#now().toISOString()
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new RegistryEntryConflictError(
+        "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
+        {
+          chainId: fields.chainId,
+          planId: fields.planId,
+          planHash: fields.planHash,
+          registeredBy: fields.registeredBy,
+          version: fields.version
+        }
+      );
+    }
+    return visibilityPolicyFromRow(row);
+  }
+
+  async getLatestVisibilityPolicy(
+    key: VisibilityPolicyLookupKey
+  ): Promise<VisibilityPolicyRecord | undefined> {
+    const normalized = normalizeVisibilityPolicyLookupKey(key);
+    const result = await this.#pool.query<VisibilityPolicyRow>(
+      `SELECT ${VISIBILITY_POLICY_COLUMNS} FROM zhixu_registry_visibility_policies
+       WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4
+       ORDER BY version DESC
+       LIMIT 1`,
+      [normalized.chainId, normalized.planId, normalized.planHash, normalized.registeredBy]
+    );
+    const row = result.rows[0];
+    return row ? visibilityPolicyFromRow(row) : undefined;
+  }
 }
 
 function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {
@@ -111,6 +475,59 @@ function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {
     ...(row.descriptor_hash !== null ? { descriptorHash: row.descriptor_hash } : {}),
     ...(row.schema_hash !== null ? { schemaHash: row.schema_hash } : {}),
     ...(row.version !== null ? { version: row.version } : {}),
+    registeredBy: row.registered_by,
+    signature: row.signature,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function supplierProfileFromRow(row: SupplierProfileRow): SupplierProfileRecord {
+  return {
+    chainId: Number(row.chain_id),
+    sid: row.sid,
+    version: Number(row.version),
+    entityType: row.entity_type,
+    displayName: row.display_name,
+    regions: row.regions,
+    categories: row.categories,
+    capabilities: row.capabilities,
+    ownerSid: row.owner_sid,
+    ...(row.code_audit_uri !== null ? { codeAuditUri: row.code_audit_uri } : {}),
+    ...(row.metadata_uri !== null ? { metadataUri: row.metadata_uri } : {}),
+    visibility: row.visibility,
+    registeredBy: row.registered_by,
+    signature: row.signature,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function supplierKybAttestationFromRow(row: SupplierKybAttestationRow): SupplierKybAttestationRecord {
+  return {
+    chainId: Number(row.chain_id),
+    sid: row.sid,
+    version: Number(row.version),
+    registrarSid: row.registrar_sid,
+    registrarName: row.registrar_name,
+    level: row.level,
+    status: row.status,
+    attestedAt: row.attested_at,
+    ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
+    proofHash: row.proof_hash,
+    ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
+    registrarAccount: row.registrar_account,
+    signature: row.signature,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function visibilityPolicyFromRow(row: VisibilityPolicyRow): VisibilityPolicyRecord {
+  return {
+    chainId: Number(row.chain_id),
+    planId: row.plan_id,
+    planHash: row.plan_hash,
+    version: Number(row.version),
+    rules: JSON.parse(row.rules_json) as readonly VisibilityPolicyRule[],
+    rulesJson: row.rules_json,
     registeredBy: row.registered_by,
     signature: row.signature,
     createdAt: row.created_at.toISOString()

@@ -1,4 +1,4 @@
-// Library entrypoint: permissionless zhixu descriptor records, no HTTP/UI and no identity registry.
+// Library entrypoint: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, and VisibilityPolicyRecord store; no HTTP/UI and no identity registry.
 
 export * from "./types.js";
 export * from "./errors.js";
