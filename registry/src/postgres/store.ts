@@ -2,9 +2,13 @@
 
 import type { Pool, QueryResult, QueryResultRow } from "pg";
 import {
+  normalizeDisclosureReceiptRecordInput,
+  normalizeListDisclosureReceiptsQuery,
   normalizeListLatestSupplierProfilesQuery,
   normalizeListSupplierKybAttestationsQuery,
   normalizeListSupplierProfileHistoryQuery,
+  normalizeListUnanchoredDisclosureReceiptsQuery,
+  normalizeMarkDisclosureReceiptsAnchoredInput,
   normalizeSupplierKybAttestationRecordFields,
   normalizeSupplierProfileLookupKey,
   normalizeSupplierProfileRecordFields,
@@ -17,10 +21,16 @@ import {
 import { RegistryEntryConflictError, RegistryStorageError } from "../errors.js";
 import type { ZhixuRegistryStore } from "../store.js";
 import type {
+  DisclosureReceiptRecord,
+  DisclosureReceiptRecordInput,
+  DisclosureScope,
+  ListDisclosureReceiptsQuery,
   ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
+  ListUnanchoredDisclosureReceiptsQuery,
+  MarkDisclosureReceiptsAnchoredInput,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
@@ -38,6 +48,7 @@ import type {
   ZhixuRecordKey
 } from "../types.js";
 import {
+  assertDisclosureRequestSignature,
   assertSupplierKybAttestationRecordSignature,
   assertSupplierProfileRecordSignature,
   assertVisibilityPolicyRecordSignature,
@@ -103,6 +114,32 @@ const VISIBILITY_POLICY_COLUMNS = [
   "created_at"
 ].join(", ");
 
+const DISCLOSURE_RECEIPT_COLUMNS = [
+  "receipt_id",
+  "chain_id",
+  "viewer_account",
+  "viewer_sid",
+  "target_sid",
+  "disclosed_sids",
+  "plan_id",
+  "order_id",
+  "scope",
+  "purpose",
+  "disclosed_hash",
+  "salt",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "viewer_signature",
+  "policy_version",
+  "as_of_block",
+  "commitment_tx_hash",
+  "anchor_root",
+  "anchor_tx_hash",
+  "merkle_proof_json",
+  "created_at"
+].join(", ");
+
 interface ZhixuRecordRow extends QueryResultRow {
   readonly chain_id: string;
   readonly plan_id: string;
@@ -159,6 +196,32 @@ interface VisibilityPolicyRow extends QueryResultRow {
   readonly rules_json: string;
   readonly registered_by: string;
   readonly signature: string;
+  readonly created_at: Date;
+}
+
+interface DisclosureReceiptRow extends QueryResultRow {
+  readonly receipt_id: string;
+  readonly chain_id: string;
+  readonly viewer_account: string;
+  readonly viewer_sid: string;
+  readonly target_sid: string;
+  readonly disclosed_sids: readonly string[];
+  readonly plan_id: string;
+  readonly order_id: string;
+  readonly scope: DisclosureScope;
+  readonly purpose: string;
+  readonly disclosed_hash: string;
+  readonly salt: string;
+  readonly nonce: string;
+  readonly issued_at: string;
+  readonly expires_at: string;
+  readonly viewer_signature: string;
+  readonly policy_version: string | null;
+  readonly as_of_block: string | null;
+  readonly commitment_tx_hash: string | null;
+  readonly anchor_root: string | null;
+  readonly anchor_tx_hash: string | null;
+  readonly merkle_proof_json: string | null;
   readonly created_at: Date;
 }
 
@@ -481,7 +544,7 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     }
     if (normalized.asOf !== undefined) {
       params.push(normalized.asOf);
-      conditions.push(`attested_at <= $${params.length}`);
+      conditions.push(`attested_at::timestamptz <= $${params.length}::timestamptz`);
     }
     params.push(normalized.limit);
     const limitParam = params.length;
@@ -553,6 +616,120 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     );
     const row = result.rows[0];
     return row ? visibilityPolicyFromRow(row) : undefined;
+  }
+
+  async recordDisclosureReceipt(
+    input: DisclosureReceiptRecordInput
+  ): Promise<DisclosureReceiptRecord> {
+    const fields = normalizeDisclosureReceiptRecordInput(input);
+    await assertDisclosureRequestSignature(
+      {
+        chainId: fields.chainId,
+        viewer: fields.viewerAccount,
+        targetSid: fields.targetSid,
+        planId: fields.planId,
+        orderId: fields.orderId,
+        scope: fields.scope,
+        purpose: fields.purpose,
+        nonce: fields.nonce,
+        issuedAt: fields.issuedAt,
+        expiresAt: fields.expiresAt
+      },
+      fields.viewerSignature
+    );
+
+    const result = await this.#query<DisclosureReceiptRow>(
+      "recordDisclosureReceipt",
+      `INSERT INTO zhixu_registry_disclosure_receipts (${DISCLOSURE_RECEIPT_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, $20)
+       ON CONFLICT (chain_id, viewer_account, nonce) DO NOTHING
+       RETURNING ${DISCLOSURE_RECEIPT_COLUMNS}`,
+      [
+        fields.receiptId,
+        fields.chainId,
+        fields.viewerAccount,
+        fields.viewerSid,
+        fields.targetSid,
+        fields.disclosedSids,
+        fields.planId,
+        fields.orderId,
+        fields.scope,
+        fields.purpose,
+        fields.disclosedHash,
+        fields.salt,
+        fields.nonce,
+        fields.issuedAt,
+        fields.expiresAt,
+        fields.viewerSignature,
+        fields.policyVersion ?? null,
+        fields.asOfBlock ?? null,
+        fields.commitmentTxHash ?? null,
+        this.#now().toISOString()
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new RegistryEntryConflictError(
+        "disclosure receipt already exists for this chainId/viewerAccount/nonce",
+        {
+          chainId: fields.chainId,
+          viewerAccount: fields.viewerAccount,
+          nonce: fields.nonce
+        }
+      );
+    }
+    return disclosureReceiptFromRow(row);
+  }
+
+  async listDisclosureReceiptsByTarget(
+    query: ListDisclosureReceiptsQuery
+  ): Promise<readonly DisclosureReceiptRecord[]> {
+    const normalized = normalizeListDisclosureReceiptsQuery(query);
+    const result = await this.#query<DisclosureReceiptRow>(
+      "listDisclosureReceiptsByTarget",
+      `SELECT ${DISCLOSURE_RECEIPT_COLUMNS} FROM zhixu_registry_disclosure_receipts
+       WHERE chain_id = $1 AND (target_sid = $2 OR disclosed_sids @> ARRAY[$2]::text[])
+       ORDER BY created_at DESC, receipt_id ASC
+       LIMIT $3`,
+      [normalized.chainId, normalized.targetSid, normalized.limit]
+    );
+    return result.rows.map(disclosureReceiptFromRow);
+  }
+
+  async listUnanchoredDisclosureReceipts(
+    query: ListUnanchoredDisclosureReceiptsQuery
+  ): Promise<readonly DisclosureReceiptRecord[]> {
+    const normalized = normalizeListUnanchoredDisclosureReceiptsQuery(query);
+    const result = await this.#query<DisclosureReceiptRow>(
+      "listUnanchoredDisclosureReceipts",
+      `SELECT ${DISCLOSURE_RECEIPT_COLUMNS} FROM zhixu_registry_disclosure_receipts
+       WHERE chain_id = $1 AND anchor_root IS NULL
+       ORDER BY created_at ASC, receipt_id ASC
+       LIMIT $2`,
+      [normalized.chainId, normalized.limit]
+    );
+    return result.rows.map(disclosureReceiptFromRow);
+  }
+
+  async markReceiptsAnchored(input: MarkDisclosureReceiptsAnchoredInput): Promise<number> {
+    const normalized = normalizeMarkDisclosureReceiptsAnchoredInput(input);
+    const receiptIds = normalized.entries.map((entry) => entry.receiptId);
+    const merkleProofJsons = normalized.entries.map((entry) => JSON.stringify(entry.merkleProof));
+    const result = await this.#query(
+      "markReceiptsAnchored",
+      `UPDATE zhixu_registry_disclosure_receipts AS r
+       SET anchor_root = $1, anchor_tx_hash = $2, merkle_proof_json = v.merkle_proof_json
+       FROM unnest($3::text[], $4::text[]) AS v(receipt_id, merkle_proof_json)
+       WHERE r.chain_id = $5 AND r.receipt_id = v.receipt_id AND r.anchor_root IS NULL`,
+      [
+        normalized.anchorRoot,
+        normalized.anchorTxHash,
+        receiptIds,
+        merkleProofJsons,
+        normalized.chainId
+      ]
+    );
+    return result.rowCount ?? 0;
   }
 }
 
@@ -641,6 +818,36 @@ function visibilityPolicyFromRow(row: VisibilityPolicyRow): VisibilityPolicyReco
     rulesJson: row.rules_json,
     registeredBy: row.registered_by,
     signature: row.signature,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function disclosureReceiptFromRow(row: DisclosureReceiptRow): DisclosureReceiptRecord {
+  return {
+    receiptId: row.receipt_id,
+    chainId: Number(row.chain_id),
+    viewerAccount: row.viewer_account,
+    viewerSid: row.viewer_sid,
+    targetSid: row.target_sid,
+    disclosedSids: row.disclosed_sids,
+    planId: row.plan_id,
+    orderId: row.order_id,
+    scope: row.scope,
+    purpose: row.purpose,
+    disclosedHash: row.disclosed_hash,
+    salt: row.salt,
+    nonce: row.nonce,
+    issuedAt: Number(row.issued_at),
+    expiresAt: Number(row.expires_at),
+    viewerSignature: row.viewer_signature,
+    ...(row.policy_version !== null ? { policyVersion: Number(row.policy_version) } : {}),
+    ...(row.as_of_block !== null ? { asOfBlock: row.as_of_block } : {}),
+    ...(row.commitment_tx_hash !== null ? { commitmentTxHash: row.commitment_tx_hash } : {}),
+    ...(row.anchor_root !== null ? { anchorRoot: row.anchor_root } : {}),
+    ...(row.anchor_tx_hash !== null ? { anchorTxHash: row.anchor_tx_hash } : {}),
+    ...(row.merkle_proof_json !== null
+      ? { merkleProof: JSON.parse(row.merkle_proof_json) as readonly string[] }
+      : {}),
     createdAt: row.created_at.toISOString()
   };
 }

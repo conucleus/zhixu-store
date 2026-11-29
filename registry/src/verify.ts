@@ -2,10 +2,12 @@
 
 import { verifyTypedData, type Hex } from "viem";
 import {
+  buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
   buildVisibilityPolicyRecordTypedData,
-  buildZhixuRecordTypedData
+  buildZhixuRecordTypedData,
+  type DisclosureRequestTypedDataInput
 } from "@uvp-eth/protocol-bindings";
 import { requireSignature } from "./canonical.js";
 import { RegistrySignatureError } from "./errors.js";
@@ -86,6 +88,24 @@ export async function assertVisibilityPolicyRecordSignature(
     throw new RegistrySignatureError(
       "visibility policy record signature does not match registeredBy"
     );
+  }
+}
+
+export async function assertDisclosureRequestSignature(
+  fields: DisclosureRequestTypedDataInput,
+  signature: string
+): Promise<void> {
+  const typed = buildDisclosureRequestTypedData(fields);
+  const valid = await verifySignature({
+    address: typed.message.viewer,
+    domain: typed.domain,
+    types: typed.types,
+    primaryType: typed.primaryType,
+    message: typed.message,
+    signature: requireSignature(signature)
+  });
+  if (!valid) {
+    throw new RegistrySignatureError("disclosure request signature does not match viewer");
   }
 }
 

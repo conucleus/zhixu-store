@@ -1,6 +1,7 @@
-// Zhixu registry DTOs: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, and VisibilityPolicyRecord.
+// Zhixu registry DTOs: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
 
 import type {
+  DisclosureScope,
   SupplierKybAttestationStatus,
   SupplierProfileEntityType,
   SupplierProfileVisibility,
@@ -10,6 +11,7 @@ import type {
 } from "@uvp-eth/protocol-bindings";
 
 export type {
+  DisclosureScope,
   SupplierKybAttestationStatus,
   SupplierProfileEntityType,
   SupplierProfileVisibility,
@@ -188,4 +190,74 @@ export interface VisibilityPolicyRecord {
   readonly registeredBy: string;
   readonly signature: string;
   readonly createdAt: string;
+}
+
+export interface DisclosureReceiptRecordInput {
+  readonly chainId: number;
+  readonly viewerAccount: string;
+  readonly viewerSid: string;
+  readonly targetSid?: string;
+  readonly disclosedSids?: readonly string[];
+  readonly planId?: string;
+  readonly orderId?: string;
+  readonly scope: DisclosureScope;
+  readonly purpose: string;
+  readonly disclosedHash: string;
+  readonly salt: string;
+  readonly nonce: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly viewerSignature: string;
+  readonly policyVersion?: number;
+  readonly asOfBlock?: string;
+  readonly commitmentTxHash?: string;
+}
+
+export interface DisclosureReceiptRecord {
+  readonly receiptId: string;
+  readonly chainId: number;
+  readonly viewerAccount: string;
+  readonly viewerSid: string;
+  readonly targetSid: string;
+  readonly disclosedSids: readonly string[];
+  readonly planId: string;
+  readonly orderId: string;
+  readonly scope: DisclosureScope;
+  readonly purpose: string;
+  readonly disclosedHash: string;
+  readonly salt: string;
+  readonly nonce: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly viewerSignature: string;
+  readonly policyVersion?: number;
+  readonly asOfBlock?: string;
+  readonly commitmentTxHash?: string;
+  readonly anchorRoot?: string;
+  readonly anchorTxHash?: string;
+  readonly merkleProof?: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface ListDisclosureReceiptsQuery {
+  readonly chainId: number;
+  readonly targetSid: string;
+  readonly limit?: number;
+}
+
+export interface ListUnanchoredDisclosureReceiptsQuery {
+  readonly chainId: number;
+  readonly limit?: number;
+}
+
+export interface AnchoredDisclosureReceiptProof {
+  readonly receiptId: string;
+  readonly merkleProof: readonly string[];
+}
+
+export interface MarkDisclosureReceiptsAnchoredInput {
+  readonly chainId: number;
+  readonly anchorRoot: string;
+  readonly anchorTxHash: string;
+  readonly entries: readonly AnchoredDisclosureReceiptProof[];
 }

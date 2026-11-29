@@ -1,10 +1,15 @@
-// Storage contract for the zhixu registry: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, and VisibilityPolicyRecord.
+// Storage contract for the zhixu registry: append-only ZhixuRecord, SupplierProfileRecord, SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
 
 import type {
+  DisclosureReceiptRecord,
+  DisclosureReceiptRecordInput,
+  ListDisclosureReceiptsQuery,
   ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
+  ListUnanchoredDisclosureReceiptsQuery,
+  MarkDisclosureReceiptsAnchoredInput,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
@@ -36,4 +41,12 @@ export interface ZhixuRegistryStore {
   ): Promise<readonly SupplierKybAttestationRecord[]>;
   registerVisibilityPolicy(input: SignedVisibilityPolicyRecordInput): Promise<VisibilityPolicyRecord>;
   getLatestVisibilityPolicy(key: VisibilityPolicyLookupKey): Promise<VisibilityPolicyRecord | undefined>;
+  recordDisclosureReceipt(input: DisclosureReceiptRecordInput): Promise<DisclosureReceiptRecord>;
+  listDisclosureReceiptsByTarget(
+    query: ListDisclosureReceiptsQuery
+  ): Promise<readonly DisclosureReceiptRecord[]>;
+  listUnanchoredDisclosureReceipts(
+    query: ListUnanchoredDisclosureReceiptsQuery
+  ): Promise<readonly DisclosureReceiptRecord[]>;
+  markReceiptsAnchored(input: MarkDisclosureReceiptsAnchoredInput): Promise<number>;
 }

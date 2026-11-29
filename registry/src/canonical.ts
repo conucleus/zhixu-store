@@ -4,6 +4,8 @@
 
 import type { Address, Hex } from "viem";
 import {
+  computeDisclosureReceiptLeaf,
+  normalizeDisclosureRequestTypedDataInput,
   normalizeSupplierKybAttestationRecordTypedDataInput,
   normalizeSupplierProfileRecordTypedDataInput,
   normalizeSupplierProfileVisibility,
@@ -12,6 +14,7 @@ import {
   normalizeZhixuRegistryAddress,
   normalizeZhixuRegistryBytes32,
   normalizeZhixuRegistryChainId,
+  type DisclosureScope,
   type NormalizedSupplierKybAttestationRecordTypedDataInput,
   type NormalizedSupplierProfileRecordTypedDataInput,
   type NormalizedVisibilityPolicyRecordTypedDataInput,
@@ -19,9 +22,13 @@ import {
 } from "@uvp-eth/protocol-bindings";
 import { RegistrySignatureError, RegistryValidationError } from "./errors.js";
 import type {
+  DisclosureReceiptRecordInput,
+  ListDisclosureReceiptsQuery,
   ListLatestSupplierProfilesQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
+  ListUnanchoredDisclosureReceiptsQuery,
+  MarkDisclosureReceiptsAnchoredInput,
   SupplierKybAttestationRecordFields,
   SupplierProfileLookupKey,
   SupplierProfileRecordFields,
@@ -32,6 +39,7 @@ import type {
 } from "./types.js";
 
 const SIGNATURE_PATTERN = /^0x[0-9a-fA-F]{130}$/;
+const UNSIGNED_DECIMAL_PATTERN = /^\d+$/;
 const ISO_8601_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
@@ -182,6 +190,158 @@ export function normalizeVisibilityPolicyLookupKey(key: VisibilityPolicyLookupKe
   }));
 }
 
+export function normalizeDisclosureReceiptRecordInput(input: DisclosureReceiptRecordInput): {
+  readonly receiptId: Hex;
+  readonly chainId: number;
+  readonly viewerAccount: Address;
+  readonly viewerSid: Hex;
+  readonly targetSid: Hex;
+  readonly disclosedSids: readonly Hex[];
+  readonly planId: Hex;
+  readonly orderId: Hex;
+  readonly scope: DisclosureScope;
+  readonly purpose: string;
+  readonly disclosedHash: Hex;
+  readonly salt: Hex;
+  readonly nonce: Hex;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly viewerSignature: Hex;
+  readonly policyVersion?: number;
+  readonly asOfBlock?: string;
+  readonly commitmentTxHash?: Hex;
+} {
+  const req = asRegistryValidation(() =>
+    normalizeDisclosureRequestTypedDataInput({
+      chainId: input.chainId,
+      viewer: input.viewerAccount,
+      ...(input.targetSid !== undefined ? { targetSid: input.targetSid } : {}),
+      ...(input.planId !== undefined ? { planId: input.planId } : {}),
+      ...(input.orderId !== undefined ? { orderId: input.orderId } : {}),
+      scope: input.scope,
+      purpose: input.purpose,
+      nonce: input.nonce,
+      issuedAt: input.issuedAt,
+      expiresAt: input.expiresAt,
+    })
+  );
+  assertTextBounds(req.purpose, "purpose");
+  const viewerSid = asRegistryValidation(() =>
+    normalizeZhixuRegistryBytes32(input.viewerSid, "viewerSid")
+  );
+  const disclosedSids = asRegistryValidation(() =>
+    normalizeDisclosedSids(input.disclosedSids)
+  );
+  const disclosedHash = asRegistryValidation(() =>
+    normalizeZhixuRegistryBytes32(input.disclosedHash, "disclosedHash")
+  );
+  const salt = asRegistryValidation(() => normalizeZhixuRegistryBytes32(input.salt, "salt"));
+  const viewerSignature = requireSignature(input.viewerSignature);
+  let policyVersion: number | undefined;
+  if (input.policyVersion !== undefined) {
+    if (!Number.isSafeInteger(input.policyVersion) || input.policyVersion < 1) {
+      throw new RegistryValidationError("policyVersion must be a positive safe integer");
+    }
+    policyVersion = input.policyVersion;
+  }
+  let asOfBlock: string | undefined;
+  if (input.asOfBlock !== undefined) {
+    if (typeof input.asOfBlock !== "string" || !UNSIGNED_DECIMAL_PATTERN.test(input.asOfBlock)) {
+      throw new RegistryValidationError("asOfBlock must be a non-negative decimal integer string");
+    }
+    asOfBlock = input.asOfBlock;
+  }
+  const commitmentTxHash =
+    input.commitmentTxHash !== undefined
+      ? asRegistryValidation(() =>
+          normalizeZhixuRegistryBytes32(input.commitmentTxHash!, "commitmentTxHash")
+        )
+      : undefined;
+  const receiptId = computeDisclosureReceiptLeaf({
+    chainId: req.chainId,
+    viewerSid,
+    targetSid: req.targetSid,
+    planId: req.planId,
+    orderId: req.orderId,
+    scope: req.scope,
+    disclosedHash,
+    nonce: req.nonce,
+    salt,
+  });
+  return {
+    receiptId,
+    chainId: req.chainId,
+    viewerAccount: req.viewer,
+    viewerSid,
+    targetSid: req.targetSid,
+    disclosedSids,
+    planId: req.planId,
+    orderId: req.orderId,
+    scope: req.scope,
+    purpose: req.purpose,
+    disclosedHash,
+    salt,
+    nonce: req.nonce,
+    issuedAt: req.issuedAt,
+    expiresAt: req.expiresAt,
+    viewerSignature,
+    ...(policyVersion !== undefined ? { policyVersion } : {}),
+    ...(asOfBlock !== undefined ? { asOfBlock } : {}),
+    ...(commitmentTxHash !== undefined ? { commitmentTxHash } : {}),
+  };
+}
+
+export function normalizeListDisclosureReceiptsQuery(query: ListDisclosureReceiptsQuery): {
+  readonly chainId: number;
+  readonly targetSid: Hex;
+  readonly limit: number;
+} {
+  return asRegistryValidation(() => ({
+    chainId: normalizeZhixuRegistryChainId(query.chainId),
+    targetSid: normalizeZhixuRegistryBytes32(query.targetSid, "targetSid"),
+    limit: normalizeQueryLimit(query.limit),
+  }));
+}
+
+export function normalizeListUnanchoredDisclosureReceiptsQuery(
+  query: ListUnanchoredDisclosureReceiptsQuery
+): { readonly chainId: number; readonly limit: number } {
+  return asRegistryValidation(() => ({
+    chainId: normalizeZhixuRegistryChainId(query.chainId),
+    limit: normalizeQueryLimit(query.limit),
+  }));
+}
+
+export function normalizeMarkDisclosureReceiptsAnchoredInput(
+  input: MarkDisclosureReceiptsAnchoredInput
+): {
+  readonly chainId: number;
+  readonly anchorRoot: Hex;
+  readonly anchorTxHash: Hex;
+  readonly entries: readonly { readonly receiptId: Hex; readonly merkleProof: readonly Hex[] }[];
+} {
+  return asRegistryValidation(() => {
+    const chainId = normalizeZhixuRegistryChainId(input.chainId);
+    const anchorRoot = normalizeZhixuRegistryBytes32(input.anchorRoot, "anchorRoot");
+    const anchorTxHash = normalizeZhixuRegistryBytes32(input.anchorTxHash, "anchorTxHash");
+    if (!Array.isArray(input.entries) || input.entries.length === 0) {
+      throw new RegistryValidationError("entries must be a non-empty array");
+    }
+    if (input.entries.length > REGISTRY_MAX_QUERY_LIMIT) {
+      throw new RegistryValidationError(
+        `entries must contain at most ${REGISTRY_MAX_QUERY_LIMIT} items`,
+      );
+    }
+    const entries = input.entries.map((entry, index) => ({
+      receiptId: normalizeZhixuRegistryBytes32(entry.receiptId, `entries[${index}].receiptId`),
+      merkleProof: entry.merkleProof.map((step: string, stepIndex: number) =>
+        normalizeZhixuRegistryBytes32(step, `entries[${index}].merkleProof[${stepIndex}]`)
+      ),
+    }));
+    return { chainId, anchorRoot, anchorTxHash, entries };
+  });
+}
+
 export function normalizeSupplierKybAttestationRecordFields(
   fields: SupplierKybAttestationRecordFields
 ): NormalizedSupplierKybAttestationRecordTypedDataInput {
@@ -193,6 +353,10 @@ export function normalizeSupplierKybAttestationRecordFields(
   assertTextBounds(normalized.attestedAt, "attestedAt");
   assertTextBounds(normalized.expiresAt, "expiresAt");
   assertTextBounds(normalized.proofUri, "proofUri");
+  normalizeOptionalIsoUtcTimestamp(normalized.attestedAt, "attestedAt");
+  if (normalized.expiresAt !== undefined) {
+    normalizeOptionalIsoUtcTimestamp(normalized.expiresAt, "expiresAt");
+  }
   return normalized;
 }
 
@@ -249,6 +413,25 @@ export function requireSignature(value: string): Hex {
     throw new RegistrySignatureError("signature must be a 65-byte hex ECDSA signature");
   }
   return value.toLowerCase() as Hex;
+}
+
+function normalizeDisclosedSids(sids: readonly string[] | undefined): readonly Hex[] {
+  if (sids === undefined) {
+    return [];
+  }
+  if (!Array.isArray(sids)) {
+    throw new TypeError("disclosedSids must be an array of 32-byte hex values");
+  }
+  if (sids.length > REGISTRY_MAX_QUERY_SIDS) {
+    throw new RegistryValidationError(
+      `disclosedSids must contain at most ${REGISTRY_MAX_QUERY_SIDS} items`,
+    );
+  }
+  const unique = new Set<Hex>();
+  for (let i = 0; i < sids.length; i += 1) {
+    unique.add(normalizeZhixuRegistryBytes32(sids[i]!, `disclosedSids[${i}]`));
+  }
+  return [...unique].sort();
 }
 
 function normalizeOptionalSidList(sids: readonly string[] | undefined): readonly Hex[] | undefined {
