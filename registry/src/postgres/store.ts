@@ -52,7 +52,8 @@ import {
   assertSupplierKybAttestationRecordSignature,
   assertSupplierProfileRecordSignature,
   assertVisibilityPolicyRecordSignature,
-  assertZhixuRecordSignature
+  assertZhixuRecordSignature,
+  type Eip1271SignatureVerifier
 } from "../verify.js";
 
 const ZHIXU_RECORD_COLUMNS = [
@@ -228,15 +229,18 @@ interface DisclosureReceiptRow extends QueryResultRow {
 export interface PostgresZhixuRegistryStoreOptions {
   readonly pool: Pool;
   readonly now?: () => Date;
+  readonly eip1271Verifier?: Eip1271SignatureVerifier | undefined;
 }
 
 export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   readonly #pool: Pool;
   readonly #now: () => Date;
+  readonly #eip1271Verifier?: Eip1271SignatureVerifier | undefined;
 
   constructor(options: PostgresZhixuRegistryStoreOptions) {
     this.#pool = options.pool;
     this.#now = options.now ?? (() => new Date());
+    this.#eip1271Verifier = options.eip1271Verifier;
   }
 
   async #query<T extends QueryResultRow>(
@@ -254,7 +258,9 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   async registerZhixuRecord(input: SignedZhixuRecordInput): Promise<ZhixuRecord> {
     const fields = normalizeZhixuRecordFields(input);
     const signature = requireSignature(input.signature);
-    await assertZhixuRecordSignature(fields, signature);
+    await assertZhixuRecordSignature(fields, signature, {
+      eip1271Verifier: this.#eip1271Verifier
+    });
 
     const result = await this.#query<ZhixuRecordRow>(
       "registerZhixuRecord",
@@ -304,7 +310,9 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   ): Promise<SupplierProfileRecord> {
     const fields = normalizeSupplierProfileRecordFields(input);
     const signature = requireSignature(input.signature);
-    await assertSupplierProfileRecordSignature(fields, signature);
+    await assertSupplierProfileRecordSignature(fields, signature, {
+      eip1271Verifier: this.#eip1271Verifier
+    });
 
     const result = await this.#query<SupplierProfileRow>(
       "registerSupplierProfile",
@@ -464,7 +472,9 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   ): Promise<SupplierKybAttestationRecord> {
     const fields = normalizeSupplierKybAttestationRecordFields(input);
     const signature = requireSignature(input.signature);
-    await assertSupplierKybAttestationRecordSignature(fields, signature);
+    await assertSupplierKybAttestationRecordSignature(fields, signature, {
+      eip1271Verifier: this.#eip1271Verifier
+    });
 
     const result = await this.#query<SupplierKybAttestationRow>(
       "registerSupplierKybAttestation",
@@ -567,7 +577,9 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   ): Promise<VisibilityPolicyRecord> {
     const fields = normalizeVisibilityPolicyRecordFields(input);
     const signature = requireSignature(input.signature);
-    await assertVisibilityPolicyRecordSignature(fields, signature);
+    await assertVisibilityPolicyRecordSignature(fields, signature, {
+      eip1271Verifier: this.#eip1271Verifier
+    });
 
     const result = await this.#query<VisibilityPolicyRow>(
       "registerVisibilityPolicy",
@@ -635,7 +647,8 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
         issuedAt: fields.issuedAt,
         expiresAt: fields.expiresAt
       },
-      fields.viewerSignature
+      fields.viewerSignature,
+      { eip1271Verifier: this.#eip1271Verifier }
     );
 
     const result = await this.#query<DisclosureReceiptRow>(

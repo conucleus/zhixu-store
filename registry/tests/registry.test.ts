@@ -729,7 +729,12 @@ describe("migrations and storage errors", () => {
         runRegistryMigrations(concurrentPool, { now: () => fixedNow })
       ]);
       const combined = [...first, ...second].sort();
-      assert.deepEqual(combined, ["0001_registry.sql", "0002_supplier_records.sql"]);
+      assert.deepEqual(combined, [
+        "0001_registry.sql",
+        "0002_supplier_records.sql",
+        "0003_disclosure_receipts.sql",
+        "0004_eip1271_signatures.sql"
+      ]);
     } finally {
       await concurrentPool.end();
       await admin.query(`DROP SCHEMA IF EXISTS ${concurrentSchema} CASCADE`);

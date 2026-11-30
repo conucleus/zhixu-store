@@ -8,9 +8,16 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "files": [
+    "src",
+    "dist",
+    "migrations",
+    "README.md"
+  ],
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "ZHIXU_REGISTRY_POSTGRES_TEST_URL=\"${ZHIXU_REGISTRY_POSTGRES_TEST_URL:-postgres://postgres:test@127.0.0.1:55432/postgres}\" tsx --test \"tests/**/*.test.ts\"",
+    "clean": "rm -rf dist",
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {

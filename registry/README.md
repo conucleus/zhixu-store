@@ -45,7 +45,7 @@ const signature = await account.signTypedData(typedData);
 - `src/types.ts`：`ZhixuRecord`、`SupplierProfileRecord`、`SupplierKybAttestationRecord` 及写入/查询 DTO。
 - `src/canonical.ts`：registry 输入/键规范化包装（字段规则单源在
   protocol-bindings）、文本长度上限与签名格式校验。
-- `src/verify.ts`：写时验签（失败抛 `RegistrySignatureError`）。
+- `src/verify.ts`：写时验签（EOA ECDSA + 可选 EIP-1271 `createViemEip1271Verifier`，失败抛 `RegistrySignatureError`）。
 - `src/store.ts`：`ZhixuRegistryStore` 接口。
 - `src/postgres/store.ts`：Postgres 实现（注入 `pg.Pool`），INSERT 前验签。
 - `src/postgres/migrate.ts` + `migrations/`：按连接当前 `search_path` 应用 schema。
@@ -93,6 +93,7 @@ console.log(record.registeredBy, readBack?.signature);
 
 ```bash
 pnpm --filter @uvp-eth/zhixu-registry run typecheck
+pnpm --filter @uvp-eth/zhixu-registry run build
 pnpm --filter @uvp-eth/zhixu-registry run test
 ```
 

@@ -5,6 +5,7 @@
 import type { Address, Hex } from "viem";
 import {
   computeDisclosureReceiptLeaf,
+  isValidHexSignature,
   normalizeDisclosureRequestTypedDataInput,
   normalizeSupplierKybAttestationRecordTypedDataInput,
   normalizeSupplierProfileRecordTypedDataInput,
@@ -38,7 +39,6 @@ import type {
   ZhixuRecordKey
 } from "./types.js";
 
-const SIGNATURE_PATTERN = /^0x[0-9a-fA-F]{130}$/;
 const UNSIGNED_DECIMAL_PATTERN = /^\d+$/;
 const ISO_8601_UTC_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
@@ -409,8 +409,8 @@ export function normalizeQueryLimit(limit: number | undefined): number {
 }
 
 export function requireSignature(value: string): Hex {
-  if (typeof value !== "string" || !SIGNATURE_PATTERN.test(value)) {
-    throw new RegistrySignatureError("signature must be a 65-byte hex ECDSA signature");
+  if (!isValidHexSignature(value)) {
+    throw new RegistrySignatureError("signature must be a valid hex signature");
   }
   return value.toLowerCase() as Hex;
 }
