@@ -1,51 +1,36 @@
-# zhixu-registry
+# zhixu-store
 
-非用户面数据登记层（ARCHITECTURE.md §2.3/§4）。原 `zhixu-store` 商店/运营台 UI 已删除，
-本仓只保留 `registry/` 包 `@uvp-eth/zhixu-registry`。身份绑定归链上
-`UVPIdentityRegistry`，本仓不登记身份声明。
+独立仓形态的 Zhixu Store 契约、数据登记层与只读/披露薄服务。本仓单向引用姊妹仓 `../uvp-eth` 中的纯链上基础包（`@uvp-eth/canonical-json`、`@uvp-eth/protocol-bindings`、`@uvp-eth/chain-read-contract`、`@uvp-eth/service-runtime`、`@uvp-eth/uvp-client/chain-read`），固定上游基线见 [uvp-eth.commit](./uvp-eth.commit)。身份绑定归链上 `UVPIdentityRegistry`，本仓不登记身份声明。
 
-Registry 只登记一类记录：
+本仓承载六类只追加的签名登记记录（服务商 KYB + 秩序 KYZ）：
 
-- `ZhixuRecord`：zhixu 自述（`chainId`/`planId`/`planHash`/`descriptorUri|Hash`/
-  `schemaHash`/`version`）+ `registeredBy` 钱包签名。
-
-## 边界
-
-- **permissionless**：任何钱包都可登记自己的记录；无 allowlist；登记 ≠ 背书。
-- **当前阶段不审核、不挑选、不排名、不推荐**：不做市场/商店、join workflow、治理投票；
-  本阶段 schema/API 不含 approval/status/curation/verified 字段。
-- **不成为事实来源**：只存自述 + 签名 + opaque refs；链上 plan/order/signal 事实以
-  合约与链事件为准；身份声明不参与订单授权（授权仍由链上 plan/slot/signal 决定）。
-- **不存原件**：只存 descriptor hash/URI；正文、密钥、凭据在 registry 外。
-- **只追加**：唯一键 `(chainId, planId, planHash, registeredBy)`；
-  重复登记显式报错，无 update/approve 路径。
-- **库形态**：无 UI、无 HTTP server；应用/backend 直接 import。
+- `ZhixuRecord`：带整数版本号的秩序自述与描述符锚点（`chainId`/`planId`/`planHash`/`version`/`displayName`/`regions`/`categories`/`capabilities`/`descriptorUri`/`descriptorHash`）+ `registeredBy` 签名；
+- `ZhixuAttestationRecord`：秩序 KYZ 背书摘要，锚定 `descriptorHash`（`attesterSid`/`attesterName`/`level`/`status`/`attestedAt`/`expiresAt`/`proofHash`/`proofUri`）+ `attesterAccount` 签名；
+- `SupplierProfileRecord`：服务商自述档案（含 `visibility: public | private`）+ `registeredBy` 签名；
+- `SupplierKybAttestationRecord`：Registrar 服务商 KYB 背书摘要 + `registrarAccount` 签名；
+- `VisibilityPolicyRecord`：秩序跨阶段可见性策略 + `registeredBy` 签名；
+- `DisclosureReceiptRecord`：私密披露留痕回执（含盲化 Merkle 锚定字段）+ `viewerAccount` 签名。
 
 ## 包结构
 
-- `registry/src/`：`types` / `canonical` / `verify` / `store` / `postgres`
-  （EIP-712 domain/字段表/typed-data 单源在 `@uvp-eth/protocol-bindings`）；
-- `registry/migrations/`：Postgres schema；
-- `registry/tests/`：注册/读取、非法签名、重复/不可变、permissionless。
+- `contract/`：`@zhixu-store/contract` —— 浏览器安全的 Store 契约单源：`UVPZhixuRegistry/1` EIP-712 签名规范、盲化披露 Merkle、`uvp.zhixuDescriptor.v1` 解析校验，以及 `/store/*` HTTP wire DTO 与解码器（详见 [contract/README.md](./contract/README.md)）；
+- `registry/`：`@zhixu-store/registry` —— 纯库数据登记层，写时验签、append-only Postgres store 与单基线 schema 迁移（详见 [registry/README.md](./registry/README.md)）；
+- `service/`：`@zhixu-store/service` —— 只读 HTTP 路由、隐私披露留痕与批量 Merkle 锚定 keeper，独占 registry 数据库并经 HTTP 读链上事实（详见 [service/README.md](./service/README.md)）；
+- `client/`：`@zhixu-store/client` —— 浏览器安全的 Store 客户端、离线/轻 RPC 验真器、服务商入驻与签名披露辅助函数（详见 [client/README.md](./client/README.md)）；
+- `ui/`：`@zhixu-store/ui` —— 浏览器安全的无样式中性 React UI 原语组件（详见 [ui/README.md](./ui/README.md)）。
 
-详见 [registry/README.md](./registry/README.md) 与 [STORE-CHARTER.md](./STORE-CHARTER.md)。
+边界与不做事项见 [STORE-CHARTER.md](./STORE-CHARTER.md)。
 
 ## 开发与验证
 
-本仓库由 `uvp-eth` 以 git submodule 挂载；本地集成开发在伞仓检出内进行
-（`pnpm install` 在伞仓根解析 workspace）。
+先确保姊妹仓 `../uvp-eth` 已执行 `pnpm install`，再在本仓根目录运行：
 
 ```bash
-pnpm run typecheck
-pnpm run test    # 需要 Postgres；默认本机 tmpfs
-pnpm run build
+pnpm install
+pnpm check
+pnpm build
+pnpm test:unit
+pnpm test    # 含 Postgres 集成测试；未设 ZHIXU_REGISTRY_POSTGRES_TEST_URL 时自动起临时 Docker Postgres
 ```
 
-测试默认使用 `postgres://postgres:test@127.0.0.1:55432/postgres`，可用
-`ZHIXU_REGISTRY_POSTGRES_TEST_URL` 覆盖；每次测试建独立 schema 并在结束时删除。
-
-## 与 UVP 本体的关系
-
-协议本体指 `uvp-core`（Rust 语义核）、`uvp-protocol`（合约、编译器、DTO 定义）、
-`uvp-chain-services`（链基础设施服务）。Registry 不解释合约行为、不拥有链上事实；
-`chain-services` 也不拥有 registry 数据，若需要只做只读投影/事件。
+Postgres 测试地址可用 `ZHIXU_REGISTRY_POSTGRES_TEST_URL` 覆盖；每次测试创建独立 schema 并在结束时删除。

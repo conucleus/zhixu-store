@@ -2,36 +2,29 @@
 
 import { hashTypedData, verifyTypedData, type Address, type Hex } from "viem";
 import {
+  EIP1271_ABI,
+  EIP1271_MAGIC_VALUE,
   buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
   buildVisibilityPolicyRecordTypedData,
+  buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData,
-  type DisclosureRequestTypedDataInput
-} from "@uvp-eth/protocol-bindings";
+  normalizeDisclosureRequestTypedDataInput,
+  type DisclosureRequestTypedDataInput,
+  type DisclosureScope
+} from "@zhixu-store/contract";
 import { requireSignature } from "./canonical.js";
 import { RegistrySignatureError } from "./errors.js";
 import type {
   SupplierKybAttestationRecordFields,
   SupplierProfileRecordFields,
   VisibilityPolicyRecordFields,
+  ZhixuAttestationRecordFields,
   ZhixuRecordFields
 } from "./types.js";
 
-export const EIP1271_MAGIC_VALUE = "0x1626ba7e" as const;
-
-export const EIP1271_ABI = [
-  {
-    type: "function",
-    name: "isValidSignature",
-    stateMutability: "view",
-    inputs: [
-      { name: "hash", type: "bytes32" },
-      { name: "signature", type: "bytes" }
-    ],
-    outputs: [{ name: "magicValue", type: "bytes4" }]
-  }
-] as const;
+export { EIP1271_ABI, EIP1271_MAGIC_VALUE };
 
 export type Eip1271SignatureVerifier = (params: {
   readonly account: Address;
@@ -41,6 +34,46 @@ export type Eip1271SignatureVerifier = (params: {
 
 export interface SignatureVerifyOptions {
   readonly eip1271Verifier?: Eip1271SignatureVerifier | undefined;
+}
+
+declare const VERIFIED_DISCLOSURE_REQUEST_BRAND: unique symbol;
+
+export interface VerifiedDisclosureRequest {
+  readonly [VERIFIED_DISCLOSURE_REQUEST_BRAND]: true;
+  readonly chainId: number;
+  readonly viewer: Address;
+  readonly targetSid: Hex;
+  readonly planId: Hex;
+  readonly orderId: Hex;
+  readonly scope: DisclosureScope;
+  readonly purpose: string;
+  readonly nonce: Hex;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly signature: Hex;
+}
+
+type VerifiedSignatureOrigin = "eoa" | Eip1271SignatureVerifier;
+
+const verifiedDisclosureRequests = new WeakMap<
+  VerifiedDisclosureRequest,
+  VerifiedSignatureOrigin
+>();
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("EIP-1271 verification timed out")), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export function createViemEip1271Verifier(
@@ -57,30 +90,23 @@ export function createViemEip1271Verifier(
 ): Eip1271SignatureVerifier {
   const timeoutMs = options?.timeoutMs ?? 3000;
   return async ({ account, digest, signature }) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const code = await publicClient.getCode({ address: account });
+      const code = await withTimeout(publicClient.getCode({ address: account }), timeoutMs);
       if (!code || code === "0x") {
         return false;
       }
-      const result = await Promise.race([
+      const result = await withTimeout(
         publicClient.readContract({
           address: account,
           abi: EIP1271_ABI,
           functionName: "isValidSignature",
           args: [digest, signature]
         }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("EIP-1271 verification timed out")), timeoutMs);
-        })
-      ]);
+        timeoutMs
+      );
       return typeof result === "string" && result.toLowerCase() === EIP1271_MAGIC_VALUE;
     } catch {
       return false;
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
     }
   };
 }
@@ -102,6 +128,28 @@ export async function assertZhixuRecordSignature(
   });
   if (!valid) {
     throw new RegistrySignatureError("zhixu record signature does not match registeredBy");
+  }
+}
+
+export async function assertZhixuAttestationSignature(
+  fields: ZhixuAttestationRecordFields,
+  signature: string,
+  options?: SignatureVerifyOptions
+): Promise<void> {
+  const typed = buildZhixuAttestationRecordTypedData(fields);
+  const valid = await verifySignature({
+    address: typed.message.attesterAccount,
+    domain: typed.domain,
+    types: typed.types,
+    primaryType: typed.primaryType,
+    message: typed.message,
+    signature: requireSignature(signature),
+    eip1271Verifier: options?.eip1271Verifier
+  });
+  if (!valid) {
+    throw new RegistrySignatureError(
+      "zhixu attestation record signature does not match attesterAccount"
+    );
   }
 }
 
@@ -169,24 +217,85 @@ export async function assertVisibilityPolicyRecordSignature(
   }
 }
 
-export async function assertDisclosureRequestSignature(
+export async function verifyDisclosureRequestSignature(
   fields: DisclosureRequestTypedDataInput,
   signature: string,
   options?: SignatureVerifyOptions
-): Promise<void> {
-  const typed = buildDisclosureRequestTypedData(fields);
-  const valid = await verifySignature({
+): Promise<VerifiedDisclosureRequest> {
+  const normalized = normalizeDisclosureRequestTypedDataInput(fields);
+  const normalizedSignature = requireSignature(signature);
+  const typed = buildDisclosureRequestTypedData(normalized);
+  const origin = await verifySignature({
     address: typed.message.viewer,
     domain: typed.domain,
     types: typed.types,
     primaryType: typed.primaryType,
     message: typed.message,
-    signature: requireSignature(signature),
+    signature: normalizedSignature,
     eip1271Verifier: options?.eip1271Verifier
   });
-  if (!valid) {
+  if (!origin) {
     throw new RegistrySignatureError("disclosure request signature does not match viewer");
   }
+  const verified = Object.freeze({
+    ...normalized,
+    signature: normalizedSignature
+  }) as VerifiedDisclosureRequest;
+  verifiedDisclosureRequests.set(verified, origin);
+  return verified;
+}
+
+export async function assertDisclosureRequestSignature(
+  fields: DisclosureRequestTypedDataInput,
+  signature: string,
+  options?: SignatureVerifyOptions
+): Promise<void> {
+  await verifyDisclosureRequestSignature(fields, signature, options);
+}
+
+export function matchesVerifiedDisclosureRequest(
+  verified: VerifiedDisclosureRequest | undefined,
+  fields: {
+    readonly chainId: number;
+    readonly viewerAccount: Address;
+    readonly targetSid: Hex;
+    readonly planId: Hex;
+    readonly orderId: Hex;
+    readonly scope: DisclosureScope;
+    readonly purpose: string;
+    readonly nonce: Hex;
+    readonly issuedAt: number;
+    readonly expiresAt: number;
+    readonly viewerSignature: Hex;
+  },
+  expectedEip1271Verifier?: Eip1271SignatureVerifier
+): boolean {
+  if (!verified) {
+    return false;
+  }
+  const origin = verifiedDisclosureRequests.get(verified);
+  if (origin === undefined) {
+    return false;
+  }
+  if (
+    origin !== "eoa" &&
+    (expectedEip1271Verifier === undefined || origin !== expectedEip1271Verifier)
+  ) {
+    return false;
+  }
+  return (
+    verified.chainId === fields.chainId &&
+    verified.viewer === fields.viewerAccount &&
+    verified.targetSid === fields.targetSid &&
+    verified.planId === fields.planId &&
+    verified.orderId === fields.orderId &&
+    verified.scope === fields.scope &&
+    verified.purpose === fields.purpose &&
+    verified.nonce === fields.nonce &&
+    verified.issuedAt === fields.issuedAt &&
+    verified.expiresAt === fields.expiresAt &&
+    verified.signature === fields.viewerSignature
+  );
 }
 
 async function verifySignature(parameters: {
@@ -197,12 +306,12 @@ async function verifySignature(parameters: {
   readonly message: Parameters<typeof verifyTypedData>[0]["message"];
   readonly signature: Hex;
   readonly eip1271Verifier?: Eip1271SignatureVerifier | undefined;
-}): Promise<boolean> {
+}): Promise<VerifiedSignatureOrigin | undefined> {
   const { eip1271Verifier, ...typedDataParams } = parameters;
   if (typedDataParams.signature.length === 132) {
     try {
       if (await verifyTypedData(typedDataParams)) {
-        return true;
+        return "eoa";
       }
     } catch (error) {
       if (!eip1271Verifier) {
@@ -211,12 +320,13 @@ async function verifySignature(parameters: {
     }
   }
   if (!eip1271Verifier) {
-    return false;
+    return undefined;
   }
   const digest = hashTypedData(typedDataParams);
-  return await eip1271Verifier({
+  const valid = await eip1271Verifier({
     account: typedDataParams.address,
     digest,
     signature: typedDataParams.signature
   });
+  return valid ? eip1271Verifier : undefined;
 }

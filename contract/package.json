@@ -1,0 +1,33 @@
+{
+  "name": "@zhixu-store/contract",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Browser-safe single source of Zhixu Store EIP-712 registry specs, ZhixuDescriptor validation, and /store/* HTTP wire DTOs and decoders.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "clean": "rm -rf dist",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "^0.34.52",
+    "@uvp-eth/chain-read-contract": "link:../../uvp-eth/uvp-protocol/packages/chain-read-contract",
+    "@uvp-eth/protocol-bindings": "link:../../uvp-eth/uvp-protocol/packages/protocol-bindings",
+    "viem": "^2.21.58"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.3"
+  }
+}

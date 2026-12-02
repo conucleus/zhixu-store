@@ -1,10 +1,10 @@
-// Registry behavior: signed append-only ZhixuRecord, SupplierProfileRecord, and SupplierKybAttestationRecord.
+// Registry behavior: signed append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord, SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { Client, Pool } from "pg";
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   PostgresZhixuRegistryStore,
@@ -13,22 +13,29 @@ import {
   RegistryStorageError,
   RegistryValidationError,
   REGISTRY_MAX_LIST_ITEMS,
+  REGISTRY_MAX_QUERY_ATTESTER_ACCOUNTS,
   REGISTRY_MAX_QUERY_LIMIT,
+  REGISTRY_MAX_QUERY_PLAN_IDS,
   REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS,
   REGISTRY_MAX_QUERY_SIDS,
   REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
+  verifyDisclosureRequestSignature,
   type SupplierKybAttestationRecordFields,
   type SupplierProfileRecordFields,
+  type VerifiedDisclosureRequest,
   type VisibilityPolicyRecordFields,
+  type ZhixuAttestationRecordFields,
   type ZhixuRecordFields
-} from "@uvp-eth/zhixu-registry";
+} from "@zhixu-store/registry";
 import {
+  buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
   buildVisibilityPolicyRecordTypedData,
+  buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData
-} from "@uvp-eth/protocol-bindings";
+} from "@zhixu-store/contract";
 
 const testDatabaseUrl = process.env.ZHIXU_REGISTRY_POSTGRES_TEST_URL;
 if (!testDatabaseUrl) {
@@ -68,103 +75,519 @@ after(async () => {
 });
 
 describe("zhixu records", () => {
-  it("registers and reads a signed zhixu record", async () => {
-    const fields = zhixuFields();
-    const signature = await signZhixu(fields);
+  it("appends versioned signed zhixu records, reads latest, and rejects duplicate version", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const v1Fields = zhixuFields({
+      planId,
+      planHash,
+      version: 1,
+      displayName: "Trade Order v1",
+      regions: ["cn-east", "eu-west"],
+      categories: ["trade"],
+      capabilities: ["escrow"]
+    });
+    const v2Fields = zhixuFields({
+      planId,
+      planHash,
+      version: 2,
+      displayName: "Trade Order v2",
+      regions: ["eu-west"],
+      categories: ["logistics"],
+      capabilities: ["cold-chain"],
+      descriptorUri: "ipfs://zhixu-descriptor-v2",
+      descriptorHash: `0x${"bb".repeat(32)}`
+    });
 
-    const record = await store.registerZhixuRecord({ ...fields, signature });
-
-    assert.equal(record.createdAt, fixedNow.toISOString());
-    assert.equal(record.signature, signature.toLowerCase());
-    assert.deepEqual(await store.getZhixuRecord(recordKey(fields)), record);
-    assert.deepEqual(Object.keys(record).sort(), [
+    const v1Sig = await signZhixu(v1Fields);
+    const v1 = await store.registerZhixuRecord({ ...v1Fields, signature: v1Sig });
+    assert.equal(v1.createdAt, fixedNow.toISOString());
+    assert.equal(v1.signature, v1Sig.toLowerCase());
+    assert.equal(v1.version, 1);
+    assert.deepEqual(Object.keys(v1).sort(), [
+      "capabilities",
+      "categories",
       "chainId",
       "createdAt",
       "descriptorHash",
       "descriptorUri",
+      "displayName",
       "planHash",
       "planId",
+      "regions",
       "registeredBy",
-      "schemaHash",
       "signature",
       "version"
     ]);
-  });
 
-  it("registers records from any wallet (permissionless, no endorsement state)", async () => {
-    const aliceFields = zhixuFields({ registeredBy: alice.address.toLowerCase(), descriptorUri: "ipfs://alice" });
-    const bobFields = zhixuFields({ registeredBy: bob.address.toLowerCase(), descriptorUri: "ipfs://bob" });
-
-    const aliceRecord = await store.registerZhixuRecord({ ...aliceFields, signature: await signZhixu(aliceFields) });
-    const bobRecord = await store.registerZhixuRecord({ ...bobFields, signature: await signZhixu(bobFields, bob) });
-
-    assert.equal(aliceRecord.registeredBy, alice.address.toLowerCase());
-    assert.equal(bobRecord.registeredBy, bob.address.toLowerCase());
-  });
-
-  it("keeps the plan key open to every publisher instead of letting one wallet squat it", async () => {
-    const plan = zhixuFields();
-    const competing = zhixuFields({
-      planId: plan.planId,
-      planHash: plan.planHash,
-      registeredBy: bob.address.toLowerCase(),
-      descriptorUri: "ipfs://bob-description"
-    });
-
-    const first = await store.registerZhixuRecord({ ...plan, signature: await signZhixu(plan) });
-    const second = await store.registerZhixuRecord({ ...competing, signature: await signZhixu(competing, bob) });
-
-    assert.equal(first.registeredBy, alice.address.toLowerCase());
-    assert.equal(second.registeredBy, bob.address.toLowerCase());
-    assert.equal((await store.getZhixuRecord(recordKey(plan)))?.descriptorUri, plan.descriptorUri);
-    assert.equal((await store.getZhixuRecord(recordKey(competing)))?.descriptorUri, "ipfs://bob-description");
-  });
-
-  it("rejects a descriptor payload above the bounded text length before writing", async () => {
-    const fields = zhixuFields({
-      descriptorUri: `ipfs://${"a".repeat(REGISTRY_MAX_TEXT_BYTES)}`
-    });
-
-    await assert.rejects(
-      store.registerZhixuRecord({ ...fields, signature: await signZhixu(fields) }),
-      (error: unknown) => error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    const v2 = await store.registerZhixuRecord({ ...v2Fields, signature: await signZhixu(v2Fields) });
+    assert.deepEqual(
+      await store.getLatestZhixuRecord({ chainId, planId, planHash, registeredBy: alice.address }),
+      v2
     );
-    assert.equal(await store.getZhixuRecord(recordKey(fields)), undefined);
-  });
+    assert.deepEqual(await store.getLatestZhixuRecord({ chainId, planId, planHash }), v2);
 
-  it("rejects a signature from a wallet other than registeredBy", async () => {
-    const fields = zhixuFields({ registeredBy: alice.address.toLowerCase() });
-    const signature = await signZhixu(fields, bob);
-
-    await assert.rejects(
-      store.registerZhixuRecord({ ...fields, signature }),
-      (error: unknown) => error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
-    );
-    assert.equal(await store.getZhixuRecord(recordKey(fields)), undefined);
-  });
-
-  it("rejects a record tampered after signing", async () => {
-    const fields = zhixuFields();
-    const signature = await signZhixu(fields);
-    const tampered: ZhixuRecordFields = { ...fields, descriptorUri: "ipfs://tampered" };
-
-    await assert.rejects(
-      store.registerZhixuRecord({ ...tampered, signature }),
-      (error: unknown) => error instanceof RegistrySignatureError
-    );
-    assert.equal(await store.getZhixuRecord(recordKey(fields)), undefined);
-  });
-
-  it("rejects a duplicate registration and keeps the first record immutable", async () => {
-    const fields = zhixuFields();
-    const record = await store.registerZhixuRecord({ ...fields, signature: await signZhixu(fields) });
-    const conflicting = { ...fields, descriptorUri: "ipfs://later-description" };
-
+    const conflicting = { ...v2Fields, displayName: "Conflicting v2" };
     await assert.rejects(
       store.registerZhixuRecord({ ...conflicting, signature: await signZhixu(conflicting) }),
-      (error: unknown) => error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
     );
-    assert.deepEqual(await store.getZhixuRecord(recordKey(fields)), record);
+    assert.deepEqual(
+      await store.getLatestZhixuRecord({ chainId, planId, planHash, registeredBy: alice.address }),
+      v2
+    );
+  });
+
+  it("isolates publishers via registeredByByPlanKey and filters latest records without matching superseded versions", async () => {
+    const planA = randomPlanId();
+    const hashA = randomPlanId();
+    const planB = randomPlanId();
+    const hashB = randomPlanId();
+
+    const aV1Fields = zhixuFields({
+      planId: planA,
+      planHash: hashA,
+      version: 1,
+      displayName: "Plan A v1",
+      regions: ["us-west"],
+      categories: ["warehousing"],
+      capabilities: ["bonded"],
+      registeredBy: alice.address.toLowerCase()
+    });
+    const aV2Fields = zhixuFields({
+      planId: planA,
+      planHash: hashA,
+      version: 2,
+      displayName: "Plan A v2",
+      regions: ["eu-west"],
+      categories: ["freight"],
+      capabilities: ["air-cargo"],
+      registeredBy: alice.address.toLowerCase()
+    });
+    const bobShadowOnA = zhixuFields({
+      planId: planA,
+      planHash: hashA,
+      version: 999,
+      displayName: "Bob Shadow On A",
+      regions: ["eu-west"],
+      categories: ["freight"],
+      capabilities: ["shadow"],
+      registeredBy: bob.address.toLowerCase()
+    });
+    const bobBFields = zhixuFields({
+      planId: planB,
+      planHash: hashB,
+      version: 1,
+      displayName: "Plan B v1",
+      regions: ["eu-west", "ap-southeast"],
+      categories: ["freight"],
+      capabilities: ["sea-cargo"],
+      registeredBy: bob.address.toLowerCase()
+    });
+    const aliceShadowOnB = zhixuFields({
+      planId: planB,
+      planHash: hashB,
+      version: 500,
+      displayName: "Alice Shadow On B",
+      regions: ["eu-west"],
+      categories: ["freight"],
+      capabilities: ["shadow"],
+      registeredBy: alice.address.toLowerCase()
+    });
+
+    await store.registerZhixuRecord({ ...aV1Fields, signature: await signZhixu(aV1Fields, alice) });
+    const aLatest = await store.registerZhixuRecord({
+      ...aV2Fields,
+      signature: await signZhixu(aV2Fields, alice)
+    });
+    const bobShadow = await store.registerZhixuRecord({
+      ...bobShadowOnA,
+      signature: await signZhixu(bobShadowOnA, bob)
+    });
+    const bobB = await store.registerZhixuRecord({
+      ...bobBFields,
+      signature: await signZhixu(bobBFields, bob)
+    });
+    await store.registerZhixuRecord({
+      ...aliceShadowOnB,
+      signature: await signZhixu(aliceShadowOnB, alice)
+    });
+
+    assert.deepEqual(
+      await store.getLatestZhixuRecord({ chainId, planId: planA, planHash: hashA, registeredBy: alice.address }),
+      aLatest
+    );
+    assert.deepEqual(
+      await store.getLatestZhixuRecord({ chainId, planId: planA, planHash: hashA, registeredBy: bob.address }),
+      bobShadow
+    );
+
+    const byAuthoritativePublisher = await store.listLatestZhixuRecords({
+      chainId,
+      registeredByByPlanKey: new Map([
+        [`0x${planA.slice(2).toUpperCase()}:0x${hashA.slice(2).toUpperCase()}`, alice.address],
+        [`${planB}:${hashB}`, bob.address]
+      ])
+    });
+    const expectedAuthoritative = [aLatest, bobB].sort((left, right) =>
+      `${left.planId}:${left.planHash}:${left.registeredBy}`.localeCompare(
+        `${right.planId}:${right.planHash}:${right.registeredBy}`
+      )
+    );
+    assert.deepEqual(byAuthoritativePublisher, expectedAuthoritative);
+
+    assert.deepEqual(
+      await store.listLatestZhixuRecords({
+        chainId,
+        planIds: [planA, planA],
+        region: "us-west"
+      }),
+      []
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuRecords({
+        chainId,
+        planIds: [planA, planB],
+        region: "eu-west",
+        category: "freight",
+        capability: "air-cargo"
+      }),
+      [aLatest]
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuRecords({
+        chainId,
+        planIds: [planA, planA]
+      }),
+      [aLatest, bobShadow].sort((left, right) =>
+        left.registeredBy.localeCompare(right.registeredBy)
+      )
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuRecords({ chainId, planIds: [] }),
+      []
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuRecords({ chainId, registeredByByPlanKey: new Map() }),
+      []
+    );
+  });
+
+  it("rejects invalid descriptor bounds, zero descriptorHash with descriptorUri, bad query keys, wrong signer, and tampered fields", async () => {
+    const oversizedFields = zhixuFields({
+      descriptorUri: `ipfs://${"a".repeat(REGISTRY_MAX_TEXT_BYTES)}`
+    });
+    await assert.rejects(
+      store.registerZhixuRecord({ ...oversizedFields, signature: await signZhixu(oversizedFields) }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+    assert.equal(await store.getLatestZhixuRecord(recordLookupKey(oversizedFields)), undefined);
+
+    const zeroHashFields = zhixuFields({
+      descriptorUri: "ipfs://needs-hash",
+      descriptorHash: `0x${"00".repeat(32)}`
+    });
+    await assert.rejects(
+      store.registerZhixuRecord({ ...zeroHashFields, signature: `0x${"ab".repeat(65)}` }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+
+    await assert.rejects(
+      store.listLatestZhixuRecords({
+        chainId,
+        registeredByByPlanKey: new Map([["not-a-plan-key", alice.address]])
+      }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+    const tooManyPlanIds = Array.from(
+      { length: REGISTRY_MAX_QUERY_PLAN_IDS + 1 },
+      () => randomPlanId()
+    );
+    await assert.rejects(
+      store.listLatestZhixuRecords({ chainId, planIds: tooManyPlanIds }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+
+    const wrongSignerFields = zhixuFields({ registeredBy: alice.address.toLowerCase() });
+    await assert.rejects(
+      store.registerZhixuRecord({
+        ...wrongSignerFields,
+        signature: await signZhixu(wrongSignerFields, bob)
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    assert.equal(await store.getLatestZhixuRecord(recordLookupKey(wrongSignerFields)), undefined);
+
+    const signedFields = zhixuFields();
+    const signature = await signZhixu(signedFields);
+    const tampered: ZhixuRecordFields = { ...signedFields, displayName: "Tampered Name" };
+    await assert.rejects(
+      store.registerZhixuRecord({ ...tampered, signature }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    assert.equal(await store.getLatestZhixuRecord(recordLookupKey(signedFields)), undefined);
+  });
+});
+
+describe("zhixu attestations", () => {
+  it("appends signed attestations anchored to descriptorHash, rejects bad signatures and conflicts, and isolates planHash and asOf", async () => {
+    const planId = randomPlanId();
+    const planHashA = randomPlanId();
+    const planHashB = randomPlanId();
+
+    const v1Fields = zhixuAttestationFields({
+      planId,
+      planHash: planHashA,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-01-10T00:00:00.000Z",
+      attesterAccount: alice.address.toLowerCase()
+    });
+    const v2Fields = zhixuAttestationFields({
+      planId,
+      planHash: planHashA,
+      version: 2,
+      status: "revoked",
+      attestedAt: "2026-06-15T00:00:00.000Z",
+      attesterAccount: alice.address.toLowerCase()
+    });
+    const bobFields = zhixuAttestationFields({
+      planId,
+      planHash: planHashA,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-03-20T00:00:00.000Z",
+      attesterAccount: bob.address.toLowerCase()
+    });
+    const otherHashFields = zhixuAttestationFields({
+      planId,
+      planHash: planHashB,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-02-01T00:00:00.000Z",
+      attesterAccount: alice.address.toLowerCase()
+    });
+
+    await assert.rejects(
+      store.registerZhixuAttestation({
+        ...v1Fields,
+        signature: await signZhixuAttestation(v1Fields, bob)
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    const v1Sig = await signZhixuAttestation(v1Fields, alice);
+    await assert.rejects(
+      store.registerZhixuAttestation({
+        ...v1Fields,
+        descriptorHash: `0x${"ff".repeat(32)}`,
+        signature: v1Sig
+      }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+
+    const v1 = await store.registerZhixuAttestation({ ...v1Fields, signature: v1Sig });
+    const v2 = await store.registerZhixuAttestation({
+      ...v2Fields,
+      signature: await signZhixuAttestation(v2Fields, alice)
+    });
+    const bobAttestation = await store.registerZhixuAttestation({
+      ...bobFields,
+      signature: await signZhixuAttestation(bobFields, bob)
+    });
+    const otherHashAttestation = await store.registerZhixuAttestation({
+      ...otherHashFields,
+      signature: await signZhixuAttestation(otherHashFields, alice)
+    });
+
+    await assert.rejects(
+      store.registerZhixuAttestation({
+        ...v1Fields,
+        level: "L3",
+        signature: await signZhixuAttestation({ ...v1Fields, level: "L3" }, alice)
+      }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+    );
+
+    const asOfApril = await store.listZhixuAttestations({
+      chainId,
+      planId,
+      planHash: planHashA,
+      asOf: "2026-04-01T00:00:00.000Z"
+    });
+    assert.deepEqual(
+      asOfApril,
+      [v1, bobAttestation].sort((left, right) =>
+        left.attesterAccount.localeCompare(right.attesterAccount)
+      )
+    );
+
+    const latestAllHashes = await store.listLatestZhixuAttestations({
+      chainId,
+      planIds: [planId, planId]
+    });
+    assert.deepEqual(
+      latestAllHashes,
+      [v2, bobAttestation, otherHashAttestation].sort((left, right) =>
+        `${left.planId}:${left.planHash}:${left.attesterAccount}`.localeCompare(
+          `${right.planId}:${right.planHash}:${right.attesterAccount}`
+        )
+      )
+    );
+
+    assert.deepEqual(
+      await store.listLatestZhixuAttestations({
+        chainId,
+        planId,
+        planHash: planHashA,
+        attesterAccounts: [alice.address, alice.address],
+        asOf: "2026-04-01T00:00:00.000Z"
+      }),
+      [v1]
+    );
+
+    for (const invalidAsOf of [
+      "2026-04-01",
+      "2026-04-01T00:00:00+08:00",
+      "2026-02-30T00:00:00Z",
+      "not-a-timestamp"
+    ]) {
+      await assert.rejects(
+        store.listZhixuAttestations({ chainId, planId, asOf: invalidAsOf }),
+        (error: unknown) =>
+          error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+      );
+    }
+  });
+
+  it("blocks lower-address eclipse spam via attesterAccounts and returns latest revoked version before LIMIT", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const [attacker, authAttesterA, authAttesterB] = [alice, bob, carol].sort((left, right) =>
+      left.address.toLowerCase().localeCompare(right.address.toLowerCase())
+    );
+    assert.ok(attacker && authAttesterA && authAttesterB);
+
+    for (let version = 1; version <= 4; version += 1) {
+      const spamFields = zhixuAttestationFields({
+        planId,
+        planHash,
+        version,
+        status: "attested",
+        attesterName: `Spam ${version}`,
+        attesterAccount: attacker.address.toLowerCase()
+      });
+      await store.registerZhixuAttestation({
+        ...spamFields,
+        signature: await signZhixuAttestation(spamFields, attacker)
+      });
+    }
+
+    const authAV1Fields = zhixuAttestationFields({
+      planId,
+      planHash,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-02-01T00:00:00.000Z",
+      attesterAccount: authAttesterA.address.toLowerCase()
+    });
+    const authAV2Fields = zhixuAttestationFields({
+      planId,
+      planHash,
+      version: 2,
+      status: "revoked",
+      attestedAt: "2026-05-01T00:00:00.000Z",
+      attesterAccount: authAttesterA.address.toLowerCase()
+    });
+    const authBV1Fields = zhixuAttestationFields({
+      planId,
+      planHash,
+      version: 1,
+      status: "attested",
+      attestedAt: "2026-03-01T00:00:00.000Z",
+      attesterAccount: authAttesterB.address.toLowerCase()
+    });
+
+    const authAV1 = await store.registerZhixuAttestation({
+      ...authAV1Fields,
+      signature: await signZhixuAttestation(authAV1Fields, authAttesterA)
+    });
+    const authAV2 = await store.registerZhixuAttestation({
+      ...authAV2Fields,
+      signature: await signZhixuAttestation(authAV2Fields, authAttesterA)
+    });
+    const authBV1 = await store.registerZhixuAttestation({
+      ...authBV1Fields,
+      signature: await signZhixuAttestation(authBV1Fields, authAttesterB)
+    });
+
+    const unfiltered = await store.listZhixuAttestations({ chainId, planId, planHash, limit: 3 });
+    assert.equal(unfiltered.length, 3);
+    assert.ok(unfiltered.every((row) => row.attesterAccount === attacker.address.toLowerCase()));
+
+    assert.deepEqual(
+      await store.listZhixuAttestations({
+        chainId,
+        planId,
+        planHash,
+        attesterAccounts: [authAttesterB.address, authAttesterA.address],
+        limit: 5
+      }),
+      [authAV1, authAV2, authBV1]
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuAttestations({
+        chainId,
+        planId,
+        planHash,
+        attesterAccounts: [authAttesterB.address, authAttesterA.address],
+        limit: 5
+      }),
+      [authAV2, authBV1]
+    );
+    assert.deepEqual(
+      await store.listZhixuAttestations({
+        chainId,
+        planId,
+        planHash,
+        attesterAccount: authAttesterA.address,
+        limit: 1
+      }),
+      [authAV1]
+    );
+    assert.deepEqual(
+      await store.listLatestZhixuAttestations({
+        chainId,
+        planId,
+        planHash,
+        attesterAccount: authAttesterA.address,
+        limit: 1
+      }),
+      [authAV2]
+    );
+    assert.deepEqual(
+      await store.listZhixuAttestations({ chainId, planId, planHash, attesterAccounts: [] }),
+      []
+    );
+
+    const tooManyAttesters = Array.from(
+      { length: REGISTRY_MAX_QUERY_ATTESTER_ACCOUNTS + 1 },
+      () => alice.address
+    );
+    await assert.rejects(
+      store.listZhixuAttestations({ chainId, planId, attesterAccounts: tooManyAttesters }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
   });
 });
 
@@ -729,12 +1152,7 @@ describe("migrations and storage errors", () => {
         runRegistryMigrations(concurrentPool, { now: () => fixedNow })
       ]);
       const combined = [...first, ...second].sort();
-      assert.deepEqual(combined, [
-        "0001_registry.sql",
-        "0002_supplier_records.sql",
-        "0003_disclosure_receipts.sql",
-        "0004_eip1271_signatures.sql"
-      ]);
+      assert.deepEqual(combined, ["0001_schema.sql"]);
     } finally {
       await concurrentPool.end();
       await admin.query(`DROP SCHEMA IF EXISTS ${concurrentSchema} CASCADE`);
@@ -855,16 +1273,269 @@ describe("visibility policies", () => {
   });
 });
 
+describe("disclosure receipts", () => {
+  it("verifies DisclosureRequest once when passed a matching VerifiedDisclosureRequest, rejects unverified/cross-verifier/tampered/spoofed inputs, and maps nonce and receiptId 23505 conflicts", async () => {
+    const viewer = "0x0000000000000000000000000000000000001273" as Address;
+    const targetSid = randomPlanId();
+    const viewerSid = randomPlanId();
+    const planId = randomPlanId();
+    const orderId = randomPlanId();
+    const nonce = randomPlanId();
+    const disclosedHash = randomPlanId();
+    const salt = randomPlanId();
+    const signature = `0x${"ab".repeat(96)}` as Hex;
+    let verifierCalls = 0;
+    let approvedDigest: Hex | undefined;
+    const eip1271Verifier = async ({
+      account,
+      digest
+    }: {
+      readonly account: Address;
+      readonly digest: Hex;
+    }) => {
+      verifierCalls += 1;
+      if (account.toLowerCase() !== viewer.toLowerCase()) {
+        return false;
+      }
+      if (approvedDigest === undefined) {
+        approvedDigest = digest;
+        return true;
+      }
+      return digest === approvedDigest;
+    };
+
+    const verifiedRequest = await verifyDisclosureRequestSignature(
+      {
+        chainId,
+        viewer,
+        targetSid,
+        planId,
+        orderId,
+        scope: "profile",
+        purpose: "audit supplier",
+        nonce,
+        issuedAt: 1_760_000_000,
+        expiresAt: 1_760_000_300
+      },
+      signature,
+      { eip1271Verifier }
+    );
+    assert.equal(verifierCalls, 1);
+
+    const storeWithVerifier = new PostgresZhixuRegistryStore({
+      pool,
+      now: () => fixedNow,
+      eip1271Verifier
+    });
+
+    const receiptInput = {
+      chainId,
+      viewerAccount: viewer,
+      viewerSid,
+      targetSid,
+      planId,
+      orderId,
+      scope: "profile" as const,
+      purpose: "audit supplier",
+      disclosedSids: [targetSid],
+      disclosedHash,
+      salt,
+      nonce,
+      issuedAt: 1_760_000_000,
+      expiresAt: 1_760_000_300,
+      viewerSignature: signature
+    };
+
+    const recorded = await storeWithVerifier.recordDisclosureReceipt(receiptInput, {
+      verifiedRequest
+    });
+    assert.equal(recorded.viewerAccount, viewer);
+    assert.equal(verifierCalls, 1);
+    assert.deepEqual(
+      await storeWithVerifier.listDisclosureReceiptsByTarget({ chainId, targetSid }),
+      [recorded]
+    );
+
+    const storeWithoutEip1271 = new PostgresZhixuRegistryStore({
+      pool,
+      now: () => fixedNow
+    });
+    await assert.rejects(
+      () => storeWithoutEip1271.recordDisclosureReceipt(receiptInput),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    await assert.rejects(
+      () => storeWithoutEip1271.recordDisclosureReceipt(receiptInput, { verifiedRequest }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+
+    let otherVerifierCalls = 0;
+    const storeWithOtherVerifier = new PostgresZhixuRegistryStore({
+      pool,
+      now: () => fixedNow,
+      eip1271Verifier: async () => {
+        otherVerifierCalls += 1;
+        return false;
+      }
+    });
+    await assert.rejects(
+      () => storeWithOtherVerifier.recordDisclosureReceipt(receiptInput, { verifiedRequest }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    assert.equal(otherVerifierCalls, 1);
+
+    await assert.rejects(
+      () =>
+        storeWithVerifier.recordDisclosureReceipt(
+          { ...receiptInput, purpose: "tampered purpose" },
+          { verifiedRequest }
+        ),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+    const spoofed = { ...verifiedRequest } as unknown as VerifiedDisclosureRequest;
+    await assert.rejects(
+      () => storeWithoutEip1271.recordDisclosureReceipt(receiptInput, { verifiedRequest: spoofed }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
+
+    await assert.rejects(
+      () => storeWithVerifier.recordDisclosureReceipt(receiptInput, { verifiedRequest }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
+    );
+
+    const collidingRequest = {
+      chainId,
+      viewer: bob.address,
+      targetSid,
+      planId,
+      orderId,
+      scope: "profile" as const,
+      purpose: "audit supplier",
+      nonce,
+      issuedAt: 1_760_000_000,
+      expiresAt: 1_760_000_300
+    };
+    const bobSig = await bob.signTypedData(buildDisclosureRequestTypedData(collidingRequest));
+    await assert.rejects(
+      () =>
+        store.recordDisclosureReceipt({
+          ...receiptInput,
+          viewerAccount: bob.address,
+          viewerSignature: bobSig
+        }),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.message.includes("receiptId")
+    );
+
+    const zeroBytes32 = `0x${"0".repeat(64)}`;
+    await assert.rejects(
+      () =>
+        store.recordDisclosureReceipt({
+          ...receiptInput,
+          viewerSid: zeroBytes32,
+          nonce: randomPlanId()
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("viewerSid")
+    );
+    await assert.rejects(
+      () =>
+        store.listLatestSupplierProfiles({
+          chainId,
+          region: "x".repeat(2049)
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("region")
+    );
+    await assert.rejects(
+      () =>
+        store.markReceiptsAnchored({
+          chainId,
+          anchorRoot: randomPlanId(),
+          anchorTxHash: zeroBytes32,
+          entries: [{ receiptId: recorded.receiptId, merkleProof: [] }]
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("anchorTxHash")
+    );
+    await assert.rejects(
+      () =>
+        store.markReceiptsAnchored({
+          chainId,
+          anchorRoot: randomPlanId(),
+          entries: [
+            {
+              receiptId: recorded.receiptId,
+              merkleProof: Array.from({ length: 1_000 }, () => randomPlanId())
+            }
+          ]
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("merkleProof")
+    );
+
+    const anchoredWithoutTxHash = await store.markReceiptsAnchored({
+      chainId,
+      anchorRoot: randomPlanId(),
+      entries: [{ receiptId: recorded.receiptId, merkleProof: [randomPlanId()] }]
+    });
+    assert.equal(anchoredWithoutTxHash, 1);
+    const fetchedAnchored = await store.listDisclosureReceiptsByTarget({ chainId, targetSid });
+    assert.equal(fetchedAnchored[0]?.anchorTxHash, undefined);
+    assert.ok(fetchedAnchored[0]?.anchorRoot !== undefined);
+  });
+});
+
 function zhixuFields(overrides: Partial<ZhixuRecordFields> = {}): ZhixuRecordFields {
   return {
     chainId,
     planId: randomPlanId(),
     planHash: randomPlanId(),
+    version: 1,
+    displayName: "Demo Zhixu",
+    regions: ["cn-east"],
+    categories: ["trade"],
+    capabilities: ["settlement"],
     descriptorUri: "ipfs://zhixu-descriptor",
     descriptorHash: `0x${"aa".repeat(32)}`,
-    schemaHash: `0x${"bb".repeat(32)}`,
-    version: "1.0.0",
     registeredBy: alice.address.toLowerCase(),
+    ...overrides
+  };
+}
+
+function zhixuAttestationFields(
+  overrides: Partial<ZhixuAttestationRecordFields> = {}
+): ZhixuAttestationRecordFields {
+  return {
+    chainId,
+    planId: randomPlanId(),
+    planHash: randomPlanId(),
+    descriptorHash: `0x${"aa".repeat(32)}`,
+    version: 1,
+    attesterName: "KYZ Auditor Alpha",
+    level: "L2",
+    status: "attested",
+    attestedAt: "2026-05-01T00:00:00.000Z",
+    expiresAt: "2027-05-01T00:00:00.000Z",
+    proofHash: `0x${"dd".repeat(32)}`,
+    proofUri: "ipfs://kyz-proof",
+    attesterAccount: alice.address.toLowerCase(),
     ...overrides
   };
 }
@@ -906,7 +1577,12 @@ function supplierKybFields(
   };
 }
 
-function recordKey(fields: ZhixuRecordFields): { readonly chainId: number; readonly planId: string; readonly planHash: string; readonly registeredBy: string } {
+function recordLookupKey(fields: ZhixuRecordFields): {
+  readonly chainId: number;
+  readonly planId: string;
+  readonly planHash: string;
+  readonly registeredBy: string;
+} {
   return {
     chainId: fields.chainId,
     planId: fields.planId,
@@ -921,6 +1597,13 @@ function randomPlanId(): Hex {
 
 async function signZhixu(fields: ZhixuRecordFields, account = alice): Promise<Hex> {
   return await account.signTypedData(buildZhixuRecordTypedData(fields));
+}
+
+async function signZhixuAttestation(
+  fields: ZhixuAttestationRecordFields,
+  account = alice
+): Promise<Hex> {
+  return await account.signTypedData(buildZhixuAttestationRecordTypedData(fields));
 }
 
 async function signSupplierProfile(

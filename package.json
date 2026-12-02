@@ -1,12 +1,26 @@
 {
-  "name": "zhixu-registry",
+  "name": "zhixu-store",
   "version": "0.1.0",
   "private": true,
+  "description": "Standalone Zhixu Store workspace: contracts, registry data layer, and read/disclosure service.",
   "license": "Apache-2.0",
   "packageManager": "pnpm@9.15.0",
   "scripts": {
-    "typecheck": "pnpm --filter @uvp-eth/zhixu-registry run typecheck",
-    "test": "pnpm --filter @uvp-eth/zhixu-registry run test",
-    "build": "pnpm --filter @uvp-eth/zhixu-registry run build"
+    "check": "pnpm -r --if-present run typecheck",
+    "build": "pnpm -r --if-present run build",
+    "test": "bash ./scripts/with-postgres.sh pnpm -r --if-present run test",
+    "test:unit": "pnpm --filter @zhixu-store/contract run test && pnpm --filter @zhixu-store/registry run test:unit && pnpm --filter @zhixu-store/service run test:unit && pnpm --filter @zhixu-store/client run test:unit && pnpm --filter @zhixu-store/ui run test:unit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "viem": "^2.21.58"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.3",
+    "vitest": "^2.1.8"
   }
 }

@@ -5,21 +5,23 @@ import {
   normalizeDisclosureReceiptRecordInput,
   normalizeListDisclosureReceiptsQuery,
   normalizeListLatestSupplierProfilesQuery,
+  normalizeListLatestZhixuRecordsQuery,
   normalizeListSupplierKybAttestationsQuery,
   normalizeListSupplierProfileHistoryQuery,
   normalizeListUnanchoredDisclosureReceiptsQuery,
+  normalizeListZhixuAttestationsQuery,
   normalizeMarkDisclosureReceiptsAnchoredInput,
   normalizeSupplierKybAttestationRecordFields,
   normalizeSupplierProfileLookupKey,
   normalizeSupplierProfileRecordFields,
   normalizeVisibilityPolicyLookupKey,
   normalizeVisibilityPolicyRecordFields,
+  normalizeZhixuAttestationRecordFields,
   normalizeZhixuRecordFields,
-  normalizeZhixuRecordKey,
+  normalizeZhixuRecordLookupKey,
   requireSignature
 } from "../canonical.js";
 import { RegistryEntryConflictError, RegistryStorageError } from "../errors.js";
-import type { ZhixuRegistryStore } from "../store.js";
 import type {
   DisclosureReceiptRecord,
   DisclosureReceiptRecordInput,
@@ -27,13 +29,17 @@ import type {
   ListDisclosureReceiptsQuery,
   ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
+  ListLatestZhixuAttestationsQuery,
+  ListLatestZhixuRecordsQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
   ListUnanchoredDisclosureReceiptsQuery,
+  ListZhixuAttestationsQuery,
   MarkDisclosureReceiptsAnchoredInput,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
+  SignedZhixuAttestationRecordInput,
   SignedZhixuRecordInput,
   SupplierKybAttestationRecord,
   SupplierKybAttestationStatus,
@@ -44,27 +50,54 @@ import type {
   VisibilityPolicyLookupKey,
   VisibilityPolicyRecord,
   VisibilityPolicyRule,
+  ZhixuAttestationRecord,
+  ZhixuAttestationStatus,
   ZhixuRecord,
-  ZhixuRecordKey
+  ZhixuRecordLookupKey
 } from "../types.js";
 import {
   assertDisclosureRequestSignature,
   assertSupplierKybAttestationRecordSignature,
   assertSupplierProfileRecordSignature,
   assertVisibilityPolicyRecordSignature,
+  assertZhixuAttestationSignature,
   assertZhixuRecordSignature,
-  type Eip1271SignatureVerifier
+  matchesVerifiedDisclosureRequest,
+  type Eip1271SignatureVerifier,
+  type VerifiedDisclosureRequest
 } from "../verify.js";
 
 const ZHIXU_RECORD_COLUMNS = [
   "chain_id",
   "plan_id",
   "plan_hash",
+  "version",
+  "display_name",
+  "regions",
+  "categories",
+  "capabilities",
   "descriptor_uri",
   "descriptor_hash",
-  "schema_hash",
-  "version",
   "registered_by",
+  "signature",
+  "created_at"
+].join(", ");
+
+const ZHIXU_ATTESTATION_COLUMNS = [
+  "chain_id",
+  "plan_id",
+  "plan_hash",
+  "descriptor_hash",
+  "version",
+  "attester_sid",
+  "attester_name",
+  "level",
+  "status",
+  "attested_at",
+  "expires_at",
+  "proof_hash",
+  "proof_uri",
+  "attester_account",
   "signature",
   "created_at"
 ].join(", ");
@@ -145,11 +178,33 @@ interface ZhixuRecordRow extends QueryResultRow {
   readonly chain_id: string;
   readonly plan_id: string;
   readonly plan_hash: string;
+  readonly version: string;
+  readonly display_name: string;
+  readonly regions: readonly string[];
+  readonly categories: readonly string[];
+  readonly capabilities: readonly string[];
   readonly descriptor_uri: string | null;
-  readonly descriptor_hash: string | null;
-  readonly schema_hash: string | null;
-  readonly version: string | null;
+  readonly descriptor_hash: string;
   readonly registered_by: string;
+  readonly signature: string;
+  readonly created_at: Date;
+}
+
+interface ZhixuAttestationRow extends QueryResultRow {
+  readonly chain_id: string;
+  readonly plan_id: string;
+  readonly plan_hash: string;
+  readonly descriptor_hash: string;
+  readonly version: string;
+  readonly attester_sid: string;
+  readonly attester_name: string;
+  readonly level: string;
+  readonly status: ZhixuAttestationStatus;
+  readonly attested_at: string;
+  readonly expires_at: string | null;
+  readonly proof_hash: string;
+  readonly proof_uri: string | null;
+  readonly attester_account: string;
   readonly signature: string;
   readonly created_at: Date;
 }
@@ -226,13 +281,17 @@ interface DisclosureReceiptRow extends QueryResultRow {
   readonly created_at: Date;
 }
 
+export interface RecordDisclosureReceiptOptions {
+  readonly verifiedRequest?: VerifiedDisclosureRequest;
+}
+
 export interface PostgresZhixuRegistryStoreOptions {
   readonly pool: Pool;
   readonly now?: () => Date;
   readonly eip1271Verifier?: Eip1271SignatureVerifier | undefined;
 }
 
-export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
+export class PostgresZhixuRegistryStore {
   readonly #pool: Pool;
   readonly #now: () => Date;
   readonly #eip1271Verifier?: Eip1271SignatureVerifier | undefined;
@@ -264,18 +323,21 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
 
     const result = await this.#query<ZhixuRecordRow>(
       "registerZhixuRecord",
-      `INSERT INTO zhixu_registry_zhixu_records (chain_id, plan_id, plan_hash, descriptor_uri, descriptor_hash, schema_hash, version, registered_by, signature, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (chain_id, plan_id, plan_hash, registered_by) DO NOTHING
+      `INSERT INTO zhixu_registry_zhixu_records (${ZHIXU_RECORD_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+       ON CONFLICT (chain_id, plan_id, plan_hash, registered_by, version) DO NOTHING
        RETURNING ${ZHIXU_RECORD_COLUMNS}`,
       [
         fields.chainId,
         fields.planId,
         fields.planHash,
+        fields.version,
+        fields.displayName,
+        fields.regions,
+        fields.categories,
+        fields.capabilities,
         fields.descriptorUri ?? null,
-        fields.descriptorHash ?? null,
-        fields.schemaHash ?? null,
-        fields.version ?? null,
+        fields.descriptorHash,
         fields.registeredBy,
         signature,
         this.#now().toISOString()
@@ -283,26 +345,220 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
     );
     const row = result.rows[0];
     if (!row) {
-      throw new RegistryEntryConflictError("zhixu record already exists for this chainId/planId/planHash/registeredBy", {
-        chainId: fields.chainId,
-        planId: fields.planId,
-        planHash: fields.planHash,
-        registeredBy: fields.registeredBy
-      });
+      throw new RegistryEntryConflictError(
+        "zhixu record already exists for this chainId/planId/planHash/registeredBy/version",
+        {
+          chainId: fields.chainId,
+          planId: fields.planId,
+          planHash: fields.planHash,
+          registeredBy: fields.registeredBy,
+          version: fields.version
+        }
+      );
     }
     return zhixuRecordFromRow(row);
   }
 
-  async getZhixuRecord(key: ZhixuRecordKey): Promise<ZhixuRecord | undefined> {
-    const normalized = normalizeZhixuRecordKey(key);
+  async getLatestZhixuRecord(key: ZhixuRecordLookupKey): Promise<ZhixuRecord | undefined> {
+    const normalized = normalizeZhixuRecordLookupKey(key);
+    const params: unknown[] = [normalized.chainId, normalized.planId, normalized.planHash];
+    const conditions = ["chain_id = $1", "plan_id = $2", "plan_hash = $3"];
+    if (normalized.registeredBy !== undefined) {
+      params.push(normalized.registeredBy);
+      conditions.push(`registered_by = $${params.length}`);
+    }
     const result = await this.#query<ZhixuRecordRow>(
-      "getZhixuRecord",
+      "getLatestZhixuRecord",
       `SELECT ${ZHIXU_RECORD_COLUMNS} FROM zhixu_registry_zhixu_records
-       WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4`,
-      [normalized.chainId, normalized.planId, normalized.planHash, normalized.registeredBy]
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY version DESC, registered_by ASC
+       LIMIT 1`,
+      params
     );
     const row = result.rows[0];
     return row ? zhixuRecordFromRow(row) : undefined;
+  }
+
+  async listLatestZhixuRecords(
+    query: ListLatestZhixuRecordsQuery
+  ): Promise<readonly ZhixuRecord[]> {
+    const normalized = normalizeListLatestZhixuRecordsQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    const innerConditions = ["chain_id = $1"];
+    if (normalized.planIds !== undefined) {
+      params.push(normalized.planIds);
+      innerConditions.push(`plan_id = ANY($${params.length}::text[])`);
+    }
+    if (normalized.registeredBy !== undefined) {
+      params.push(normalized.registeredBy);
+      innerConditions.push(`registered_by = $${params.length}`);
+    }
+    if (normalized.registeredByByPlanKey !== undefined) {
+      const targetPlanIds: string[] = [];
+      const targetPlanHashes: string[] = [];
+      const targetAddresses: string[] = [];
+      for (const [planKey, address] of normalized.registeredByByPlanKey.entries()) {
+        const [planId, planHash] = planKey.split(":") as [string, string];
+        targetPlanIds.push(planId);
+        targetPlanHashes.push(planHash);
+        targetAddresses.push(address);
+      }
+      params.push(targetPlanIds);
+      const planIdsParam = params.length;
+      params.push(targetPlanHashes);
+      const planHashesParam = params.length;
+      params.push(targetAddresses);
+      const addressesParam = params.length;
+      innerConditions.push(
+        `(plan_id, plan_hash, registered_by) IN (SELECT * FROM unnest($${planIdsParam}::text[], $${planHashesParam}::text[], $${addressesParam}::text[]))`
+      );
+    }
+
+    const outerConditions: string[] = [];
+    if (normalized.region !== undefined) {
+      params.push(normalized.region);
+      outerConditions.push(`$${params.length} = ANY(latest.regions)`);
+    }
+    if (normalized.category !== undefined) {
+      params.push(normalized.category);
+      outerConditions.push(`$${params.length} = ANY(latest.categories)`);
+    }
+    if (normalized.capability !== undefined) {
+      params.push(normalized.capability);
+      outerConditions.push(`$${params.length} = ANY(latest.capabilities)`);
+    }
+
+    params.push(normalized.limit);
+    const limitParam = params.length;
+
+    const outerWhere =
+      outerConditions.length > 0 ? `WHERE ${outerConditions.join(" AND ")}` : "";
+    const result = await this.#query<ZhixuRecordRow>(
+      "listLatestZhixuRecords",
+      `SELECT ${ZHIXU_RECORD_COLUMNS} FROM (
+         SELECT DISTINCT ON (plan_id, plan_hash, registered_by) ${ZHIXU_RECORD_COLUMNS}
+         FROM zhixu_registry_zhixu_records
+         WHERE ${innerConditions.join(" AND ")}
+         ORDER BY plan_id ASC, plan_hash ASC, registered_by ASC, version DESC
+       ) AS latest
+       ${outerWhere}
+       ORDER BY latest.plan_id ASC, latest.plan_hash ASC, latest.registered_by ASC
+       LIMIT $${limitParam}`,
+      params
+    );
+    return result.rows.map(zhixuRecordFromRow);
+  }
+
+  async registerZhixuAttestation(
+    input: SignedZhixuAttestationRecordInput
+  ): Promise<ZhixuAttestationRecord> {
+    const fields = normalizeZhixuAttestationRecordFields(input);
+    const signature = requireSignature(input.signature);
+    await assertZhixuAttestationSignature(fields, signature, {
+      eip1271Verifier: this.#eip1271Verifier
+    });
+
+    const result = await this.#query<ZhixuAttestationRow>(
+      "registerZhixuAttestation",
+      `INSERT INTO zhixu_registry_zhixu_attestations (${ZHIXU_ATTESTATION_COLUMNS})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       ON CONFLICT (chain_id, plan_id, plan_hash, attester_account, version) DO NOTHING
+       RETURNING ${ZHIXU_ATTESTATION_COLUMNS}`,
+      [
+        fields.chainId,
+        fields.planId,
+        fields.planHash,
+        fields.descriptorHash,
+        fields.version,
+        fields.attesterSid,
+        fields.attesterName,
+        fields.level,
+        fields.status,
+        fields.attestedAt,
+        fields.expiresAt ?? null,
+        fields.proofHash,
+        fields.proofUri ?? null,
+        fields.attesterAccount,
+        signature,
+        this.#now().toISOString()
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new RegistryEntryConflictError(
+        "zhixu attestation record already exists for this chainId/planId/planHash/attesterAccount/version",
+        {
+          chainId: fields.chainId,
+          planId: fields.planId,
+          planHash: fields.planHash,
+          attesterAccount: fields.attesterAccount,
+          version: fields.version
+        }
+      );
+    }
+    return zhixuAttestationFromRow(row);
+  }
+
+  async listZhixuAttestations(
+    query: ListZhixuAttestationsQuery
+  ): Promise<readonly ZhixuAttestationRecord[]> {
+    return this.#listZhixuAttestations("listZhixuAttestations", query);
+  }
+
+  async listLatestZhixuAttestations(
+    query: ListLatestZhixuAttestationsQuery
+  ): Promise<readonly ZhixuAttestationRecord[]> {
+    return this.#listZhixuAttestations("listLatestZhixuAttestations", {
+      ...query,
+      latestPerPair: true
+    });
+  }
+
+  async #listZhixuAttestations(
+    operation: string,
+    query: ListZhixuAttestationsQuery
+  ): Promise<readonly ZhixuAttestationRecord[]> {
+    const normalized = normalizeListZhixuAttestationsQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    const conditions = ["chain_id = $1"];
+    if (normalized.planId !== undefined) {
+      params.push(normalized.planId);
+      conditions.push(`plan_id = $${params.length}`);
+    }
+    if (normalized.planIds !== undefined) {
+      params.push(normalized.planIds);
+      conditions.push(`plan_id = ANY($${params.length}::text[])`);
+    }
+    if (normalized.planHash !== undefined) {
+      params.push(normalized.planHash);
+      conditions.push(`plan_hash = $${params.length}`);
+    }
+    if (normalized.attesterAccount !== undefined) {
+      params.push(normalized.attesterAccount);
+      conditions.push(`attester_account = $${params.length}`);
+    }
+    if (normalized.attesterAccounts !== undefined) {
+      params.push(normalized.attesterAccounts);
+      conditions.push(`attester_account = ANY($${params.length}::text[])`);
+    }
+    if (normalized.asOf !== undefined) {
+      params.push(normalized.asOf);
+      conditions.push(`attested_at::timestamptz <= $${params.length}::timestamptz`);
+    }
+    params.push(normalized.limit);
+    const limitParam = params.length;
+    const sql = normalized.latestPerPair
+      ? `SELECT DISTINCT ON (plan_id, plan_hash, attester_account) ${ZHIXU_ATTESTATION_COLUMNS}
+         FROM zhixu_registry_zhixu_attestations
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY plan_id ASC, plan_hash ASC, attester_account ASC, version DESC
+         LIMIT $${limitParam}`
+      : `SELECT ${ZHIXU_ATTESTATION_COLUMNS} FROM zhixu_registry_zhixu_attestations
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY plan_id ASC, plan_hash ASC, attester_account ASC, version ASC
+         LIMIT $${limitParam}`;
+    const result = await this.#query<ZhixuAttestationRow>(operation, sql, params);
+    return result.rows.map(zhixuAttestationFromRow);
   }
 
   async registerSupplierProfile(
@@ -631,55 +887,72 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
   }
 
   async recordDisclosureReceipt(
-    input: DisclosureReceiptRecordInput
+    input: DisclosureReceiptRecordInput,
+    options?: RecordDisclosureReceiptOptions
   ): Promise<DisclosureReceiptRecord> {
     const fields = normalizeDisclosureReceiptRecordInput(input);
-    await assertDisclosureRequestSignature(
-      {
-        chainId: fields.chainId,
-        viewer: fields.viewerAccount,
-        targetSid: fields.targetSid,
-        planId: fields.planId,
-        orderId: fields.orderId,
-        scope: fields.scope,
-        purpose: fields.purpose,
-        nonce: fields.nonce,
-        issuedAt: fields.issuedAt,
-        expiresAt: fields.expiresAt
-      },
-      fields.viewerSignature,
-      { eip1271Verifier: this.#eip1271Verifier }
-    );
-
-    const result = await this.#query<DisclosureReceiptRow>(
-      "recordDisclosureReceipt",
-      `INSERT INTO zhixu_registry_disclosure_receipts (${DISCLOSURE_RECEIPT_COLUMNS})
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, $20)
-       ON CONFLICT (chain_id, viewer_account, nonce) DO NOTHING
-       RETURNING ${DISCLOSURE_RECEIPT_COLUMNS}`,
-      [
-        fields.receiptId,
-        fields.chainId,
-        fields.viewerAccount,
-        fields.viewerSid,
-        fields.targetSid,
-        fields.disclosedSids,
-        fields.planId,
-        fields.orderId,
-        fields.scope,
-        fields.purpose,
-        fields.disclosedHash,
-        fields.salt,
-        fields.nonce,
-        fields.issuedAt,
-        fields.expiresAt,
+    if (!matchesVerifiedDisclosureRequest(options?.verifiedRequest, fields, this.#eip1271Verifier)) {
+      await assertDisclosureRequestSignature(
+        {
+          chainId: fields.chainId,
+          viewer: fields.viewerAccount,
+          targetSid: fields.targetSid,
+          planId: fields.planId,
+          orderId: fields.orderId,
+          scope: fields.scope,
+          purpose: fields.purpose,
+          nonce: fields.nonce,
+          issuedAt: fields.issuedAt,
+          expiresAt: fields.expiresAt
+        },
         fields.viewerSignature,
-        fields.policyVersion ?? null,
-        fields.asOfBlock ?? null,
-        fields.commitmentTxHash ?? null,
-        this.#now().toISOString()
-      ]
-    );
+        { eip1271Verifier: this.#eip1271Verifier }
+      );
+    }
+
+    let result: QueryResult<DisclosureReceiptRow>;
+    try {
+      result = await this.#query<DisclosureReceiptRow>(
+        "recordDisclosureReceipt",
+        `INSERT INTO zhixu_registry_disclosure_receipts (${DISCLOSURE_RECEIPT_COLUMNS})
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, $20)
+         ON CONFLICT (chain_id, viewer_account, nonce) DO NOTHING
+         RETURNING ${DISCLOSURE_RECEIPT_COLUMNS}`,
+        [
+          fields.receiptId,
+          fields.chainId,
+          fields.viewerAccount,
+          fields.viewerSid,
+          fields.targetSid,
+          fields.disclosedSids,
+          fields.planId,
+          fields.orderId,
+          fields.scope,
+          fields.purpose,
+          fields.disclosedHash,
+          fields.salt,
+          fields.nonce,
+          fields.issuedAt,
+          fields.expiresAt,
+          fields.viewerSignature,
+          fields.policyVersion ?? null,
+          fields.asOfBlock ?? null,
+          fields.commitmentTxHash ?? null,
+          this.#now().toISOString()
+        ]
+      );
+    } catch (error) {
+      if (error instanceof RegistryStorageError && error.pgCode === "23505") {
+        throw new RegistryEntryConflictError(
+          "disclosure receipt already exists for this chainId/receiptId",
+          {
+            chainId: fields.chainId,
+            receiptId: fields.receiptId
+          }
+        );
+      }
+      throw error;
+    }
     const row = result.rows[0];
     if (!row) {
       throw new RegistryEntryConflictError(
@@ -736,7 +1009,7 @@ export class PostgresZhixuRegistryStore implements ZhixuRegistryStore {
        WHERE r.chain_id = $5 AND r.receipt_id = v.receipt_id AND r.anchor_root IS NULL`,
       [
         normalized.anchorRoot,
-        normalized.anchorTxHash,
+        normalized.anchorTxHash ?? null,
         receiptIds,
         merkleProofJsons,
         normalized.chainId
@@ -772,11 +1045,35 @@ function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {
     chainId: Number(row.chain_id),
     planId: row.plan_id,
     planHash: row.plan_hash,
+    version: Number(row.version),
+    displayName: row.display_name,
+    regions: row.regions,
+    categories: row.categories,
+    capabilities: row.capabilities,
     ...(row.descriptor_uri !== null ? { descriptorUri: row.descriptor_uri } : {}),
-    ...(row.descriptor_hash !== null ? { descriptorHash: row.descriptor_hash } : {}),
-    ...(row.schema_hash !== null ? { schemaHash: row.schema_hash } : {}),
-    ...(row.version !== null ? { version: row.version } : {}),
+    descriptorHash: row.descriptor_hash,
     registeredBy: row.registered_by,
+    signature: row.signature,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function zhixuAttestationFromRow(row: ZhixuAttestationRow): ZhixuAttestationRecord {
+  return {
+    chainId: Number(row.chain_id),
+    planId: row.plan_id,
+    planHash: row.plan_hash,
+    descriptorHash: row.descriptor_hash,
+    version: Number(row.version),
+    attesterSid: row.attester_sid,
+    attesterName: row.attester_name,
+    level: row.level,
+    status: row.status,
+    attestedAt: row.attested_at,
+    ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
+    proofHash: row.proof_hash,
+    ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
+    attesterAccount: row.attester_account,
     signature: row.signature,
     createdAt: row.created_at.toISOString()
   };

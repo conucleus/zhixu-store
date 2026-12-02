@@ -1,2 +1,6 @@
 packages:
+  - "contract"
   - "registry"
+  - "service"
+  - "client"
+  - "ui"
