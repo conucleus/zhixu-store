@@ -10,10 +10,10 @@ import {
   ConfigError,
   normalizeAddress,
   normalizeBytes32,
-  redactErrorMessage,
   type Address,
   type Hex,
 } from "@uvp-eth/service-runtime";
+export { redactEndpointErrorMessage } from "@uvp-eth/service-runtime";
 import {
   ChainReadError,
   type ChainReadClient,
@@ -684,13 +684,4 @@ export function normalizeCorrelationId(value: string | undefined): string | unde
     return undefined;
   }
   return trimmed;
-}
-
-const EMBEDDED_URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]]+/gi;
-
-export function redactEndpointErrorMessage(error: unknown): string {
-  return redactErrorMessage(error)
-    .replace(EMBEDDED_URL_PATTERN, "[redacted:url]")
-    .replace(/\s+/g, " ")
-    .trim();
 }
