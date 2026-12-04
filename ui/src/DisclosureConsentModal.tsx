@@ -1,10 +1,19 @@
 // Neutral wallet-signed disclosure consent modal with purpose capture.
-// DisclosureScope is single-sourced in @zhixu-store/contract.
+// DisclosureScope ("profile" | "disclosure_receipts") is single-sourced in
+// @zhixu-store/contract.
 
 import type { DisclosureScope } from "@zhixu-store/contract";
 import { useEffect, useState, type FormEvent } from "react";
 
 export type { DisclosureScope };
+
+const SCOPE_LABELS: Readonly<Record<DisclosureScope, string>> = {
+  profile: "Supplier profile",
+  disclosure_receipts: "Disclosure history",
+};
+
+const CONSENT_NOTICE =
+  "Your signature will be recorded as proof of access and can be viewed by the counterparty.";
 
 export interface DisclosureConsentModalProps {
   readonly open: boolean;
@@ -20,8 +29,6 @@ export interface DisclosureConsentModalProps {
   readonly onCancel: () => void;
   readonly className?: string;
 }
-
-const CONSENT_NOTICE = "本次查阅将由钱包签名留痕，并可被对方供应商查阅";
 
 export function DisclosureConsentModal({
   open,
@@ -68,35 +75,40 @@ export function DisclosureConsentModal({
       data-uvp-submitting={submitting ? "true" : "false"}
       className={className}
     >
+      <h2 data-uvp-field="consent-title">Confirm access request</h2>
       <p data-uvp-field="consent-notice">{CONSENT_NOTICE}</p>
       {requireOnChainCommitment ? (
         <p data-uvp-field="onchain-commitment-notice">
-          本次披露策略要求同时提交链上承诺交易以记录查阅意图。
+          This request also requires confirming your access on chain.
         </p>
       ) : null}
 
       <dl data-uvp-section="disclosure-context">
-        <dt>查阅范围</dt>
-        <dd data-uvp-field="scope">{scope}</dd>
+        <dt>Access scope</dt>
+        <dd data-uvp-field="scope">{SCOPE_LABELS[scope]}</dd>
         {targetLabel !== undefined ? (
           <>
-            <dt>查阅对象</dt>
+            <dt>Subject</dt>
             <dd data-uvp-field="target-label">{targetLabel}</dd>
-          </>
-        ) : null}
-        {orderContext !== undefined ? (
-          <>
-            <dt>计划 ID</dt>
-            <dd data-uvp-field="plan-id">{orderContext.planId}</dd>
-            <dt>订单 ID</dt>
-            <dd data-uvp-field="order-id">{orderContext.orderId}</dd>
           </>
         ) : null}
       </dl>
 
+      {orderContext !== undefined ? (
+        <details data-uvp-section="technical-details">
+          <summary>Technical details</summary>
+          <dl>
+            <dt>Rule ID</dt>
+            <dd data-uvp-field="plan-id">{orderContext.planId}</dd>
+            <dt>Order ID</dt>
+            <dd data-uvp-field="order-id">{orderContext.orderId}</dd>
+          </dl>
+        </details>
+      ) : null}
+
       <form data-uvp-section="consent-form" onSubmit={handleSubmit}>
         <label data-uvp-field="purpose-label">
-          查阅目的
+          Reason for access
           {hasOptions ? (
             <select
               name="purpose"
@@ -136,14 +148,14 @@ export function DisclosureConsentModal({
             data-uvp-action="cancel"
             onClick={onCancel}
           >
-            取消
+            Cancel
           </button>
           <button
             type="submit"
             disabled={submitting || trimmedPurpose.length === 0}
             data-uvp-action="confirm"
           >
-            {submitting ? "签名提交中…" : "确认并签名查阅"}
+            {submitting ? "Signing…" : "Sign & continue"}
           </button>
         </div>
       </form>

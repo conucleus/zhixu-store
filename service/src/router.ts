@@ -1,6 +1,7 @@
-// Top-level Store HTTP router: serves /healthz, /store/* read routes, and
-// authenticated /admin/store/* write routes, propagating ChainReadError and
-// registry storage/validation failures explicitly.
+// Top-level Store HTTP router: serves /healthz, /store/* read and
+// visibility-policy mirror routes, and authenticated /admin/store/* write
+// routes, propagating ChainReadError and registry storage/validation failures
+// explicitly.
 
 import { ChainReadError, type ChainReadClient } from "@uvp-eth/uvp-client/chain-read";
 import type {

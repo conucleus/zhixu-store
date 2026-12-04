@@ -22,5 +22,6 @@ export * from "./postgres/migrate.js";
 export { PostgresZhixuRegistryStore } from "./postgres/store.js";
 export type {
   PostgresZhixuRegistryStoreOptions,
-  RecordDisclosureReceiptOptions
+  RecordDisclosureReceiptOptions,
+  RegisterVisibilityPolicyOptions
 } from "./postgres/store.js";

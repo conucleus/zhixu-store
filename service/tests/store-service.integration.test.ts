@@ -1,8 +1,9 @@
 // Postgres integration tests for @zhixu-store/service: exercises real
 // PostgresZhixuRegistryStore (#private fields, isolated schemas cleaned up via
-// DROP SCHEMA CASCADE), HTTP server (startStoreApiServer), StoreReadClient,
-// visibility policies, EIP-1271/non-active SID gates, disclosure receipts,
-// batch Merkle anchor recovery, plan catalog security, and cross-dock proof packs.
+// DROP SCHEMA CASCADE), HTTP server (startStoreApiServer), narrow
+// ChainReadClient queries, visibility policies (public read & permissionless
+// mirror write), EIP-1271/delegate gates, narrowed disclosure receipts, and
+// batch Merkle anchorer persistence including anchorer.
 
 import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest, type Server } from "node:http";
@@ -11,10 +12,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client, Pool } from "pg";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import type {
-  ChainIdentityState,
+  ChainComplianceRevocation,
+  ChainDisclosureCommitment,
   ChainOnChainPlan,
   ChainOnChainSupplier,
-  ChainOrderDockLink,
   ChainOrderProjection,
   ChainProvenance,
   ChainReadMeta,
@@ -23,24 +24,14 @@ import { onchainSignalId, onchainStageId } from "@uvp-eth/protocol-bindings";
 import { ConfigError, noopLogger, type Address, type Hex } from "@uvp-eth/service-runtime";
 import {
   ChainReadError,
+  type ChainComplianceCommitmentsQuery,
+  type ChainComplianceRevocationsQuery,
   type ChainOnChainPlansQuery,
+  type ChainOnChainSuppliersQuery,
   type ChainReadClient,
   type ChainReadFreshnessOptions,
 } from "@uvp-eth/uvp-client/chain-read";
 import {
-  StoreAdminError,
-  createStoreAdminClient,
-} from "@zhixu-store/client/store-admin";
-import {
-  StoreReadError,
-  createStoreReadClient,
-  verifyComplianceProofPack,
-  verifyDisclosureReceiptInclusion,
-  verifyZhixuAttestation,
-  verifyZhixuDescriptorDocument,
-} from "@zhixu-store/client/store-read";
-import {
-  COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
   UVP_DISCLOSURE_REQUEST_HEADER,
   ZHIXU_ADMIN_TOKEN_HEADER,
   ZHIXU_DESCRIPTOR_SCHEMA_VERSION,
@@ -50,22 +41,31 @@ import {
   buildVisibilityPolicyRecordTypedData,
   buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData,
+  computeCanonicalPayloadHash,
   computeDisclosureCommitment,
+  computeDisclosureReceiptLeaf,
   computeKybAttestationUid,
   computeZhixuAttestationUid,
   computeZhixuDescriptorHash,
-  decodeStoreComplianceProofPackResponse,
+  decodeStoreAdminSupplierKybAttestationRecordResponse,
+  decodeStoreAdminSupplierProfileRecordResponse,
+  decodeStoreAdminVisibilityPolicyRecordResponse,
+  decodeStoreAdminZhixuAttestationRecordResponse,
+  decodeStoreAdminZhixuRecordResponse,
   decodeStoreDisclosureReceiptsResponse,
   decodeStorePlanResponse,
   decodeStorePlansResponse,
   decodeStoreSupplierResponse,
   decodeStoreSuppliersResponse,
+  decodeStoreVisibilityPolicyResponse,
   encodeDisclosureRequestHeader,
+  verifyDisclosureMerkleProof,
   type DisclosureScope,
   type ZhixuDescriptorDocument,
 } from "@zhixu-store/contract";
 import {
   PostgresZhixuRegistryStore,
+  REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
   runRegistryMigrations,
   type Eip1271SignatureVerifier,
   type VisibilityPolicyRule,
@@ -90,43 +90,43 @@ const FIXED_NOW_SEC = 1_760_000_000;
 const FIXED_NOW = () => new Date(FIXED_NOW_SEC * 1_000);
 const REGISTRY_ADDR = "0x0000000000000000000000000000000000000101" as Address;
 const SM_ADDR = "0x0000000000000000000000000000000000000103" as Address;
-const OWNER_ADDR = "0x0000000000000000000000000000000000000201" as Address;
+const ANCHOR_ADDR = "0x0000000000000000000000000000000000000105" as Address;
 const STRANGER_ADDR = "0x0000000000000000000000000000000000000909" as Address;
 
 const b32 = (hex: string): Hex => `0x${hex.padStart(64, "0")}`;
 const SID_VIEWER = b32("11");
 const SID_TARGET = b32("22");
 const SID_PUBLIC = b32("23");
-const SID_UPSTREAM = b32("24");
-const SID_SIBLING = b32("25");
+const SID_KYB_ONLY = b32("24");
+const SID_ANONYMOUS = b32("25");
 const SID_PREV = b32("26");
 const PLAN_A = b32("31");
 const PLAN_B = b32("32");
+const PLAN_COMMITTED_ONLY = b32("33");
 const PLAN_UNWATCHED = b32("39");
 const PLAN_HASH_A = b32("41");
 const PLAN_HASH_B = b32("42");
+const PLAN_HASH_C = b32("43");
 const ORDER_ROOT = b32("51");
-const ORDER_UPSTREAM = b32("52");
-const ORDER_SIBLING = b32("53");
-const ORDER_DOWNSTREAM = b32("54");
 const STAGE_VIEWER = onchainStageId("buyer_auditor");
 const STAGE_PRIVATE = onchainStageId("bonded_carrier");
 const STAGE_PUBLIC = onchainStageId("customs_broker");
+const STAGE_KYB_ONLY = onchainStageId("warehouse_inspector");
 const STAGE_TARGET = b32("62");
-const STAGE_TARGET_2 = b32("63");
-const STAGE_UPSTREAM = b32("64");
 const SOURCE_ID = b32("71");
 const SIGNAL_ID = onchainSignalId("bonded_carrier.cargo_cleared");
-const DKID_IN = b32("81");
-const DKID_OUT = b32("82");
 const DESC_HASH_V1 = b32("91");
 const DESC_HASH_V2 = b32("92");
 
 const publisherAcct = privateKeyToAccount(generatePrivateKey());
-const registrarAcct = privateKeyToAccount(generatePrivateKey());
+const registrarAcctA = privateKeyToAccount(generatePrivateKey());
+const registrarAcctB = privateKeyToAccount(generatePrivateKey());
 const viewerAcct = privateKeyToAccount(generatePrivateKey());
 const privateSupplierAcct = privateKeyToAccount(generatePrivateKey());
 const publicSupplierAcct = privateKeyToAccount(generatePrivateKey());
+const kybOnlySupplierAcct = privateKeyToAccount(generatePrivateKey());
+const anonymousSupplierAcct = privateKeyToAccount(generatePrivateKey());
+const anchorerAcct = privateKeyToAccount(generatePrivateKey());
 
 const descriptorDoc: ZhixuDescriptorDocument = {
   schemaVersion: ZHIXU_DESCRIPTOR_SCHEMA_VERSION,
@@ -209,30 +209,15 @@ function makeOnChainSupplier(
   };
 }
 
-function makeIdentityState(
-  overrides: Partial<ChainIdentityState> & { readonly suppliers: readonly ChainOnChainSupplier[] },
-): ChainIdentityState {
-  return {
-    chainId: CHAIN_ID,
-    eventCount: overrides.eventCount ?? overrides.suppliers.length + 1,
-    registrars: {},
-    registrarHistory: {},
-    owners: { [REGISTRY_ADDR.toLowerCase()]: OWNER_ADDR },
-    ownerHistory: { [REGISTRY_ADDR.toLowerCase()]: [{ blockNumber: "1", owner: OWNER_ADDR }] },
-    attestationRevocations: {},
-    disclosureCommitments: {},
-    anchoredDisclosureRoots: {},
-    ...overrides,
-  };
-}
-
 function makeOnChainPlan(params: {
   readonly planId: Hex;
   readonly planHash: Hex;
   readonly publisher: Address;
+  readonly finalized?: boolean;
   readonly defaultBindings?: readonly { readonly stageId: Hex; readonly supplierId: Hex }[];
 }): ChainOnChainPlan {
   const p = prov("5");
+  const finalized = params.finalized ?? true;
   return {
     chainId: CHAIN_ID,
     planId: params.planId,
@@ -240,6 +225,8 @@ function makeOnChainPlan(params: {
     planHash: params.planHash,
     hookCount: "1",
     publisher: params.publisher.toLowerCase() as Address,
+    committedAt: p,
+    ...(finalized ? { finalizedAt: p } : {}),
     selectorBindings: [],
     signalCapabilities: [],
     supplierBindings: (params.defaultBindings ?? []).map((b) => ({
@@ -249,7 +236,7 @@ function makeOnChainPlan(params: {
     })),
     registeredAt: p,
     updatedAt: p,
-    proof: eventProof("PlanCommitted", "5"),
+    proof: eventProof(finalized ? "PlanFinalized" : "PlanCommitted", "5"),
   };
 }
 
@@ -265,8 +252,6 @@ function makeOrder(params: {
     readonly previousSupplierId?: Hex;
     readonly blockNumber?: string;
   }[];
-  readonly incoming?: readonly ChainOrderDockLink[];
-  readonly outgoing?: readonly ChainOrderDockLink[];
   readonly submitter?: Address;
   readonly signalStageId?: Hex;
   readonly signalBlock?: string;
@@ -318,9 +303,6 @@ function makeOrder(params: {
     stageSupplierAssignments,
     stageFiles: {},
     hooks: {},
-    ...(params.incoming || params.outgoing
-      ? { dockLinks: { incoming: params.incoming ?? [], outgoing: params.outgoing ?? [] } }
-      : {}),
     timeline: [],
     proof: [eventProof("OrderRegistered", block)],
     registeredAt: regProv,
@@ -328,39 +310,37 @@ function makeOrder(params: {
   };
 }
 
-function makeDockLink(params: {
-  readonly linkId: Hex;
-  readonly dkid: Hex;
-  readonly fromPlanId: Hex;
-  readonly fromOrderId: Hex;
-  readonly toPlanId: Hex;
-  readonly toOrderId: Hex;
-  readonly blockNumber: string;
-}): ChainOrderDockLink {
-  return {
-    ...params,
-    toStageId: STAGE_TARGET,
-    toConsent: OWNER_ADDR,
-    linkedAt: prov(params.blockNumber),
-    proof: eventProof("DockLinkBound", params.blockNumber),
-  };
+interface ChainReadStub extends ChainReadClient {
+  setSuppliers(next: readonly ChainOnChainSupplier[]): void;
+  setRevocations(next: readonly ChainComplianceRevocation[]): void;
+  setCommitments(next: readonly ChainDisclosureCommitment[]): void;
+  readonly listSuppliersCalls: ChainOnChainSuppliersQuery[];
+  readonly revocationCalls: ChainComplianceRevocationsQuery[];
+  readonly commitmentCalls: ChainComplianceCommitmentsQuery[];
 }
 
 function makeChainReadStub(initial: {
-  readonly identityState: ChainIdentityState;
+  readonly suppliers?: readonly ChainOnChainSupplier[];
   readonly plans?: readonly ChainOnChainPlan[];
   readonly orders?: readonly ChainOrderProjection[];
+  readonly revocations?: readonly ChainComplianceRevocation[];
+  readonly commitments?: readonly ChainDisclosureCommitment[];
   readonly meta?: ChainReadMeta;
   readonly unwatchedPlanIds?: readonly Hex[];
   readonly maxScannedBlock?: bigint;
   readonly transportError?: boolean;
-}) {
-  let identityState = initial.identityState;
+}): ChainReadStub {
+  let suppliers = [...(initial.suppliers ?? [])];
   const plans = initial.plans ?? [];
   const orders = initial.orders ?? [];
+  let revocations = [...(initial.revocations ?? [])];
+  let commitments = [...(initial.commitments ?? [])];
   const meta = initial.meta ?? FULL_META;
   const unwatched = new Set((initial.unwatchedPlanIds ?? []).map((id) => id.toLowerCase()));
   const watchedPlanIds = plans.map((p) => p.planId);
+  const listSuppliersCalls: ChainOnChainSuppliersQuery[] = [];
+  const revocationCalls: ChainComplianceRevocationsQuery[] = [];
+  const commitmentCalls: ChainComplianceCommitmentsQuery[] = [];
 
   const guard = (minBlock?: string | number | bigint) => {
     if (initial.transportError) {
@@ -397,12 +377,41 @@ function makeChainReadStub(initial: {
   };
 
   const client = {
-    setIdentityState(next: ChainIdentityState) {
-      identityState = next;
+    listSuppliersCalls,
+    revocationCalls,
+    commitmentCalls,
+    setSuppliers(next: readonly ChainOnChainSupplier[]) {
+      suppliers = [...next];
     },
-    async getIdentityState(options?: ChainReadFreshnessOptions) {
+    setRevocations(next: readonly ChainComplianceRevocation[]) {
+      revocations = [...next];
+    },
+    setCommitments(next: readonly ChainDisclosureCommitment[]) {
+      commitments = [...next];
+    },
+    async listSuppliers(query?: ChainOnChainSuppliersQuery) {
+      guard(query?.minBlock);
+      listSuppliersCalls.push(query ?? {});
+      const sidSet = query?.sids
+        ? new Set(query.sids.map((sid) => sid.toLowerCase()))
+        : undefined;
+      const account = query?.account?.toLowerCase();
+      return suppliers.filter((s) => {
+        if (sidSet && !sidSet.has(s.sid.toLowerCase())) {
+          return false;
+        }
+        if (account && s.account.toLowerCase() !== account) {
+          return false;
+        }
+        if (query?.activeOnly === true && s.onChainStatus !== "active") {
+          return false;
+        }
+        return true;
+      });
+    },
+    async getSupplier(sid: string, options?: ChainReadFreshnessOptions) {
       guard(options?.minBlock);
-      return { identityState, meta };
+      return suppliers.find((s) => s.sid.toLowerCase() === sid.toLowerCase());
     },
     async listPlans(query?: ChainOnChainPlansQuery) {
       guard(query?.minBlock);
@@ -457,11 +466,51 @@ function makeChainReadStub(initial: {
       }
       return { order, meta };
     },
+    async listComplianceRevocations(query: ChainComplianceRevocationsQuery) {
+      guard(query.minBlock);
+      revocationCalls.push(query);
+      const revokerSet = query.revokers
+        ? new Set(query.revokers.map((r) => r.toLowerCase()))
+        : undefined;
+      const uidSet = query.uids ? new Set(query.uids.map((u) => u.toLowerCase())) : undefined;
+      const filtered = revocations.filter((r) => {
+        if (revokerSet && !revokerSet.has(r.revoker.toLowerCase())) {
+          return false;
+        }
+        if (uidSet && !uidSet.has(r.uid.toLowerCase())) {
+          return false;
+        }
+        return true;
+      });
+      const limited = query.limit !== undefined ? filtered.slice(0, query.limit) : filtered;
+      return { revocations: limited, meta };
+    },
+    async listComplianceCommitments(query: ChainComplianceCommitmentsQuery) {
+      guard(query.minBlock);
+      commitmentCalls.push(query);
+      const committer = query.committer.toLowerCase();
+      const hashSet = new Set(query.hashes.map((h) => h.toLowerCase()));
+      const filtered = commitments.filter(
+        (c) =>
+          c.committer.toLowerCase() === committer &&
+          hashSet.has(c.blindedReceiptHash.toLowerCase()),
+      );
+      return { commitments: filtered, meta };
+    },
+    async getSyncState() {
+      guard();
+      return {
+        chainId: CHAIN_ID,
+        contractAddress: SM_ADDR,
+        syncStatus: "indexed" as const,
+        confirmationDepth: 0,
+        eventCount: 1,
+        updatedAt: FIXED_NOW().toISOString(),
+      };
+    },
   };
 
-  return client as unknown as ChainReadClient & {
-    setIdentityState(next: ChainIdentityState): void;
-  };
+  return client as unknown as ChainReadStub;
 }
 
 async function signDisclosureHeader(params: {
@@ -581,14 +630,16 @@ async function registerSignedKyb(
     readonly registrar: PrivateKeyAccount;
     readonly sid: Hex;
     readonly proofHash: Hex;
+    readonly registrarName?: string;
+    readonly level?: string;
   },
 ) {
   const fields = {
     chainId: CHAIN_ID,
     sid: params.sid,
     version: 1,
-    registrarName: "Gov KYB",
-    level: "tier-2",
+    registrarName: params.registrarName ?? "Gov KYB",
+    level: params.level ?? "tier-2",
     status: "attested" as const,
     attestedAt: FIXED_NOW().toISOString(),
     proofHash: params.proofHash,
@@ -602,6 +653,29 @@ async function registerSignedKyb(
   });
 }
 
+async function buildSignedPolicyBody(params: {
+  readonly publisher: PrivateKeyAccount;
+  readonly chainId?: number;
+  readonly planId: Hex;
+  readonly planHash: Hex;
+  readonly version: number;
+  readonly rules: readonly VisibilityPolicyRule[];
+  readonly registeredBy?: Address;
+}) {
+  const fields = {
+    chainId: params.chainId ?? CHAIN_ID,
+    planId: params.planId,
+    planHash: params.planHash,
+    version: params.version,
+    rules: params.rules,
+    registeredBy: (params.registeredBy ?? params.publisher.address).toLowerCase() as Address,
+  };
+  const signature = await params.publisher.signTypedData(
+    buildVisibilityPolicyRecordTypedData(fields),
+  );
+  return { ...fields, signature };
+}
+
 async function registerSignedPolicy(
   store: PostgresZhixuRegistryStore,
   params: {
@@ -612,18 +686,7 @@ async function registerSignedPolicy(
     readonly rules: readonly VisibilityPolicyRule[];
   },
 ) {
-  const fields = {
-    chainId: CHAIN_ID,
-    planId: params.planId,
-    planHash: params.planHash,
-    version: params.version,
-    rules: params.rules,
-    registeredBy: params.publisher.address.toLowerCase() as Address,
-  };
-  return store.registerVisibilityPolicy({
-    ...fields,
-    signature: await params.publisher.signTypedData(buildVisibilityPolicyRecordTypedData(fields)),
-  });
+  return store.registerVisibilityPolicy(await buildSignedPolicyBody(params));
 }
 
 async function recordSignedDisclosureReceipt(
@@ -681,6 +744,7 @@ let pool: Pool;
 let registry: PostgresZhixuRegistryStore;
 let server: Server;
 let baseUrl: string;
+let httpChainRead: ChainReadStub;
 
 async function withIsolatedRegistry<T>(
   options: { readonly eip1271Verifier?: Eip1271SignatureVerifier },
@@ -735,16 +799,27 @@ beforeAll(async () => {
     descriptorHash,
   });
   await registerSignedKyz(registry, {
-    attester: registrarAcct,
+    attester: registrarAcctA,
     planId: PLAN_A,
     planHash: PLAN_HASH_A,
     descriptorHash,
-    attesterName: "Global KYZ Registrar",
+    attesterName: "Global KYZ Registrar A",
     level: "tier-1",
     attestedAt: "2025-10-01T00:00:00Z",
     expiresAt: "2027-01-01T00:00:00Z",
     proofHash: b32("91"),
     proofUri: "ipfs://kyz-proof-1",
+  });
+  await registerSignedKyz(registry, {
+    attester: registrarAcctB,
+    planId: PLAN_A,
+    planHash: PLAN_HASH_A,
+    descriptorHash,
+    attesterName: "Independent KYZ Auditor B",
+    level: "tier-2",
+    attestedAt: "2025-10-02T00:00:00Z",
+    expiresAt: "2027-01-01T00:00:00Z",
+    proofHash: b32("93"),
   });
   await registerSignedProfile(registry, {
     account: privateSupplierAcct,
@@ -764,31 +839,61 @@ beforeAll(async () => {
     capabilities: ["clearance"],
   });
   await registerSignedKyb(registry, {
-    registrar: registrarAcct,
+    registrar: registrarAcctA,
+    sid: SID_PUBLIC,
+    registrarName: "Registrar A",
+    level: "tier-1",
+    proofHash: b32("90"),
+  });
+  await registerSignedKyb(registry, {
+    registrar: registrarAcctB,
+    sid: SID_PUBLIC,
+    registrarName: "Registrar B",
+    level: "tier-2",
+    proofHash: b32("94"),
+  });
+  await registerSignedKyb(registry, {
+    registrar: registrarAcctA,
     sid: SID_TARGET,
+    registrarName: "Registrar A",
+    level: "tier-2",
     proofHash: b32("92"),
+  });
+  await registerSignedKyb(registry, {
+    registrar: registrarAcctB,
+    sid: SID_TARGET,
+    registrarName: "Registrar B",
+    level: "tier-3",
+    proofHash: b32("95"),
+  });
+  await registerSignedKyb(registry, {
+    registrar: registrarAcctA,
+    sid: SID_KYB_ONLY,
+    registrarName: "Registrar A",
+    level: "tier-1",
+    proofHash: b32("96"),
   });
   await registerSignedPolicy(registry, {
     publisher: publisherAcct,
     planId: PLAN_A,
     planHash: PLAN_HASH_A,
     version: 1,
-    rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_PRIVATE] }],
+    rules: [
+      {
+        viewerStageId: STAGE_VIEWER,
+        targetStageIds: [STAGE_PRIVATE, STAGE_KYB_ONLY],
+      },
+    ],
   });
 
-  const registrarAddr = registrarAcct.address.toLowerCase() as Address;
-  const httpChainRead = makeChainReadStub({
-    identityState: makeIdentityState({
-      eventCount: 5,
-      suppliers: [
-        makeOnChainSupplier(SID_VIEWER, viewerAcct.address, "active", "2"),
-        makeOnChainSupplier(SID_TARGET, privateSupplierAcct.address, "active", "3"),
-        makeOnChainSupplier(SID_PUBLIC, publicSupplierAcct.address, "active", "4"),
-      ],
-      registrars: { [registrarAddr]: true },
-      registrarHistory: { [registrarAddr]: [{ blockNumber: "1", allowed: true }] },
-      lastEvent: prov("42", REGISTRY_ADDR),
-    }),
+  httpChainRead = makeChainReadStub({
+    suppliers: [
+      makeOnChainSupplier(SID_VIEWER, viewerAcct.address, "active", "2"),
+      makeOnChainSupplier(SID_TARGET, privateSupplierAcct.address, "active", "3"),
+      makeOnChainSupplier(SID_PUBLIC, publicSupplierAcct.address, "active", "4"),
+      makeOnChainSupplier(SID_KYB_ONLY, kybOnlySupplierAcct.address, "active", "5"),
+      makeOnChainSupplier(SID_ANONYMOUS, anonymousSupplierAcct.address, "active", "6"),
+    ],
     plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: publisherAcct.address })],
     orders: [
       makeOrder({
@@ -800,6 +905,7 @@ beforeAll(async () => {
           { stageId: STAGE_VIEWER, supplierId: SID_VIEWER, supplierAccount: viewerAcct.address, blockNumber: "10" },
           { stageId: STAGE_PRIVATE, supplierId: SID_TARGET, supplierAccount: privateSupplierAcct.address, blockNumber: "11" },
           { stageId: STAGE_PUBLIC, supplierId: SID_PUBLIC, supplierAccount: publicSupplierAcct.address, blockNumber: "11" },
+          { stageId: STAGE_KYB_ONLY, supplierId: SID_KYB_ONLY, supplierAccount: kybOnlySupplierAcct.address, blockNumber: "11" },
         ],
         submitter: privateSupplierAcct.address,
         signalStageId: STAGE_PRIVATE,
@@ -845,7 +951,7 @@ afterAll(async () => {
 });
 
 describe("zhixu-store-service Postgres + HTTP integration", () => {
-  it("serves /healthz, /store/plans, /store/suppliers, /store/compliance-proof-packs, and anchored /disclosure-receipts via StoreReadClient and offline verifiers", async () => {
+  it("serves /healthz, /store/plans (all KYZ by default + ?attesters), /store/suppliers (store SID baseline, ?registrars, public vs private vs profile-missing fail-closed, narrowed disclosedHash), anchored /disclosure-receipts with anchorer, and drops /store/compliance-proof-packs", async () => {
     const healthRes = await fetch(`${baseUrl}/healthz`, {
       headers: { origin: "https://client.example.com" },
     });
@@ -855,167 +961,250 @@ describe("zhixu-store-service Postgres + HTTP integration", () => {
       "x-uvp-disclosure-request",
     );
 
-    const storeClient = createStoreReadClient({ baseUrl });
-
-    const plans = await storeClient.listPlans({ region: "EU", attestedOnly: true });
-    expect(plans).toHaveLength(1);
-    const plan = await storeClient.getPlan(PLAN_A);
-    expect(plan?.descriptor?.displayName).toBe("Cold-Chain Customs Order");
-    expect(plan?.attestations).toHaveLength(1);
-
-    expect(
-      verifyZhixuDescriptorDocument(descriptorRaw, plan!.descriptor!.descriptorHash!).valid,
-    ).toBe(true);
-    const attVerify = await verifyZhixuAttestation({
-      chainId: CHAIN_ID,
-      planId: PLAN_A,
-      planHash: PLAN_HASH_A,
-      attestation: plan!.attestations[0]!,
-      currentDescriptorHash: plan!.descriptor!.descriptorHash!,
-    });
-    expect(attVerify.valid).toBe(true);
-
-    const anonSuppliers = await storeClient.listSuppliers({ activeOnly: true });
-    expect(anonSuppliers.find((s) => s.sid === SID_PUBLIC)?.profile?.displayName).toBe(
-      "Public Customs Broker",
+    const removedProofPackRes = await fetch(
+      `${baseUrl}/store/compliance-proof-packs/${PLAN_A}/${ORDER_ROOT}`,
     );
-    expect(anonSuppliers.find((s) => s.sid === SID_TARGET)?.profile).toBeUndefined();
+    expect(removedProofPackRes.status).toBe(404);
+    expect(await removedProofPackRes.json()).toMatchObject({ error: "not_found" });
 
-    const anonSingle = await storeClient.getSupplier(SID_TARGET);
-    expect(anonSingle?.profile).toBeUndefined();
-    expect(anonSingle?.kybAttestations).toEqual([]);
+    const plansRes = await fetch(`${baseUrl}/store/plans?region=EU&attestedOnly=true`);
+    expect(plansRes.status).toBe(200);
+    const decodedPlans = decodeStorePlansResponse(await plansRes.json());
+    expect(decodedPlans.plans).toHaveLength(1);
+    expect(decodedPlans.plans[0]?.attestations).toHaveLength(2);
+
+    const planRes = await fetch(`${baseUrl}/store/plans/${PLAN_A}`);
+    expect(planRes.status).toBe(200);
+    const decodedPlan = decodeStorePlanResponse(await planRes.json());
+    expect(decodedPlan.plan.descriptor?.displayName).toBe("Cold-Chain Customs Order");
+    expect(decodedPlan.plan.attestations).toHaveLength(2);
+    expect(decodedPlan.plan.attestations.map((a) => a.attesterAccount).sort()).toEqual(
+      [registrarAcctA.address.toLowerCase(), registrarAcctB.address.toLowerCase()].sort(),
+    );
+
+    const filteredPlanRes = await fetch(
+      `${baseUrl}/store/plans/${PLAN_A}?attesters=${registrarAcctB.address}`,
+    );
+    expect(filteredPlanRes.status).toBe(200);
+    const decodedFilteredPlan = decodeStorePlanResponse(await filteredPlanRes.json());
+    expect(decodedFilteredPlan.plan.attestations).toHaveLength(1);
+    expect(decodedFilteredPlan.plan.attestations[0]?.attesterAccount).toBe(
+      registrarAcctB.address.toLowerCase(),
+    );
+
+    const policyReadRes = await fetch(`${baseUrl}/store/plans/${PLAN_A}/visibility-policy`);
+    expect(policyReadRes.status).toBe(200);
+    const decodedPolicy = decodeStoreVisibilityPolicyResponse(await policyReadRes.json());
+    expect(decodedPolicy.policy.version).toBe(1);
+    expect(decodedPolicy.policy.planId).toBe(PLAN_A);
+    expect(decodedPolicy.policy.registeredBy).toBe(publisherAcct.address.toLowerCase());
+
+    const listSuppliersRes = await fetch(`${baseUrl}/store/suppliers?activeOnly=true`);
+    expect(listSuppliersRes.status).toBe(200);
+    const decodedAnonList = decodeStoreSuppliersResponse(await listSuppliersRes.json());
+    const listedSids = decodedAnonList.suppliers.map((s) => s.sid);
+    expect(listedSids).toEqual([SID_TARGET, SID_PUBLIC, SID_KYB_ONLY]);
+    expect(listedSids).not.toContain(SID_VIEWER);
+    expect(listedSids).not.toContain(SID_ANONYMOUS);
+
+    const publicInList = decodedAnonList.suppliers.find((s) => s.sid === SID_PUBLIC);
+    expect(publicInList?.profile?.displayName).toBe("Public Customs Broker");
+    expect(publicInList?.kybAttestations).toHaveLength(2);
+    expect(decodedAnonList.disclosureReceipt).toBeUndefined();
+
+    const privateInList = decodedAnonList.suppliers.find((s) => s.sid === SID_TARGET);
+    expect(privateInList?.profile).toBeUndefined();
+    expect(privateInList?.kybAttestations).toEqual([]);
+
+    const kybOnlyInList = decodedAnonList.suppliers.find((s) => s.sid === SID_KYB_ONLY);
+    expect(kybOnlyInList?.profile).toBeUndefined();
+    expect(kybOnlyInList?.kybAttestations).toEqual([]);
+
+    const explicitAnonSidRes = await fetch(`${baseUrl}/store/suppliers?sids=${SID_ANONYMOUS}`);
+    expect(explicitAnonSidRes.status).toBe(200);
+    const decodedExplicitAnon = decodeStoreSuppliersResponse(await explicitAnonSidRes.json());
+    expect(decodedExplicitAnon.suppliers.map((s) => s.sid)).toEqual([SID_ANONYMOUS]);
+    expect(decodedExplicitAnon.suppliers[0]?.profile).toBeUndefined();
+    expect(decodedExplicitAnon.suppliers[0]?.kybAttestations).toEqual([]);
+
+    const revocationsBeforeHidden = httpChainRead.revocationCalls.length;
+    const anonPrivateSingleRes = await fetch(`${baseUrl}/store/suppliers/${SID_TARGET}`);
+    expect(anonPrivateSingleRes.status).toBe(200);
+    const decodedAnonPrivate = decodeStoreSupplierResponse(await anonPrivateSingleRes.json());
+    expect(decodedAnonPrivate.supplier.profile).toBeUndefined();
+    expect(decodedAnonPrivate.supplier.kybAttestations).toEqual([]);
+    expect(httpChainRead.revocationCalls.length).toBe(revocationsBeforeHidden);
+
+    const anonKybOnlySingleRes = await fetch(`${baseUrl}/store/suppliers/${SID_KYB_ONLY}`);
+    expect(anonKybOnlySingleRes.status).toBe(200);
+    const decodedAnonKybOnly = decodeStoreSupplierResponse(await anonKybOnlySingleRes.json());
+    expect(decodedAnonKybOnly.supplier.profile).toBeUndefined();
+    expect(decodedAnonKybOnly.supplier.kybAttestations).toEqual([]);
+    expect(httpChainRead.revocationCalls.length).toBe(revocationsBeforeHidden);
+
+    const publicSingleRes = await fetch(`${baseUrl}/store/suppliers/${SID_PUBLIC}`);
+    expect(publicSingleRes.status).toBe(200);
+    expect(publicSingleRes.headers.get("x-uvp-scanned-block")).toBe("42");
+    const decodedPublicSingle = decodeStoreSupplierResponse(await publicSingleRes.json());
+    expect(decodedPublicSingle.supplier.profile?.displayName).toBe("Public Customs Broker");
+    expect(decodedPublicSingle.supplier.kybAttestations).toHaveLength(2);
+    expect(decodedPublicSingle.disclosureReceipt).toBeUndefined();
+    expect(
+      await registry.listDisclosureReceiptsByTarget({ chainId: CHAIN_ID, targetSid: SID_PUBLIC }),
+    ).toEqual([]);
+
+    const filteredPublicSingleRes = await fetch(
+      `${baseUrl}/store/suppliers/${SID_PUBLIC}?registrars=${registrarAcctA.address}`,
+    );
+    expect(filteredPublicSingleRes.status).toBe(200);
+    const decodedFilteredPublic = decodeStoreSupplierResponse(await filteredPublicSingleRes.json());
+    expect(decodedFilteredPublic.supplier.kybAttestations).toHaveLength(1);
+    expect(decodedFilteredPublic.supplier.kybAttestations[0]?.registrarAccount).toBe(
+      registrarAcctA.address.toLowerCase(),
+    );
 
     const missingRes = await fetch(`${baseUrl}/store/suppliers/${b32("ff")}`);
     expect(missingRes.status).toBe(404);
     expect(await missingRes.json()).toMatchObject({ error: "chain_supplier_not_found" });
 
-    const rawPublicRes = await fetch(`${baseUrl}/store/suppliers/${SID_PUBLIC}`);
-    expect(rawPublicRes.status).toBe(200);
-    expect(rawPublicRes.headers.get("x-uvp-scanned-block")).toBe("42");
-
-    const profileToken = {
-      chainId: CHAIN_ID,
-      viewer: viewerAcct.address,
+    const profileHeader = await signDisclosureHeader({
+      account: viewerAcct,
       targetSid: SID_TARGET,
       planId: PLAN_A,
       orderId: ORDER_ROOT,
-      scope: "profile" as const,
+      scope: "profile",
       purpose: "audit supplier",
       nonce: b32("a1"),
-      issuedAt: FIXED_NOW_SEC - 10,
-      expiresAt: FIXED_NOW_SEC + 300,
-    };
-    const profileSig = await viewerAcct.signTypedData(buildDisclosureRequestTypedData(profileToken));
-    const supplierWithReceipt = await storeClient.getSupplierWithReceipt(SID_TARGET, {
+    });
+    const privateAuthRes = await fetch(
+      `${baseUrl}/store/suppliers/${SID_TARGET}?planId=${PLAN_A}&orderId=${ORDER_ROOT}`,
+      { headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: profileHeader } },
+    );
+    expect(privateAuthRes.status).toBe(200);
+    const decodedPrivateAuth = decodeStoreSupplierResponse(await privateAuthRes.json());
+    expect(decodedPrivateAuth.supplier.profile?.displayName).toBe("Bonded Private Carrier");
+    expect(decodedPrivateAuth.supplier.kybAttestations).toHaveLength(2);
+    expect(decodedPrivateAuth.disclosureReceipt?.viewerSid).toBe(SID_VIEWER);
+    expect(decodedPrivateAuth.disclosureReceipt?.policyVersion).toBe(1);
+    const expectedNarrowHash = computeCanonicalPayloadHash({
+      disclosedSids: [SID_TARGET],
+      payload: {
+        sid: SID_TARGET,
+        profile: decodedPrivateAuth.supplier.profile,
+        kybAttestations: decodedPrivateAuth.supplier.kybAttestations,
+      },
+    });
+    expect(decodedPrivateAuth.disclosureReceipt?.disclosedHash).toBe(expectedNarrowHash);
+
+    const replayRes = await fetch(
+      `${baseUrl}/store/suppliers/${SID_TARGET}?planId=${PLAN_A}&orderId=${ORDER_ROOT}`,
+      { headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: profileHeader } },
+    );
+    expect(replayRes.status).toBe(409);
+    expect(await replayRes.json()).toMatchObject({ error: "disclosure_nonce_replayed" });
+
+    const kybOnlyAuthHeader = await signDisclosureHeader({
+      account: viewerAcct,
+      targetSid: SID_KYB_ONLY,
       planId: PLAN_A,
       orderId: ORDER_ROOT,
-      disclosureRequest: { ...profileToken, signature: profileSig },
-    });
-    expect(supplierWithReceipt?.supplier.profile?.displayName).toBe("Bonded Private Carrier");
-    expect(supplierWithReceipt?.supplier.kybAttestations).toHaveLength(1);
-    expect(supplierWithReceipt?.disclosureReceipt?.viewerSid).toBe(SID_VIEWER);
-    expect(supplierWithReceipt?.disclosureReceipt?.policyVersion).toBe(1);
-
-    await expect(
-      storeClient.getSupplierWithReceipt(SID_TARGET, {
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        disclosureRequest: { ...profileToken, signature: profileSig },
-      }),
-    ).rejects.toMatchObject({
-      name: "StoreReadError",
-      status: 409,
-      serverErrorCode: "disclosure_nonce_replayed",
-    });
-
-    const packToken = {
-      chainId: CHAIN_ID,
-      viewer: viewerAcct.address,
-      planId: PLAN_A,
-      orderId: ORDER_ROOT,
-      scope: "proof_pack" as const,
-      purpose: "export compliance pack",
+      scope: "profile",
+      purpose: "audit kyb-only supplier",
       nonce: b32("a2"),
-      issuedAt: FIXED_NOW_SEC - 10,
-      expiresAt: FIXED_NOW_SEC + 300,
-    };
-    const packSig = await viewerAcct.signTypedData(buildDisclosureRequestTypedData(packToken));
-    const proofPack = await storeClient.getComplianceProofPack(PLAN_A, ORDER_ROOT, {
-      disclosureRequest: { ...packToken, signature: packSig },
     });
-    expect(proofPack?.disclosureReceipt?.disclosedSids).toEqual([SID_TARGET]);
-    const packVerified = await verifyComplianceProofPack(proofPack!);
-    expect(packVerified.valid).toBe(true);
-    expect(packVerified.errors).toEqual([]);
+    const kybOnlyAuthRes = await fetch(
+      `${baseUrl}/store/suppliers/${SID_KYB_ONLY}?planId=${PLAN_A}&orderId=${ORDER_ROOT}`,
+      { headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: kybOnlyAuthHeader } },
+    );
+    expect(kybOnlyAuthRes.status).toBe(200);
+    const decodedKybOnlyAuth = decodeStoreSupplierResponse(await kybOnlyAuthRes.json());
+    expect(decodedKybOnlyAuth.supplier.profile).toBeUndefined();
+    expect(decodedKybOnlyAuth.supplier.kybAttestations).toHaveLength(1);
+    expect(decodedKybOnlyAuth.disclosureReceipt?.disclosedSids).toEqual([SID_KYB_ONLY]);
+    expect(decodedKybOnlyAuth.disclosureReceipt?.disclosedHash).toBe(
+      computeCanonicalPayloadHash({
+        disclosedSids: [SID_KYB_ONLY],
+        payload: {
+          sid: SID_KYB_ONLY,
+          kybAttestations: decodedKybOnlyAuth.supplier.kybAttestations,
+        },
+      }),
+    );
 
+    const anchorerAddr = anchorerAcct.address.toLowerCase() as Address;
     const anchorResult = await runDisclosureAnchorBatch({
       chainId: CHAIN_ID,
+      anchorer: anchorerAddr,
       store: registry,
       anchorRootOnChain: async () => b32("cafe"),
     });
     expect(anchorResult.anchoredCount).toBe(2);
+    expect(anchorResult.anchorer).toBe(anchorerAddr);
 
-    const nonSelfToken = {
-      chainId: CHAIN_ID,
-      viewer: viewerAcct.address,
+    const nonSelfHeader = await signDisclosureHeader({
+      account: viewerAcct,
       targetSid: SID_TARGET,
-      scope: "disclosure_receipts" as const,
+      scope: "disclosure_receipts",
       purpose: "inspect someone else",
       nonce: b32("a30"),
-      issuedAt: FIXED_NOW_SEC - 10,
-      expiresAt: FIXED_NOW_SEC + 300,
-    };
-    const nonSelfSig = await viewerAcct.signTypedData(buildDisclosureRequestTypedData(nonSelfToken));
-    await expect(
-      storeClient.listDisclosureReceipts(SID_TARGET, {
-        disclosureRequest: { ...nonSelfToken, signature: nonSelfSig },
-      }),
-    ).rejects.toMatchObject({
-      name: "StoreReadError",
-      status: 403,
-      serverErrorCode: "disclosure_receipts_forbidden",
     });
+    const nonSelfRes = await fetch(`${baseUrl}/store/suppliers/${SID_TARGET}/disclosure-receipts`, {
+      headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: nonSelfHeader },
+    });
+    expect(nonSelfRes.status).toBe(403);
+    expect(await nonSelfRes.json()).toMatchObject({ error: "disclosure_receipts_forbidden" });
 
-    const receiptsToken = {
-      chainId: CHAIN_ID,
-      viewer: privateSupplierAcct.address,
+    const selfReceiptsHeader = await signDisclosureHeader({
+      account: privateSupplierAcct,
       targetSid: SID_TARGET,
-      scope: "disclosure_receipts" as const,
+      scope: "disclosure_receipts",
       purpose: "inspect own ledger",
       nonce: b32("a3"),
-      issuedAt: FIXED_NOW_SEC - 10,
-      expiresAt: FIXED_NOW_SEC + 300,
-    };
-    const receiptsSig = await privateSupplierAcct.signTypedData(
-      buildDisclosureRequestTypedData(receiptsToken),
-    );
-    const receipts = await storeClient.listDisclosureReceipts(SID_TARGET, {
-      disclosureRequest: { ...receiptsToken, signature: receiptsSig },
     });
-    expect(receipts).toHaveLength(2);
-    for (const receipt of receipts) {
-      expect(receipt.anchorRoot).toBe(anchorResult.anchorRoot);
-      expect((await verifyDisclosureReceiptInclusion(receipt)).valid).toBe(true);
-    }
-
-    await expect(storeClient.getPlan(PLAN_UNWATCHED)).rejects.toSatisfy(
-      (err: unknown) =>
-        err instanceof StoreReadError &&
-        err.code === "plan_not_watched" &&
-        err.planId === PLAN_UNWATCHED,
+    const selfReceiptsRes = await fetch(
+      `${baseUrl}/store/suppliers/${SID_TARGET}/disclosure-receipts`,
+      { headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: selfReceiptsHeader } },
     );
+    expect(selfReceiptsRes.status).toBe(200);
+    const decodedReceipts = decodeStoreDisclosureReceiptsResponse(await selfReceiptsRes.json());
+    expect(decodedReceipts.receipts).toHaveLength(1);
+    const receipt = decodedReceipts.receipts[0]!;
+    expect(receipt.anchorRoot).toBe(anchorResult.anchorRoot);
+    expect(receipt.anchorer).toBe(anchorerAddr);
+    expect(receipt.anchorTxHash).toBe(b32("cafe"));
+    const expectedLeaf = computeDisclosureReceiptLeaf({
+      chainId: receipt.chainId,
+      viewerSid: receipt.viewerSid,
+      targetSid: receipt.targetSid,
+      planId: receipt.planId,
+      orderId: receipt.orderId,
+      scope: receipt.scope,
+      disclosedHash: receipt.disclosedHash,
+      nonce: receipt.nonce,
+      salt: receipt.salt,
+    });
+    expect(
+      verifyDisclosureMerkleProof(expectedLeaf, receipt.merkleProof!, receipt.anchorRoot!),
+    ).toBe(true);
 
-    await expect(storeClient.listPlans({ minBlock: 100 })).rejects.toSatisfy(
-      (err: unknown) =>
-        err instanceof StoreReadError &&
-        err.code === "behind_min_block" &&
-        err.scannedThroughBlock === "42" &&
-        err.requiredBlock === "100",
-    );
+    const unwatchedRes = await fetch(`${baseUrl}/store/plans/${PLAN_UNWATCHED}`);
+    expect(unwatchedRes.status).toBe(422);
+    expect(await unwatchedRes.json()).toMatchObject({
+      error: "plan_not_watched",
+      planId: PLAN_UNWATCHED,
+    });
+
+    const behindRes = await fetch(`${baseUrl}/store/plans?minBlock=100`);
+    expect(behindRes.status).toBe(503);
+    expect(await behindRes.json()).toMatchObject({
+      error: "chain_projection_behind_min_block",
+      scannedThroughBlock: "42",
+      requiredBlock: "100",
+    });
   });
 });
 
-describe("zhixu-store-service Postgres security, policy, anchor, and compliance invariants", () => {
+describe("zhixu-store-service Postgres security, policy mirroring, narrow queries, and anchor invariants", () => {
   it("fails closed with 503 disclosure_receipt_unavailable when Postgres cannot persist the mandatory disclosure receipt", async () => {
     const pubAcct = privateKeyToAccount(generatePrivateKey());
     const vAcct = privateKeyToAccount(generatePrivateKey());
@@ -1040,12 +1229,10 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       const router = createStoreApiRouter({
         registry: isoRegistry,
         chainReadClient: makeChainReadStub({
-          identityState: makeIdentityState({
-            suppliers: [
-              makeOnChainSupplier(SID_VIEWER, vAcct.address),
-              makeOnChainSupplier(SID_TARGET, tAcct.address),
-            ],
-          }),
+          suppliers: [
+            makeOnChainSupplier(SID_VIEWER, vAcct.address),
+            makeOnChainSupplier(SID_TARGET, tAcct.address),
+          ],
           plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAcct.address })],
           orders: [
             makeOrder({
@@ -1083,13 +1270,12 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
     });
   });
 
-  it("supports EIP-1271 only for registered SIDs, stageViewDelegateChecker, cross-dock visibility rules, and closes profile-filter oracle", async () => {
+  it("supports EIP-1271 only for active SIDs, stageViewDelegateChecker via narrow getSupplier, includePrevious, narrow listComplianceCommitments, and profile-filter oracle closure", async () => {
     const pubAAcct = privateKeyToAccount(generatePrivateKey());
-    const pubBAcct = privateKeyToAccount(generatePrivateKey());
     const delegateViewerAcct = privateKeyToAccount(generatePrivateKey());
     const stageContractAcct = "0x000000000000000000000000000000000000cafe" as Address;
+    const spoofedAssignmentAddr = "0x000000000000000000000000000000000000dead" as Address;
     const targetAcct = privateKeyToAccount(generatePrivateKey());
-    const upstreamAcct = privateKeyToAccount(generatePrivateKey());
     const prevAcct = privateKeyToAccount(generatePrivateKey());
 
     const eip1271Calls: Address[] = [];
@@ -1097,6 +1283,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       eip1271Calls.push(account);
       return account.toLowerCase() === delegateViewerAcct.address.toLowerCase();
     };
+    const delegateCalls: Address[] = [];
 
     await withIsolatedRegistry({ eip1271Verifier }, async ({ registry: isoRegistry }) => {
       await registerSignedProfile(isoRegistry, {
@@ -1105,13 +1292,6 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         visibility: "private",
         displayName: "Secret Target",
         regions: ["CN"],
-      });
-      await registerSignedProfile(isoRegistry, {
-        account: upstreamAcct,
-        sid: SID_UPSTREAM,
-        visibility: "private",
-        displayName: "Secret Upstream",
-        regions: ["EU"],
       });
       await registerSignedProfile(isoRegistry, {
         account: prevAcct,
@@ -1132,51 +1312,28 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
             includePrevious: true,
             requireOnChainCommitment: true,
           },
-          {
-            viewerStageId: STAGE_VIEWER,
-            targetStageIds: [STAGE_UPSTREAM],
-            viaDockId: DKID_IN,
-            dockDirection: "incoming",
-          },
         ],
       });
 
-      const identityState = makeIdentityState({
-        suppliers: [
-          makeOnChainSupplier(SID_VIEWER, delegateViewerAcct.address),
-          makeOnChainSupplier(SID_TARGET, targetAcct.address),
-          makeOnChainSupplier(SID_PUBLIC, stageContractAcct),
-          makeOnChainSupplier(SID_UPSTREAM, upstreamAcct.address),
-          makeOnChainSupplier(SID_PREV, prevAcct.address),
-        ],
-      });
-      const incomingLink = makeDockLink({
-        linkId: b32("d1"),
-        dkid: DKID_IN,
-        fromPlanId: PLAN_B,
-        fromOrderId: ORDER_UPSTREAM,
-        toPlanId: PLAN_A,
-        toOrderId: ORDER_ROOT,
-        blockNumber: "7",
-      });
       const chainReadClient = makeChainReadStub({
-        identityState,
-        plans: [
-          makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address }),
-          makeOnChainPlan({
-            planId: PLAN_B,
-            planHash: PLAN_HASH_B,
-            publisher: pubBAcct.address,
-            defaultBindings: [{ stageId: STAGE_UPSTREAM, supplierId: SID_UPSTREAM }],
-          }),
+        suppliers: [
+          makeOnChainSupplier(SID_VIEWER, delegateViewerAcct.address, "active"),
+          makeOnChainSupplier(SID_PUBLIC, stageContractAcct, "unknown"),
+          makeOnChainSupplier(SID_TARGET, targetAcct.address, "active"),
+          makeOnChainSupplier(SID_PREV, prevAcct.address, "active"),
         ],
+        plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address })],
         orders: [
           makeOrder({
             planId: PLAN_A,
             planHash: PLAN_HASH_A,
             orderId: ORDER_ROOT,
             assignments: [
-              { stageId: STAGE_VIEWER, supplierId: SID_PUBLIC, supplierAccount: stageContractAcct },
+              {
+                stageId: STAGE_VIEWER,
+                supplierId: SID_PUBLIC,
+                supplierAccount: spoofedAssignmentAddr,
+              },
               {
                 stageId: STAGE_TARGET,
                 supplierId: SID_TARGET,
@@ -1184,13 +1341,6 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
                 previousSupplierId: SID_PREV,
               },
             ],
-            incoming: [incomingLink],
-          }),
-          makeOrder({
-            planId: PLAN_B,
-            planHash: PLAN_HASH_B,
-            orderId: ORDER_UPSTREAM,
-            outgoing: [incomingLink],
           }),
         ],
       });
@@ -1198,16 +1348,20 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         registry: isoRegistry,
         chainReadClient,
         eip1271Verifier,
-        stageViewDelegateChecker: async ({ contractAddress, viewerSid }) =>
-          contractAddress.toLowerCase() === stageContractAcct.toLowerCase() &&
-          viewerSid.toLowerCase() === SID_VIEWER.toLowerCase(),
+        stageViewDelegateChecker: async ({ contractAddress, viewerSid }) => {
+          delegateCalls.push(contractAddress);
+          return (
+            contractAddress.toLowerCase() === stageContractAcct.toLowerCase() &&
+            viewerSid.toLowerCase() === SID_VIEWER.toLowerCase()
+          );
+        },
         now: FIXED_NOW,
       });
 
       const unregisteredHeader = encodeDisclosureRequestHeader({
         chainId: CHAIN_ID,
         viewer: STRANGER_ADDR,
-        targetSid: SID_UPSTREAM,
+        targetSid: SID_TARGET,
         planId: PLAN_A,
         orderId: ORDER_ROOT,
         scope: "profile",
@@ -1219,7 +1373,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       });
       const unregisteredRes = await router.handle({
         method: "GET",
-        pathname: `/store/suppliers/${SID_UPSTREAM}`,
+        pathname: `/store/suppliers/${SID_TARGET}`,
         query: { planId: PLAN_A, orderId: ORDER_ROOT },
         headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: unregisteredHeader },
       });
@@ -1229,36 +1383,36 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       });
       expect(eip1271Calls).toEqual([]);
 
-      const smartAccountHeader = encodeDisclosureRequestHeader({
+      const blockedDelegateHeader = encodeDisclosureRequestHeader({
         chainId: CHAIN_ID,
         viewer: delegateViewerAcct.address,
-        targetSid: SID_UPSTREAM,
+        targetSid: SID_TARGET,
         planId: PLAN_A,
         orderId: ORDER_ROOT,
         scope: "profile",
-        purpose: "cross dock check",
+        purpose: "inactive contract check",
         nonce: b32("202"),
         issuedAt: FIXED_NOW_SEC - 5,
         expiresAt: FIXED_NOW_SEC + 60,
         signature: `0x${"ab".repeat(32)}`,
       });
-      const crossDockRes = await router.handle({
+      const blockedDelegateRes = await router.handle({
         method: "GET",
-        pathname: `/store/suppliers/${SID_UPSTREAM}`,
+        pathname: `/store/suppliers/${SID_TARGET}`,
         query: { planId: PLAN_A, orderId: ORDER_ROOT },
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: smartAccountHeader },
+        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: blockedDelegateHeader },
       });
-      expect(crossDockRes.status).toBe(200);
+      expect(blockedDelegateRes.status).toBe(200);
       expect(eip1271Calls).toEqual([delegateViewerAcct.address.toLowerCase()]);
-      expect(decodeStoreSupplierResponse(crossDockRes.body).supplier.profile?.displayName).toBe(
-        "Secret Upstream",
-      );
-      const storedReceipts = await isoRegistry.listDisclosureReceiptsByTarget({
-        chainId: CHAIN_ID,
-        targetSid: SID_UPSTREAM,
-      });
-      expect(storedReceipts).toHaveLength(1);
-      expect(storedReceipts[0]?.nonce).toBe(b32("202"));
+      expect(decodeStoreSupplierResponse(blockedDelegateRes.body).supplier.profile).toBeUndefined();
+      expect(delegateCalls).toEqual([]);
+
+      chainReadClient.setSuppliers([
+        makeOnChainSupplier(SID_VIEWER, delegateViewerAcct.address, "active"),
+        makeOnChainSupplier(SID_PUBLIC, stageContractAcct, "active"),
+        makeOnChainSupplier(SID_TARGET, targetAcct.address, "active"),
+        makeOnChainSupplier(SID_PREV, prevAcct.address, "active"),
+      ]);
 
       const oracleProbeHeader = await signDisclosureHeader({
         account: delegateViewerAcct,
@@ -1277,6 +1431,8 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         status: 403,
         body: { error: "onchain_disclosure_commitment_required" },
       });
+      expect(delegateCalls).toEqual([stageContractAcct]);
+      expect(chainReadClient.commitmentCalls).toHaveLength(1);
 
       const listHeader = await signDisclosureHeader({
         account: delegateViewerAcct,
@@ -1294,18 +1450,16 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         purpose: "compliance_audit",
         nonce: b32("204"),
       });
-      chainReadClient.setIdentityState({
-        ...identityState,
-        disclosureCommitments: {
-          [`${delegateViewerAcct.address.toLowerCase()}:${commitment}`]: {
-            committer: delegateViewerAcct.address.toLowerCase() as Address,
-            blindedReceiptHash: commitment,
-            committedAt: FIXED_NOW_SEC,
-            transactionHash: b32("cc"),
-            blockNumber: "19",
-          },
+      chainReadClient.setCommitments([
+        {
+          anchorAddress: ANCHOR_ADDR,
+          committer: delegateViewerAcct.address.toLowerCase() as Address,
+          blindedReceiptHash: commitment,
+          committedAt: FIXED_NOW_SEC,
+          transactionHash: b32("cc"),
+          blockNumber: "19",
         },
-      });
+      ]);
       const listRes = await router.handle({
         method: "GET",
         pathname: "/store/suppliers",
@@ -1319,137 +1473,302 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         "Previous Assignee",
       ]);
       expect(decodedList.disclosureReceipt?.commitmentTxHash).toBe(b32("cc"));
+      expect(decodedList.disclosureReceipt?.disclosedHash).toBe(
+        computeCanonicalPayloadHash({
+          disclosedSids: [SID_TARGET, SID_PREV].sort(),
+          payload: decodedList.suppliers.map((s) => ({
+            sid: s.sid,
+            profile: s.profile,
+            kybAttestations: s.kybAttestations,
+          })),
+        }),
+      );
+      expect(chainReadClient.commitmentCalls).toHaveLength(2);
+      expect(chainReadClient.commitmentCalls[1]).toMatchObject({
+        committer: delegateViewerAcct.address.toLowerCase(),
+        hashes: [commitment],
+      });
     });
   });
 
-  it("blocks EIP-1271 and third-party private disclosure for non-active SIDs while letting suspended/revoked suppliers read their own disclosure receipts via EOA", async () => {
+  it("validates public POST /store/visibility-policies against finalized on-chain plan/publisher before EIP-1271, enforces monotonic version and 64-version cap, and serves GET /store/plans/:planId/visibility-policy", async () => {
     const pubAcct = privateKeyToAccount(generatePrivateKey());
-    const vAcct = privateKeyToAccount(generatePrivateKey());
-    const tAcct = privateKeyToAccount(generatePrivateKey());
-    const priorAuditorAcct = privateKeyToAccount(generatePrivateKey());
+    const strangerAcct = privateKeyToAccount(generatePrivateKey());
+    const eip1271Calls: Address[] = [];
 
-    await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
-      await registerSignedProfile(isoRegistry, {
-        account: tAcct,
-        sid: SID_TARGET,
-        visibility: "private",
-        displayName: "Private Target",
-      });
-      await registerSignedPolicy(isoRegistry, {
-        publisher: pubAcct,
-        planId: PLAN_A,
-        planHash: PLAN_HASH_A,
-        version: 1,
-        rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
-      });
-      await recordSignedDisclosureReceipt(isoRegistry, {
-        viewerAccount: priorAuditorAcct,
-        viewerSid: SID_VIEWER,
-        targetSid: SID_TARGET,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        purpose: "prior_audit",
-        nonce: b32("f1"),
-        disclosedHash: b32("aa"),
-        salt: b32("bb"),
-      });
-
-      const eip1271Calls: Address[] = [];
-      const delegateCalls: Hex[] = [];
-      const router = createStoreApiRouter({
-        registry: isoRegistry,
-        chainReadClient: makeChainReadStub({
-          identityState: makeIdentityState({
-            suppliers: [
-              makeOnChainSupplier(SID_VIEWER, vAcct.address, "suspended"),
-              makeOnChainSupplier(SID_TARGET, tAcct.address, "revoked"),
-            ],
-          }),
-          plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAcct.address })],
-          orders: [
-            makeOrder({
-              planId: PLAN_A,
-              planHash: PLAN_HASH_A,
-              orderId: ORDER_ROOT,
-              assignments: [
-                { stageId: STAGE_VIEWER, supplierId: SID_VIEWER, supplierAccount: vAcct.address },
-                { stageId: STAGE_TARGET, supplierId: SID_TARGET, supplierAccount: tAcct.address },
-              ],
-            }),
-          ],
-        }),
+    await withIsolatedRegistry(
+      {
         eip1271Verifier: async ({ account }) => {
           eip1271Calls.push(account);
-          return true;
+          return false;
         },
-        stageViewDelegateChecker: async ({ viewerSid }) => {
-          delegateCalls.push(viewerSid);
-          return true;
-        },
-        now: FIXED_NOW,
-      });
+      },
+      async ({ registry: isoRegistry }) => {
+        const chainReadClient = makeChainReadStub({
+          plans: [
+            makeOnChainPlan({
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              publisher: pubAcct.address,
+              finalized: true,
+            }),
+            makeOnChainPlan({
+              planId: PLAN_COMMITTED_ONLY,
+              planHash: PLAN_HASH_C,
+              publisher: pubAcct.address,
+              finalized: false,
+            }),
+          ],
+        });
 
-      const suspendedContractHeader = encodeDisclosureRequestHeader({
-        chainId: CHAIN_ID,
-        viewer: vAcct.address,
-        targetSid: SID_TARGET,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "profile",
-        purpose: "suspended contract probe",
-        nonce: b32("f2"),
-        issuedAt: FIXED_NOW_SEC - 5,
-        expiresAt: FIXED_NOW_SEC + 60,
-        signature: `0x${"ab".repeat(32)}`,
-      });
-      const contractRes = await router.handle({
-        method: "GET",
-        pathname: `/store/suppliers/${SID_TARGET}`,
-        query: { planId: PLAN_A, orderId: ORDER_ROOT },
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: suspendedContractHeader },
-      });
-      expect(contractRes).toMatchObject({
-        status: 401,
-        body: { error: "invalid_disclosure_request" },
-      });
-      expect(eip1271Calls).toEqual([]);
+        const adminToken = "strict-prod-admin-token";
+        const securedServer = await startStoreApiServer({
+          config: {
+            runtimeEnvironment: "production",
+            database: { registryUrl: testDatabaseUrl, migrationsAutoRun: false },
+            chainRead: { baseUrl: "http://127.0.0.1:8787" },
+            chain: { chainId: CHAIN_ID, stageViewDelegateEnabled: false },
+            admin: { tokenHashes: [hashAdminToken(adminToken)] },
+            api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
+          },
+          registry: isoRegistry,
+          chainReadClient,
+          logger: noopLogger,
+          now: FIXED_NOW,
+        });
 
-      const suspendedEoaHeader = await signDisclosureHeader({
-        account: vAcct,
-        targetSid: SID_TARGET,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "profile",
-        nonce: b32("f3"),
-      });
-      const profileRes = await router.handle({
-        method: "GET",
-        pathname: `/store/suppliers/${SID_TARGET}`,
-        query: { planId: PLAN_A, orderId: ORDER_ROOT },
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: suspendedEoaHeader },
-      });
-      expect(profileRes.status).toBe(200);
-      expect(decodeStoreSupplierResponse(profileRes.body).supplier.profile).toBeUndefined();
-      expect(delegateCalls).toEqual([]);
+        try {
+          const addr = securedServer.address() as AddressInfo;
+          const securedUrl = `http://127.0.0.1:${addr.port}`;
 
-      const revokedSelfReceiptsHeader = await signDisclosureHeader({
-        account: tAcct,
-        targetSid: SID_TARGET,
-        scope: "disclosure_receipts",
-        nonce: b32("f4"),
-      });
-      const selfReceiptsRes = await router.handle({
-        method: "GET",
-        pathname: `/store/suppliers/${SID_TARGET}/disclosure-receipts`,
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: revokedSelfReceiptsHeader },
-      });
-      expect(selfReceiptsRes.status).toBe(200);
-      expect(decodeStoreDisclosureReceiptsResponse(selfReceiptsRes.body).receipts).toHaveLength(1);
-    });
+          const missingPlanRead = await fetch(
+            `${securedUrl}/store/plans/${b32("ee")}/visibility-policy`,
+          );
+          expect(missingPlanRead.status).toBe(404);
+          expect(await missingPlanRead.json()).toMatchObject({ error: "chain_plan_not_found" });
+
+          const missingPolicyRead = await fetch(
+            `${securedUrl}/store/plans/${PLAN_A}/visibility-policy`,
+          );
+          expect(missingPolicyRead.status).toBe(404);
+          expect(await missingPolicyRead.json()).toMatchObject({
+            error: "visibility_policy_not_found",
+          });
+
+          const badContentType = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "text/plain" },
+            body: JSON.stringify({}),
+          });
+          expect(badContentType.status).toBe(415);
+          expect(await badContentType.json()).toMatchObject({ error: "unsupported_media_type" });
+
+          const badMethod = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "GET",
+          });
+          expect(badMethod.status).toBe(405);
+          expect(await badMethod.json()).toMatchObject({ error: "method_not_allowed" });
+
+          const invalidFields = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chainId: 0, planId: "bad" }),
+          });
+          expect(invalidFields.status).toBe(400);
+          expect(await invalidFields.json()).toMatchObject({ error: "registry_input_invalid" });
+
+          const unknownPlanBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: b32("ee"),
+            planHash: PLAN_HASH_A,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const unknownPlanRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...unknownPlanBody, signature: `0x${"ab".repeat(32)}` }),
+          });
+          expect(unknownPlanRes.status).toBe(404);
+          expect(await unknownPlanRes.json()).toMatchObject({ error: "chain_plan_not_found" });
+
+          const unfinalizedBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: PLAN_COMMITTED_ONLY,
+            planHash: PLAN_HASH_C,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const unfinalizedRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...unfinalizedBody, signature: `0x${"ab".repeat(32)}` }),
+          });
+          expect(unfinalizedRes.status).toBe(404);
+          expect(await unfinalizedRes.json()).toMatchObject({ error: "chain_plan_not_found" });
+
+          const wrongChainBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            chainId: 84532,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const wrongChainRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...wrongChainBody, signature: `0x${"ab".repeat(32)}` }),
+          });
+          expect(wrongChainRes.status).toBe(400);
+          expect(await wrongChainRes.json()).toMatchObject({
+            error: "visibility_policy_chain_id_mismatch",
+          });
+
+          const wrongHashBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_B,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const wrongHashRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...wrongHashBody, signature: `0x${"ab".repeat(32)}` }),
+          });
+          expect(wrongHashRes.status).toBe(409);
+          expect(await wrongHashRes.json()).toMatchObject({
+            error: "visibility_policy_plan_hash_mismatch",
+          });
+
+          const wrongPublisherBody = await buildSignedPolicyBody({
+            publisher: strangerAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const wrongPublisherRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ...wrongPublisherBody, signature: `0x${"ab".repeat(32)}` }),
+          });
+          expect(wrongPublisherRes.status).toBe(403);
+          expect(await wrongPublisherRes.json()).toMatchObject({
+            error: "visibility_policy_publisher_mismatch",
+          });
+          expect(eip1271Calls).toEqual([]);
+
+          const forgedSigBody = await buildSignedPolicyBody({
+            publisher: strangerAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+            registeredBy: pubAcct.address,
+          });
+          const forgedSigRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(forgedSigBody),
+          });
+          expect(forgedSigRes.status).toBe(400);
+          expect(await forgedSigRes.json()).toMatchObject({ error: "registry_signature_invalid" });
+
+          const v2Body = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: 2,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const v2Res = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(v2Body),
+          });
+          expect(v2Res.status).toBe(201);
+          const decodedV2 = decodeStoreAdminVisibilityPolicyRecordResponse(await v2Res.json());
+          expect(decodedV2.record.version).toBe(2);
+
+          const v1BackfillBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: 1,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const nonMonotonicRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(v1BackfillBody),
+          });
+          expect(nonMonotonicRes.status).toBe(409);
+          expect(await nonMonotonicRes.json()).toMatchObject({
+            error: "registry_entry_conflict",
+            key: { version: 1, currentMaxVersion: 2 },
+          });
+
+          const duplicateV2Res = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(v2Body),
+          });
+          expect(duplicateV2Res.status).toBe(409);
+          expect(await duplicateV2Res.json()).toMatchObject({ error: "registry_entry_conflict" });
+
+          for (let i = 1; i < REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS; i += 1) {
+            await registerSignedPolicy(isoRegistry, {
+              publisher: pubAcct,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              version: 2 + i,
+              rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+            });
+          }
+
+          const cappedVersion = 2 + REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS;
+          const overCapBody = await buildSignedPolicyBody({
+            publisher: pubAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: cappedVersion,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+          });
+          const overCapRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(overCapBody),
+          });
+          expect(overCapRes.status).toBe(409);
+          expect(await overCapRes.json()).toMatchObject({
+            error: "registry_entry_conflict",
+            key: {
+              versionCount: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+              maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+            },
+          });
+
+          const latestPolicyRes = await fetch(
+            `${securedUrl}/store/plans/${PLAN_A}/visibility-policy`,
+          );
+          expect(latestPolicyRes.status).toBe(200);
+          expect(
+            decodeStoreVisibilityPolicyResponse(await latestPolicyRes.json()).policy.version,
+          ).toBe(cappedVersion - 1);
+        } finally {
+          await new Promise<void>((resolveClose) => {
+            securedServer.close(() => resolveClose());
+          });
+        }
+      },
+    );
   });
 
-  it("recovers runDisclosureAnchorBatch only when on-chain anchoredAt > 0 and never fabricates ZERO_BYTES32 anchorTxHash", async () => {
+  it("recovers runDisclosureAnchorBatch only when on-chain anchoredAt > 0, persists anchorer, and never fabricates ZERO_BYTES32 anchorTxHash", async () => {
     const auditorAcct = privateKeyToAccount(generatePrivateKey());
+    const keeperAnchorer = privateKeyToAccount(generatePrivateKey()).address.toLowerCase() as Address;
 
     await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
       await recordSignedDisclosureReceipt(isoRegistry, {
@@ -1467,6 +1786,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       let submitted = false;
       const preCheckRes = await runDisclosureAnchorBatch({
         chainId: CHAIN_ID,
+        anchorer: keeperAnchorer,
         store: isoRegistry,
         findAnchoredRootOnChain: async () => ({
           anchoredAt: FIXED_NOW_SEC,
@@ -1479,6 +1799,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       });
       expect(submitted).toBe(false);
       expect(preCheckRes.anchoredCount).toBe(1);
+      expect(preCheckRes.anchorer).toBe(keeperAnchorer);
       expect(preCheckRes.anchorTxHash).toBe(b32("7777"));
       expect(await isoRegistry.listUnanchoredDisclosureReceipts({ chainId: CHAIN_ID })).toEqual([]);
 
@@ -1497,6 +1818,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       await expect(
         runDisclosureAnchorBatch({
           chainId: CHAIN_ID,
+          anchorer: keeperAnchorer,
           store: isoRegistry,
           anchorRootOnChain: async () => {
             throw new Error("execution reverted: custom error RootAlreadyAnchored()");
@@ -1508,6 +1830,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       await expect(
         runDisclosureAnchorBatch({
           chainId: CHAIN_ID,
+          anchorer: keeperAnchorer,
           store: isoRegistry,
           findAnchoredRootOnChain: async () => ({ anchoredAt: 0 }),
           anchorRootOnChain: async () => {
@@ -1520,6 +1843,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       let findCalls = 0;
       const revertRecoverRes = await runDisclosureAnchorBatch({
         chainId: CHAIN_ID,
+        anchorer: keeperAnchorer,
         store: isoRegistry,
         findAnchoredRootOnChain: async () => {
           findCalls += 1;
@@ -1530,6 +1854,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         },
       });
       expect(revertRecoverRes.anchoredCount).toBe(1);
+      expect(revertRecoverRes.anchorer).toBe(keeperAnchorer);
       expect(revertRecoverRes.anchorRoot).toMatch(/^0x[0-9a-f]{64}$/);
       expect(revertRecoverRes.anchorTxHash).toBeUndefined();
       expect(await isoRegistry.listUnanchoredDisclosureReceipts({ chainId: CHAIN_ID })).toEqual([]);
@@ -1539,28 +1864,38 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       });
       const recovered = targetReceipts.find((r) => r.nonce === b32("c2"));
       expect(recovered?.anchorRoot).toBe(revertRecoverRes.anchorRoot);
+      expect(recovered?.anchorer).toBe(keeperAnchorer);
       expect(recovered?.anchorTxHash).toBeUndefined();
     });
   });
 
-  it("prevents stranger descriptor hijacking, tracks descriptorMatchesCurrent, separates registrar vs explicit attesters, reflects on-chain revocations, filters attestedOnly with asOf, and redacts transport errors", async () => {
+  it("prevents stranger descriptor hijacking, returns all KYZ & KYB without registrar filtering, reflects narrow listComplianceRevocations, filters attestedOnly with asOf, and redacts transport errors", async () => {
     const pubAAcct = privateKeyToAccount(generatePrivateKey());
     const pubBAcct = privateKeyToAccount(generatePrivateKey());
     const strangerAcct = privateKeyToAccount(generatePrivateKey());
-    const regAcct = privateKeyToAccount(generatePrivateKey());
-    const externalAttesterAcct = privateKeyToAccount(generatePrivateKey());
-    const registrar = regAcct.address.toLowerCase() as Address;
-    const externalAttester = externalAttesterAcct.address.toLowerCase() as Address;
+    const attesterAAcct = privateKeyToAccount(generatePrivateKey());
+    const attesterBAcct = privateKeyToAccount(generatePrivateKey());
+    const supplierAcct = privateKeyToAccount(generatePrivateKey());
+    const attesterA = attesterAAcct.address.toLowerCase() as Address;
+    const attesterB = attesterBAcct.address.toLowerCase() as Address;
     const proofHashA = b32("91");
     const proofHashB = b32("92");
-    const revokedUid = computeZhixuAttestationUid({
+    const kybProofHash = b32("97");
+    const revokedKyzUid = computeZhixuAttestationUid({
       chainId: CHAIN_ID,
       planId: PLAN_B,
       planHash: PLAN_HASH_B,
       descriptorHash: DESC_HASH_V1,
-      attesterAccount: registrar,
+      attesterAccount: attesterA,
       version: 1,
       proofHash: proofHashB,
+    });
+    const revokedKybUid = computeKybAttestationUid({
+      chainId: CHAIN_ID,
+      sid: SID_PUBLIC,
+      registrarAccount: attesterA,
+      version: 1,
+      proofHash: kybProofHash,
     });
 
     await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
@@ -1600,55 +1935,80 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         descriptorHash: DESC_HASH_V1,
       });
       await registerSignedKyz(isoRegistry, {
-        attester: regAcct,
+        attester: attesterAAcct,
         planId: PLAN_A,
         planHash: PLAN_HASH_A,
         descriptorHash: DESC_HASH_V1,
-        attesterName: "Reg 1",
+        attesterName: "Attester A",
         level: "gold",
         attestedAt: "2025-10-01T00:00:00Z",
         expiresAt: "2025-10-08T00:00:00Z",
         proofHash: proofHashA,
       });
       await registerSignedKyz(isoRegistry, {
-        attester: externalAttesterAcct,
+        attester: attesterBAcct,
         planId: PLAN_A,
         planHash: PLAN_HASH_A,
         descriptorHash: DESC_HASH_V2,
         attesterName: "External Audit",
         level: "silver",
         attestedAt: "2025-10-01T00:00:00Z",
+        expiresAt: "2025-10-08T00:00:00Z",
         proofHash: proofHashA,
       });
       await registerSignedKyz(isoRegistry, {
-        attester: regAcct,
+        attester: attesterAAcct,
         planId: PLAN_B,
         planHash: PLAN_HASH_B,
         descriptorHash: DESC_HASH_V1,
-        attesterName: "Reg 1",
+        attesterName: "Attester A",
         level: "gold",
         attestedAt: "2025-10-01T00:00:00Z",
         proofHash: proofHashB,
       });
+      await registerSignedProfile(isoRegistry, {
+        account: supplierAcct,
+        sid: SID_PUBLIC,
+        visibility: "public",
+        displayName: "Public Supplier",
+      });
+      await registerSignedKyb(isoRegistry, {
+        registrar: attesterAAcct,
+        sid: SID_PUBLIC,
+        registrarName: "Attester A",
+        proofHash: kybProofHash,
+      });
+      await registerSignedKyb(isoRegistry, {
+        registrar: attesterBAcct,
+        sid: SID_PUBLIC,
+        registrarName: "External Audit",
+        proofHash: b32("98"),
+      });
 
-      const identityState = makeIdentityState({
-        eventCount: 3,
-        suppliers: [],
-        registrars: { [registrar]: true },
-        registrarHistory: { [registrar]: [{ blockNumber: "1", allowed: true }] },
-        owners: {},
-        ownerHistory: {},
-        attestationRevocations: { [`${registrar}:${revokedUid}`]: 1_760_000_050 },
+      const chainReadClient = makeChainReadStub({
+        suppliers: [makeOnChainSupplier(SID_PUBLIC, supplierAcct.address, "active")],
+        plans: [
+          makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address }),
+          makeOnChainPlan({ planId: PLAN_B, planHash: PLAN_HASH_B, publisher: pubBAcct.address }),
+        ],
+        revocations: [
+          {
+            anchorAddress: ANCHOR_ADDR,
+            revoker: attesterA,
+            uid: revokedKyzUid,
+            revokedAt: 1_760_000_050,
+          },
+          {
+            anchorAddress: ANCHOR_ADDR,
+            revoker: attesterA,
+            uid: revokedKybUid,
+            revokedAt: 1_760_000_060,
+          },
+        ],
       });
       const router = createStoreApiRouter({
         registry: isoRegistry,
-        chainReadClient: makeChainReadStub({
-          identityState,
-          plans: [
-            makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address }),
-            makeOnChainPlan({ planId: PLAN_B, planHash: PLAN_HASH_B, publisher: pubBAcct.address }),
-          ],
-        }),
+        chainReadClient,
         now: FIXED_NOW,
       });
 
@@ -1656,31 +2016,70 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       expect(planARes.status).toBe(200);
       const decodedA = decodeStorePlanResponse(planARes.body);
       expect(decodedA.plan.descriptor?.displayName).toBe("Official Trade Plan v2");
-      expect(decodedA.plan.attestations).toHaveLength(1);
-      expect(decodedA.plan.attestations[0]).toMatchObject({
-        attesterAccount: registrar,
-        isOnChainRegistrar: true,
+      expect(decodedA.plan.attestations).toHaveLength(2);
+      expect(
+        decodedA.plan.attestations.find((a) => a.attesterAccount === attesterA),
+      ).toMatchObject({
         descriptorHash: DESC_HASH_V1,
         descriptorMatchesCurrent: false,
+      });
+      expect(
+        decodedA.plan.attestations.find((a) => a.attesterAccount === attesterB),
+      ).toMatchObject({
+        descriptorHash: DESC_HASH_V2,
+        descriptorMatchesCurrent: true,
       });
 
       const explicitRes = await router.handle({
         method: "GET",
         pathname: `/store/plans/${PLAN_A}`,
-        query: { attesters: externalAttester },
+        query: { attesters: attesterB },
       });
-      expect(decodeStorePlanResponse(explicitRes.body).plan.attestations[0]).toMatchObject({
-        attesterAccount: externalAttester,
-        isOnChainRegistrar: false,
+      const decodedExplicit = decodeStorePlanResponse(explicitRes.body);
+      expect(decodedExplicit.plan.attestations).toHaveLength(1);
+      expect(decodedExplicit.plan.attestations[0]).toMatchObject({
+        attesterAccount: attesterB,
         descriptorMatchesCurrent: true,
       });
 
       const planBRes = await router.handle({ method: "GET", pathname: `/store/plans/${PLAN_B}` });
       expect(decodeStorePlanResponse(planBRes.body).plan.attestations[0]).toMatchObject({
-        attestationUid: revokedUid,
+        attestationUid: revokedKyzUid,
         status: "revoked",
         onChainRevokedAt: "1760000050",
       });
+
+      const supplierRes = await router.handle({
+        method: "GET",
+        pathname: `/store/suppliers/${SID_PUBLIC}`,
+      });
+      expect(supplierRes.status).toBe(200);
+      const decodedSupplier = decodeStoreSupplierResponse(supplierRes.body);
+      expect(decodedSupplier.supplier.kybAttestations).toHaveLength(2);
+      expect(
+        decodedSupplier.supplier.kybAttestations.find((k) => k.registrarAccount === attesterA),
+      ).toMatchObject({
+        attestationUid: revokedKybUid,
+        status: "revoked",
+        onChainRevokedAt: "1760000060",
+      });
+      expect(
+        decodedSupplier.supplier.kybAttestations.find((k) => k.registrarAccount === attesterB),
+      ).toMatchObject({
+        status: "attested",
+      });
+
+      const filteredSupplierListRes = await router.handle({
+        method: "GET",
+        pathname: "/store/suppliers",
+        query: { registrars: attesterB },
+      });
+      expect(filteredSupplierListRes.status).toBe(200);
+      const decodedFilteredList = decodeStoreSuppliersResponse(filteredSupplierListRes.body);
+      expect(decodedFilteredList.suppliers[0]?.kybAttestations).toHaveLength(1);
+      expect(decodedFilteredList.suppliers[0]?.kybAttestations[0]?.registrarAccount).toBe(
+        attesterB,
+      );
 
       const expiredAtNow = await router.handle({
         method: "GET",
@@ -1700,7 +2099,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
 
       const downRouter = createStoreApiRouter({
         registry: isoRegistry,
-        chainReadClient: makeChainReadStub({ identityState, transportError: true }),
+        chainReadClient: makeChainReadStub({ transportError: true }),
         now: FIXED_NOW,
       });
       const downRes = await downRouter.handle({ method: "GET", pathname: "/store/plans" });
@@ -1712,463 +2111,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
     });
   });
 
-  it("runs unidirectional cross-dock BFS without sibling leaks, reflects historical registrar/revocation, and passes offline verifyComplianceProofPack", async () => {
-    const pubAAcct = privateKeyToAccount(generatePrivateKey());
-    const pubBAcct = privateKeyToAccount(generatePrivateKey());
-    const vAcct = privateKeyToAccount(generatePrivateKey());
-    const targetAcct = privateKeyToAccount(generatePrivateKey());
-    const upstreamAcct = privateKeyToAccount(generatePrivateKey());
-    const siblingAcct = privateKeyToAccount(generatePrivateKey());
-    const regAcct = privateKeyToAccount(generatePrivateKey());
-    const registrarAddr = regAcct.address.toLowerCase() as Address;
-    const proofHash = b32("bb");
-    const kybUid = computeKybAttestationUid({
-      chainId: CHAIN_ID,
-      sid: SID_TARGET,
-      registrarAccount: registrarAddr,
-      version: 1,
-      proofHash,
-    });
-    const nonce = b32("501");
-    const commitment = computeDisclosureCommitment({
-      chainId: CHAIN_ID,
-      viewer: vAcct.address,
-      planId: PLAN_A,
-      orderId: ORDER_ROOT,
-      scope: "proof_pack",
-      purpose: "compliance_audit",
-      nonce,
-    });
-
-    await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
-      await registerSignedProfile(isoRegistry, {
-        account: targetAcct,
-        sid: SID_TARGET,
-        visibility: "private",
-        displayName: "High-Sensitivity Supplier",
-      });
-      await registerSignedKyb(isoRegistry, {
-        registrar: regAcct,
-        sid: SID_TARGET,
-        proofHash,
-      });
-      await registerSignedPolicy(isoRegistry, {
-        publisher: pubAAcct,
-        planId: PLAN_A,
-        planHash: PLAN_HASH_A,
-        version: 1,
-        rules: [
-          {
-            viewerStageId: STAGE_VIEWER,
-            targetStageIds: [STAGE_TARGET],
-            requireOnChainCommitment: true,
-          },
-        ],
-      });
-
-      const baseIdentity = makeIdentityState({
-        eventCount: 7,
-        suppliers: [
-          makeOnChainSupplier(SID_VIEWER, vAcct.address),
-          makeOnChainSupplier(SID_TARGET, targetAcct.address),
-          makeOnChainSupplier(SID_UPSTREAM, upstreamAcct.address),
-          makeOnChainSupplier(SID_SIBLING, siblingAcct.address),
-        ],
-        registrars: { [registrarAddr]: false },
-        registrarHistory: {
-          [registrarAddr]: [
-            { blockNumber: "2", allowed: true },
-            { blockNumber: "9", allowed: false },
-          ],
-        },
-        attestationRevocations: { [`${registrarAddr}:${kybUid}`]: 1_760_000_050 },
-      });
-
-      const linkUpToRoot = makeDockLink({
-        linkId: b32("e1"),
-        dkid: DKID_IN,
-        fromPlanId: PLAN_B,
-        fromOrderId: ORDER_UPSTREAM,
-        toPlanId: PLAN_A,
-        toOrderId: ORDER_ROOT,
-        blockNumber: "7",
-      });
-      const linkUpToSibling = makeDockLink({
-        linkId: b32("e2"),
-        dkid: DKID_IN,
-        fromPlanId: PLAN_B,
-        fromOrderId: ORDER_UPSTREAM,
-        toPlanId: PLAN_A,
-        toOrderId: ORDER_SIBLING,
-        blockNumber: "8",
-      });
-      const linkRootToDown = makeDockLink({
-        linkId: b32("e3"),
-        dkid: DKID_OUT,
-        fromPlanId: PLAN_A,
-        fromOrderId: ORDER_ROOT,
-        toPlanId: PLAN_B,
-        toOrderId: ORDER_DOWNSTREAM,
-        blockNumber: "9",
-      });
-      const linkDownToRoot = makeDockLink({
-        linkId: b32("e4"),
-        dkid: DKID_OUT,
-        fromPlanId: PLAN_B,
-        fromOrderId: ORDER_DOWNSTREAM,
-        toPlanId: PLAN_A,
-        toOrderId: ORDER_ROOT,
-        blockNumber: "10",
-      });
-
-      const chainReadClient = makeChainReadStub({
-        identityState: baseIdentity,
-        plans: [
-          makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address }),
-          makeOnChainPlan({ planId: PLAN_B, planHash: PLAN_HASH_B, publisher: pubBAcct.address }),
-        ],
-        orders: [
-          makeOrder({
-            planId: PLAN_A,
-            planHash: PLAN_HASH_A,
-            orderId: ORDER_ROOT,
-            assignments: [
-              { stageId: STAGE_VIEWER, supplierId: SID_VIEWER, supplierAccount: vAcct.address },
-              { stageId: STAGE_TARGET, supplierId: SID_TARGET, supplierAccount: targetAcct.address },
-            ],
-            incoming: [linkUpToRoot, linkDownToRoot],
-            outgoing: [linkRootToDown],
-            submitter: targetAcct.address,
-          }),
-          makeOrder({
-            planId: PLAN_B,
-            planHash: PLAN_HASH_B,
-            orderId: ORDER_UPSTREAM,
-            blockNumber: "5",
-            assignments: [
-              {
-                stageId: STAGE_UPSTREAM,
-                supplierId: SID_UPSTREAM,
-                supplierAccount: upstreamAcct.address,
-              },
-            ],
-            outgoing: [linkUpToRoot, linkUpToSibling],
-          }),
-          makeOrder({
-            planId: PLAN_A,
-            planHash: PLAN_HASH_A,
-            orderId: ORDER_SIBLING,
-            assignments: [
-              {
-                stageId: STAGE_TARGET_2,
-                supplierId: SID_SIBLING,
-                supplierAccount: siblingAcct.address,
-              },
-            ],
-            incoming: [linkUpToSibling],
-          }),
-          makeOrder({
-            planId: PLAN_B,
-            planHash: PLAN_HASH_B,
-            orderId: ORDER_DOWNSTREAM,
-            incoming: [linkRootToDown],
-            outgoing: [linkDownToRoot],
-          }),
-        ],
-      });
-      const router = createStoreApiRouter({
-        registry: isoRegistry,
-        chainReadClient,
-        now: FIXED_NOW,
-      });
-
-      const header = await signDisclosureHeader({
-        account: vAcct,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "proof_pack",
-        nonce,
-      });
-
-      const blocked = await router.handle({
-        method: "GET",
-        pathname: `/store/compliance-proof-packs/${PLAN_A}/${ORDER_ROOT}`,
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: header },
-      });
-      expect(blocked).toMatchObject({
-        status: 403,
-        body: { error: "onchain_disclosure_commitment_required", commitment },
-      });
-
-      chainReadClient.setIdentityState({
-        ...baseIdentity,
-        disclosureCommitments: {
-          [`${vAcct.address.toLowerCase()}:${commitment}`]: {
-            committer: vAcct.address.toLowerCase() as Address,
-            blindedReceiptHash: commitment,
-            committedAt: FIXED_NOW_SEC,
-            transactionHash: b32("77"),
-            blockNumber: "20",
-          },
-        },
-      });
-      const allowed = await router.handle({
-        method: "GET",
-        pathname: `/store/compliance-proof-packs/${PLAN_A}/${ORDER_ROOT}`,
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: header },
-      });
-      expect(allowed.status).toBe(200);
-      const { proofPack } = decodeStoreComplianceProofPackResponse(allowed.body);
-      expect(proofPack.schemaVersion).toBe(COMPLIANCE_PROOF_PACK_SCHEMA_VERSION);
-      expect(proofPack.orders.map((o) => o.orderId)).toEqual([
-        ORDER_ROOT,
-        ORDER_UPSTREAM,
-        ORDER_DOWNSTREAM,
-      ]);
-      expect(proofPack.orders.some((o) => o.orderId === ORDER_SIBLING)).toBe(false);
-
-      const targetParticipant = proofPack.participants.find((p) => p.sid === SID_TARGET);
-      expect(targetParticipant?.kybAttestations[0]).toMatchObject({
-        status: "revoked",
-        onChainRevokedAt: "1760000050",
-        authorizedAtEvent: true,
-        registrarAuthorized: false,
-      });
-
-      const verified = await verifyComplianceProofPack(proofPack);
-      expect(verified.valid).toBe(true);
-      expect(verified.errors).toEqual([]);
-    });
-  });
-
-  it("blocks suspended/revoked contract stage suppliers from delegating disclosure and uses authoritative identityState account", async () => {
-    const pubAcct = privateKeyToAccount(generatePrivateKey());
-    const activeViewerAcct = privateKeyToAccount(generatePrivateKey());
-    const targetAcct = privateKeyToAccount(generatePrivateKey());
-    const authoritativeContractAddr = "0x000000000000000000000000000000000000babe" as Address;
-    const spoofedAssignmentAddr = "0x000000000000000000000000000000000000dead" as Address;
-
-    await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
-      await registerSignedProfile(isoRegistry, {
-        account: targetAcct,
-        sid: SID_TARGET,
-        visibility: "private",
-        displayName: "Delegated Private Target",
-      });
-      await registerSignedPolicy(isoRegistry, {
-        publisher: pubAcct,
-        planId: PLAN_A,
-        planHash: PLAN_HASH_A,
-        version: 1,
-        rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
-      });
-
-      const delegateCalls: Address[] = [];
-      const chainReadClient = makeChainReadStub({
-        identityState: makeIdentityState({
-          suppliers: [
-            makeOnChainSupplier(SID_VIEWER, activeViewerAcct.address, "active"),
-            makeOnChainSupplier(SID_PUBLIC, authoritativeContractAddr, "suspended"),
-            makeOnChainSupplier(SID_TARGET, targetAcct.address, "active"),
-          ],
-        }),
-        plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAcct.address })],
-        orders: [
-          makeOrder({
-            planId: PLAN_A,
-            planHash: PLAN_HASH_A,
-            orderId: ORDER_ROOT,
-            assignments: [
-              {
-                stageId: STAGE_VIEWER,
-                supplierId: SID_PUBLIC,
-                supplierAccount: spoofedAssignmentAddr,
-              },
-              {
-                stageId: STAGE_TARGET,
-                supplierId: SID_TARGET,
-                supplierAccount: targetAcct.address,
-              },
-            ],
-          }),
-        ],
-      });
-
-      const router = createStoreApiRouter({
-        registry: isoRegistry,
-        chainReadClient,
-        stageViewDelegateChecker: async ({ contractAddress }) => {
-          delegateCalls.push(contractAddress);
-          return contractAddress.toLowerCase() === authoritativeContractAddr.toLowerCase();
-        },
-        now: FIXED_NOW,
-      });
-
-      const suspendedHeader = await signDisclosureHeader({
-        account: activeViewerAcct,
-        targetSid: SID_TARGET,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "profile",
-        nonce: b32("d101"),
-      });
-      const suspendedRes = await router.handle({
-        method: "GET",
-        pathname: `/store/suppliers/${SID_TARGET}`,
-        query: { planId: PLAN_A, orderId: ORDER_ROOT },
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: suspendedHeader },
-      });
-      expect(suspendedRes.status).toBe(200);
-      expect(decodeStoreSupplierResponse(suspendedRes.body).supplier.profile).toBeUndefined();
-      expect(delegateCalls).toEqual([]);
-
-      chainReadClient.setIdentityState(
-        makeIdentityState({
-          suppliers: [
-            makeOnChainSupplier(SID_VIEWER, activeViewerAcct.address, "active"),
-            makeOnChainSupplier(SID_PUBLIC, authoritativeContractAddr, "active"),
-            makeOnChainSupplier(SID_TARGET, targetAcct.address, "active"),
-          ],
-        }),
-      );
-      const activeHeader = await signDisclosureHeader({
-        account: activeViewerAcct,
-        targetSid: SID_TARGET,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "profile",
-        nonce: b32("d102"),
-      });
-      const activeRes = await router.handle({
-        method: "GET",
-        pathname: `/store/suppliers/${SID_TARGET}`,
-        query: { planId: PLAN_A, orderId: ORDER_ROOT },
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: activeHeader },
-      });
-      expect(activeRes.status).toBe(200);
-      expect(delegateCalls).toEqual([authoritativeContractAddr]);
-      expect(decodeStoreSupplierResponse(activeRes.body).supplier.profile?.displayName).toBe(
-        "Delegated Private Target",
-      );
-    });
-  });
-
-  it("uses each linked order's own blockNumber for KYB authorizedAtEvent and records the effective matched policyVersion", async () => {
-    const pubAAcct = privateKeyToAccount(generatePrivateKey());
-    const pubBAcct = privateKeyToAccount(generatePrivateKey());
-    const viewer = privateKeyToAccount(generatePrivateKey());
-    const upstreamSupplier = privateKeyToAccount(generatePrivateKey());
-    const regAcct = privateKeyToAccount(generatePrivateKey());
-    const registrarAddr = regAcct.address.toLowerCase() as Address;
-
-    await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
-      await registerSignedProfile(isoRegistry, {
-        account: upstreamSupplier,
-        sid: SID_UPSTREAM,
-        visibility: "private",
-        displayName: "Linked Upstream Private",
-      });
-      await registerSignedKyb(isoRegistry, {
-        registrar: regAcct,
-        sid: SID_UPSTREAM,
-        proofHash: b32("99"),
-      });
-      await registerSignedPolicy(isoRegistry, {
-        publisher: pubAAcct,
-        planId: PLAN_A,
-        planHash: PLAN_HASH_A,
-        version: 1,
-        rules: [{ viewerStageId: STAGE_TARGET_2, targetStageIds: [STAGE_TARGET] }],
-      });
-      await registerSignedPolicy(isoRegistry, {
-        publisher: pubBAcct,
-        planId: PLAN_B,
-        planHash: PLAN_HASH_B,
-        version: 3,
-        rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_UPSTREAM] }],
-      });
-
-      const linkUpToRoot = makeDockLink({
-        linkId: b32("f10"),
-        dkid: DKID_IN,
-        fromPlanId: PLAN_B,
-        fromOrderId: ORDER_UPSTREAM,
-        toPlanId: PLAN_A,
-        toOrderId: ORDER_ROOT,
-        blockNumber: "11",
-      });
-
-      const router = createStoreApiRouter({
-        registry: isoRegistry,
-        chainReadClient: makeChainReadStub({
-          identityState: makeIdentityState({
-            suppliers: [
-              makeOnChainSupplier(SID_VIEWER, viewer.address, "active"),
-              makeOnChainSupplier(SID_UPSTREAM, upstreamSupplier.address, "active"),
-            ],
-            registrars: { [registrarAddr]: false },
-            registrarHistory: {
-              [registrarAddr]: [
-                { blockNumber: "2", allowed: true },
-                { blockNumber: "9", allowed: false },
-              ],
-            },
-          }),
-          plans: [
-            makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAAcct.address }),
-            makeOnChainPlan({ planId: PLAN_B, planHash: PLAN_HASH_B, publisher: pubBAcct.address }),
-          ],
-          orders: [
-            makeOrder({
-              planId: PLAN_A,
-              planHash: PLAN_HASH_A,
-              orderId: ORDER_ROOT,
-              blockNumber: "12",
-              incoming: [linkUpToRoot],
-            }),
-            makeOrder({
-              planId: PLAN_B,
-              planHash: PLAN_HASH_B,
-              orderId: ORDER_UPSTREAM,
-              blockNumber: "5",
-              assignments: [
-                { stageId: STAGE_VIEWER, supplierId: SID_VIEWER, supplierAccount: viewer.address },
-                {
-                  stageId: STAGE_UPSTREAM,
-                  supplierId: SID_UPSTREAM,
-                  supplierAccount: upstreamSupplier.address,
-                },
-              ],
-              outgoing: [linkUpToRoot],
-            }),
-          ],
-        }),
-        now: FIXED_NOW,
-      });
-
-      const header = await signDisclosureHeader({
-        account: viewer,
-        planId: PLAN_A,
-        orderId: ORDER_ROOT,
-        scope: "proof_pack",
-        nonce: b32("d201"),
-      });
-      const res = await router.handle({
-        method: "GET",
-        pathname: `/store/compliance-proof-packs/${PLAN_A}/${ORDER_ROOT}`,
-        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: header },
-      });
-      expect(res.status).toBe(200);
-      const { proofPack } = decodeStoreComplianceProofPackResponse(res.body);
-      const upstream = proofPack.participants.find((p) => p.sid === SID_UPSTREAM);
-      expect(upstream?.profile?.displayName).toBe("Linked Upstream Private");
-      expect(upstream?.kybAttestations).toHaveLength(1);
-      expect(upstream?.kybAttestations[0]?.authorizedAtEvent).toBe(true);
-      expect(proofPack.disclosureReceipt?.policyVersion).toBe(3);
-    });
-  });
-
-  it("enforces fail-closed admin auth, HTTP body/Host guards, and StoreAdminClient round-trip across all 5 write endpoints", async () => {
+  it("enforces fail-closed admin auth, HTTP body/Host guards, and round-trips all 5 /admin/store/* write endpoints", async () => {
     const adminToken = "zhixu-store-admin-test-token-2026";
     const tokenHash = hashAdminToken(adminToken);
     const pubAcct = privateKeyToAccount(generatePrivateKey());
@@ -2178,13 +2121,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
 
     await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
       const chainReadClient = makeChainReadStub({
-        identityState: makeIdentityState({
-          suppliers: [makeOnChainSupplier(SID_TARGET, supAcct.address, "active")],
-          registrars: { [regAcct.address.toLowerCase()]: true },
-          registrarHistory: {
-            [regAcct.address.toLowerCase()]: [{ blockNumber: "1", allowed: true }],
-          },
-        }),
+        suppliers: [makeOnChainSupplier(SID_TARGET, supAcct.address, "active")],
         plans: [makeOnChainPlan({ planId: PLAN_A, planHash: PLAN_HASH_A, publisher: pubAcct.address })],
       });
 
@@ -2226,26 +2163,28 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         const addr = securedServer.address() as AddressInfo;
         const securedUrl = `http://127.0.0.1:${addr.port}`;
 
-        const badHostStatus = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
-          const req = httpRequest(
-            {
-              host: "127.0.0.1",
-              port: addr.port,
-              path: "/healthz",
-              method: "GET",
-              headers: { host: "bad host:invalid" },
-            },
-            (res) => {
-              let data = "";
-              res.on("data", (chunk) => {
-                data += String(chunk);
-              });
-              res.on("end", () => resolveReq({ status: res.statusCode ?? 0, body: data }));
-            },
-          );
-          req.on("error", rejectReq);
-          req.end();
-        });
+        const badHostStatus = await new Promise<{ status: number; body: string }>(
+          (resolveReq, rejectReq) => {
+            const req = httpRequest(
+              {
+                host: "127.0.0.1",
+                port: addr.port,
+                path: "/healthz",
+                method: "GET",
+                headers: { host: "bad host:invalid" },
+              },
+              (res) => {
+                let data = "";
+                res.on("data", (chunk) => {
+                  data += String(chunk);
+                });
+                res.on("end", () => resolveReq({ status: res.statusCode ?? 0, body: data }));
+              },
+            );
+            req.on("error", rejectReq);
+            req.end();
+          },
+        );
         expect(badHostStatus.status).toBe(400);
         expect(JSON.parse(badHostStatus.body)).toMatchObject({ error: "invalid_request_url" });
 
@@ -2271,15 +2210,15 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         expect(oversizedRes.status).toBe(413);
         expect(await oversizedRes.json()).toMatchObject({ error: "payload_too_large" });
 
-        const unauthClient = createStoreAdminClient({ baseUrl: securedUrl });
-        const wrongTokenClient = createStoreAdminClient({
-          baseUrl: securedUrl,
-          adminToken: "wrong-token",
-        });
-        const adminClient = createStoreAdminClient({
-          baseUrl: securedUrl,
-          adminToken,
-        });
+        const postAdmin = (path: string, body: unknown, token?: string) =>
+          fetch(`${securedUrl}${path}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...(token !== undefined ? { [ZHIXU_ADMIN_TOKEN_HEADER]: token } : {}),
+            },
+            body: JSON.stringify(body),
+          });
 
         const zhixuFields = {
           chainId: CHAIN_ID,
@@ -2297,54 +2236,56 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
         const zhixuSig = await pubAcct.signTypedData(buildZhixuRecordTypedData(zhixuFields));
         const forgedSig = await strangerAcct.signTypedData(buildZhixuRecordTypedData(zhixuFields));
 
-        await expect(
-          unauthClient.registerZhixuRecord({ ...zhixuFields, signature: zhixuSig }),
-        ).rejects.toMatchObject({
-          name: "StoreAdminError",
-          code: "unauthorized",
-          status: 401,
-          serverErrorCode: "admin_auth_required",
-        });
-        await expect(
-          wrongTokenClient.registerZhixuRecord({ ...zhixuFields, signature: zhixuSig }),
-        ).rejects.toMatchObject({
-          name: "StoreAdminError",
-          code: "forbidden",
-          status: 403,
-          serverErrorCode: "admin_auth_forbidden",
-        });
-        await expect(
-          adminClient.registerZhixuRecord({ ...zhixuFields, signature: forgedSig }),
-        ).rejects.toMatchObject({
-          name: "StoreAdminError",
-          code: "validation",
-          status: 400,
-          serverErrorCode: "registry_signature_invalid",
-        });
-        await expect(
-          adminClient.registerZhixuRecord({ ...zhixuFields, version: 0, signature: zhixuSig }),
-        ).rejects.toMatchObject({
-          name: "StoreAdminError",
-          code: "validation",
-          status: 400,
-          serverErrorCode: "registry_input_invalid",
-        });
-
-        const createdZhixu = await adminClient.registerZhixuRecord({
+        const unauthRes = await postAdmin("/admin/store/zhixu-records", {
           ...zhixuFields,
           signature: zhixuSig,
         });
-        expect(createdZhixu.displayName).toBe("Admin Registered Plan");
+        expect(unauthRes.status).toBe(401);
+        expect(await unauthRes.json()).toMatchObject({ error: "admin_auth_required" });
 
-        const conflictErr = await adminClient
-          .registerZhixuRecord({ ...zhixuFields, signature: zhixuSig })
-          .catch((error: unknown) => error);
-        expect(conflictErr).toBeInstanceOf(StoreAdminError);
-        expect(conflictErr).toMatchObject({
-          code: "conflict",
-          status: 409,
-          serverErrorCode: "registry_entry_conflict",
-          conflictKey: {
+        const wrongTokenRes = await postAdmin(
+          "/admin/store/zhixu-records",
+          { ...zhixuFields, signature: zhixuSig },
+          "wrong-token",
+        );
+        expect(wrongTokenRes.status).toBe(403);
+        expect(await wrongTokenRes.json()).toMatchObject({ error: "admin_auth_forbidden" });
+
+        const forgedRes = await postAdmin(
+          "/admin/store/zhixu-records",
+          { ...zhixuFields, signature: forgedSig },
+          adminToken,
+        );
+        expect(forgedRes.status).toBe(400);
+        expect(await forgedRes.json()).toMatchObject({ error: "registry_signature_invalid" });
+
+        const invalidVersionRes = await postAdmin(
+          "/admin/store/zhixu-records",
+          { ...zhixuFields, version: 0, signature: zhixuSig },
+          adminToken,
+        );
+        expect(invalidVersionRes.status).toBe(400);
+        expect(await invalidVersionRes.json()).toMatchObject({ error: "registry_input_invalid" });
+
+        const createdZhixuRes = await postAdmin(
+          "/admin/store/zhixu-records",
+          { ...zhixuFields, signature: zhixuSig },
+          adminToken,
+        );
+        expect(createdZhixuRes.status).toBe(201);
+        expect(
+          decodeStoreAdminZhixuRecordResponse(await createdZhixuRes.json()).record.displayName,
+        ).toBe("Admin Registered Plan");
+
+        const conflictRes = await postAdmin(
+          "/admin/store/zhixu-records",
+          { ...zhixuFields, signature: zhixuSig },
+          adminToken,
+        );
+        expect(conflictRes.status).toBe(409);
+        expect(await conflictRes.json()).toMatchObject({
+          error: "registry_entry_conflict",
+          key: {
             chainId: CHAIN_ID,
             planId: PLAN_A,
             planHash: PLAN_HASH_A,
@@ -2366,25 +2307,37 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
           proofHash: b32("91"),
           attesterAccount: regAcct.address,
         };
-        const createdKyz = await adminClient.registerZhixuAttestation({
-          ...kyzFields,
-          signature: await regAcct.signTypedData(buildZhixuAttestationRecordTypedData(kyzFields)),
-        });
-        expect(createdKyz.attesterName).toBe("Admin KYZ Registrar");
+        const createdKyzRes = await postAdmin(
+          "/admin/store/zhixu-attestations",
+          {
+            ...kyzFields,
+            signature: await regAcct.signTypedData(buildZhixuAttestationRecordTypedData(kyzFields)),
+          },
+          adminToken,
+        );
+        expect(createdKyzRes.status).toBe(201);
+        expect(
+          decodeStoreAdminZhixuAttestationRecordResponse(await createdKyzRes.json()).record
+            .attesterName,
+        ).toBe("Admin KYZ Registrar");
 
-        const policyFields = {
-          chainId: CHAIN_ID,
+        const policyBody = await buildSignedPolicyBody({
+          publisher: pubAcct,
           planId: PLAN_A,
           planHash: PLAN_HASH_A,
           version: 1,
           rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
-          registeredBy: pubAcct.address,
-        };
-        const createdPolicy = await adminClient.registerVisibilityPolicy({
-          ...policyFields,
-          signature: await pubAcct.signTypedData(buildVisibilityPolicyRecordTypedData(policyFields)),
         });
-        expect(createdPolicy.version).toBe(1);
+        const createdPolicyRes = await postAdmin(
+          "/admin/store/visibility-policies",
+          policyBody,
+          adminToken,
+        );
+        expect(createdPolicyRes.status).toBe(201);
+        expect(
+          decodeStoreAdminVisibilityPolicyRecordResponse(await createdPolicyRes.json()).record
+            .version,
+        ).toBe(1);
 
         const profileFields = {
           chainId: CHAIN_ID,
@@ -2398,11 +2351,21 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
           visibility: "public" as const,
           registeredBy: supAcct.address,
         };
-        const createdProfile = await adminClient.registerSupplierProfile({
-          ...profileFields,
-          signature: await supAcct.signTypedData(buildSupplierProfileRecordTypedData(profileFields)),
-        });
-        expect(createdProfile.displayName).toBe("Admin Public Supplier");
+        const createdProfileRes = await postAdmin(
+          "/admin/store/supplier-profiles",
+          {
+            ...profileFields,
+            signature: await supAcct.signTypedData(
+              buildSupplierProfileRecordTypedData(profileFields),
+            ),
+          },
+          adminToken,
+        );
+        expect(createdProfileRes.status).toBe(201);
+        expect(
+          decodeStoreAdminSupplierProfileRecordResponse(await createdProfileRes.json()).record
+            .displayName,
+        ).toBe("Admin Public Supplier");
 
         const kybFields = {
           chainId: CHAIN_ID,
@@ -2415,21 +2378,33 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
           proofHash: b32("95"),
           registrarAccount: regAcct.address,
         };
-        const createdKyb = await adminClient.registerSupplierKybAttestation({
-          ...kybFields,
-          signature: await regAcct.signTypedData(
-            buildSupplierKybAttestationRecordTypedData(kybFields),
-          ),
-        });
-        expect(createdKyb.level).toBe("tier-2");
+        const createdKybRes = await postAdmin(
+          "/admin/store/supplier-kyb-attestations",
+          {
+            ...kybFields,
+            signature: await regAcct.signTypedData(
+              buildSupplierKybAttestationRecordTypedData(kybFields),
+            ),
+          },
+          adminToken,
+        );
+        expect(createdKybRes.status).toBe(201);
+        expect(
+          decodeStoreAdminSupplierKybAttestationRecordResponse(await createdKybRes.json()).record
+            .level,
+        ).toBe("tier-2");
 
-        const readClient = createStoreReadClient({ baseUrl: securedUrl });
-        const planRead = await readClient.getPlan(PLAN_A);
-        expect(planRead?.descriptor?.displayName).toBe("Admin Registered Plan");
-        expect(planRead?.attestations).toHaveLength(1);
-        const supplierRead = await readClient.getSupplier(SID_TARGET);
-        expect(supplierRead?.profile?.displayName).toBe("Admin Public Supplier");
-        expect(supplierRead?.kybAttestations).toHaveLength(1);
+        const planReadRes = await fetch(`${securedUrl}/store/plans/${PLAN_A}`);
+        expect(planReadRes.status).toBe(200);
+        const decodedPlan = decodeStorePlanResponse(await planReadRes.json());
+        expect(decodedPlan.plan.descriptor?.displayName).toBe("Admin Registered Plan");
+        expect(decodedPlan.plan.attestations).toHaveLength(1);
+
+        const supplierReadRes = await fetch(`${securedUrl}/store/suppliers/${SID_TARGET}`);
+        expect(supplierReadRes.status).toBe(200);
+        const decodedSupplier = decodeStoreSupplierResponse(await supplierReadRes.json());
+        expect(decodedSupplier.supplier.profile?.displayName).toBe("Admin Public Supplier");
+        expect(decodedSupplier.supplier.kybAttestations).toHaveLength(1);
       } finally {
         await new Promise<void>((resolveClose) => {
           securedServer.close(() => resolveClose());
@@ -2455,9 +2430,7 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
     expect(await missingCtRes.json()).toMatchObject({ error: "unsupported_media_type" });
 
     await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
-      const chainReadClient = makeChainReadStub({
-        identityState: makeIdentityState({ suppliers: [] }),
-      });
+      const chainReadClient = makeChainReadStub({});
 
       await expect(
         startStoreApiServer({
@@ -2510,7 +2483,11 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
     });
   });
 
-  it("bounds runAnchorKeeperCli polling results to O(1) and removes SIGINT/SIGTERM listeners on exit", async () => {
+  it("persists anchorer via runAnchorKeeperCli, bounds polling results to O(1), and removes SIGINT/SIGTERM listeners on exit", async () => {
+    const keeperPrivateKey = `0x${"22".repeat(32)}` as Hex;
+    const expectedAnchorer = privateKeyToAccount(keeperPrivateKey).address.toLowerCase() as Address;
+    const auditorAcct = privateKeyToAccount(generatePrivateKey());
+
     const rpcServer = createServer((req, res) => {
       let raw = "";
       req.on("data", (chunk) => {
@@ -2530,14 +2507,52 @@ describe("zhixu-store-service Postgres security, policy, anchor, and compliance 
       const baseEnv = {
         ZHIXU_REGISTRY_DATABASE_URL: testDatabaseUrl,
         UVP_RPC_URL: `http://127.0.0.1:${rpcAddr.port}`,
-        UVP_COMPLIANCE_ANCHOR_ADDRESS: REGISTRY_ADDR,
-        ZHIXU_ANCHORER_PRIVATE_KEY: `0x${"22".repeat(32)}`,
+        UVP_COMPLIANCE_ANCHOR_ADDRESS: ANCHOR_ADDR,
+        ZHIXU_ANCHORER_PRIVATE_KEY: keeperPrivateKey,
         UVP_CHAIN_ID: String(CHAIN_ID),
       };
 
       await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
+        await recordSignedDisclosureReceipt(isoRegistry, {
+          viewerAccount: auditorAcct,
+          viewerSid: SID_VIEWER,
+          targetSid: SID_TARGET,
+          planId: PLAN_A,
+          orderId: ORDER_ROOT,
+          purpose: "keeper_cli_anchor",
+          nonce: b32("e1"),
+          disclosedHash: b32("aa"),
+          salt: b32("bb"),
+        });
+
         const beforeSigint = process.listenerCount("SIGINT");
         const beforeSigterm = process.listenerCount("SIGTERM");
+
+        const anchoredOnceResults = await runAnchorKeeperCli({
+          env: baseEnv,
+          argv: ["--once"],
+          logger: noopLogger,
+          store: isoRegistry,
+          anchorClient: {
+            chainId: CHAIN_ID,
+            anchorerAddress: expectedAnchorer,
+            findAnchoredRootOnChain: async () => undefined,
+            anchorRootOnChain: async () => b32("deadbeef"),
+          },
+        });
+        expect(anchoredOnceResults).toHaveLength(2);
+        expect(anchoredOnceResults[0]).toMatchObject({
+          anchoredCount: 1,
+          anchorer: expectedAnchorer,
+          anchorTxHash: b32("deadbeef"),
+        });
+        expect(anchoredOnceResults[1]).toEqual({ anchoredCount: 0 });
+        const persisted = await isoRegistry.listDisclosureReceiptsByTarget({
+          chainId: CHAIN_ID,
+          targetSid: SID_TARGET,
+        });
+        expect(persisted[0]?.anchorer).toBe(expectedAnchorer);
+        expect(persisted[0]?.anchorTxHash).toBe(b32("deadbeef"));
 
         const onceResults = await runAnchorKeeperCli({
           env: baseEnv,

@@ -1,19 +1,22 @@
-// Typed browser-safe HTTP client for @zhixu-store/service `/store/*` read
+// Typed browser-safe HTTP client for @zhixu-store/service `/store/*`
 // endpoints: supplier profiles/KYB, plan catalog descriptors/KYZ attestations,
-// compliance proof packs, and disclosure receipts. Store wire DTOs and runtime
-// decoders are single-sourced in @zhixu-store/contract; pure on-chain field
-// types are imported unidirectionally from @uvp-eth/chain-read-contract.
+// visibility policies (read + signed mirror write), and disclosure receipts.
+// Store wire DTOs and runtime decoders are single-sourced in
+// @zhixu-store/contract; pure on-chain field types are imported unidirectionally
+// from @uvp-eth/chain-read-contract.
 
 import {
   UVP_DISCLOSURE_REQUEST_HEADER,
-  decodeStoreComplianceProofPackResponse,
+  decodeStoreAdminVisibilityPolicyRecordResponse,
   decodeStoreDisclosureReceiptsResponse,
   decodeStorePlanResponse,
   decodeStorePlansResponse,
   decodeStoreSupplierResponse,
   decodeStoreSuppliersResponse,
+  decodeStoreVisibilityPolicyResponse,
   encodeDisclosureRequestHeader,
-  type StoreComplianceProofPack,
+  type SignedVisibilityPolicyRecordWireInput,
+  type StoreAdminVisibilityPolicyRecord,
   type StoreDisclosureReceipt,
   type StoreDisclosureRequestToken,
   type StorePlanCatalogEntry,
@@ -26,13 +29,16 @@ import {
   createStoreHttpTransport,
   formatBlockParam,
   parseCsvFilter,
+  parseErrorBody,
+  readBody,
+  serverErrorCodeFromRecord,
+  validateHttpBaseUrl,
+  validatePositiveTimeoutMs,
   withQuery,
   type StoreReadErrorCode,
   type StoreReadErrorOptions,
-  type StoreReadFetcher,
   type StoreReadFreshnessOptions,
   type StoreReadHttpResponse,
-  type StoreReadRequestInit,
 } from "../shared/http-read.js";
 
 export {
@@ -43,13 +49,15 @@ export {
 } from "@zhixu-store/contract";
 
 export type {
+  SignedVisibilityPolicyRecordWireInput,
+  StoreAdminVisibilityPolicyRecord,
   StoreComplianceProofDocumentFingerprint,
   StoreComplianceProofMilestone,
   StoreComplianceProofOrder,
   StoreComplianceProofPack,
-  StoreComplianceProofPackResponse,
   StoreComplianceProofParticipant,
   StoreComplianceProofParticipantRole,
+  StoreComplianceProofPlan,
   StoreDisclosureReceipt,
   StoreDisclosureReceiptsResponse,
   StoreDisclosureRequestToken,
@@ -63,6 +71,7 @@ export type {
   StoreSupplierProjection,
   StoreSupplierResponse,
   StoreSuppliersResponse,
+  StoreVisibilityPolicyResponse,
   StoreZhixuAttestation,
   StoreZhixuDescriptor,
 } from "@zhixu-store/contract";
@@ -82,11 +91,21 @@ export { StoreReadError };
 export type {
   StoreReadErrorCode,
   StoreReadErrorOptions,
-  StoreReadFetcher,
   StoreReadFreshnessOptions,
   StoreReadHttpResponse,
-  StoreReadRequestInit,
 };
+
+export interface StoreReadRequestInit {
+  readonly method: "GET" | "POST";
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string;
+  readonly signal: AbortSignal;
+}
+
+export type StoreReadFetcher = (
+  url: string,
+  init: StoreReadRequestInit,
+) => Promise<StoreReadHttpResponse>;
 
 export interface CreateStoreReadClientOptions {
   readonly baseUrl: string;
@@ -99,6 +118,7 @@ export interface StoreSuppliersQuery extends StoreReadFreshnessOptions {
   readonly region?: string;
   readonly category?: string;
   readonly capability?: string;
+  readonly registrars?: readonly string[];
   readonly activeOnly?: boolean;
   readonly planId?: string;
   readonly orderId?: string;
@@ -106,6 +126,7 @@ export interface StoreSuppliersQuery extends StoreReadFreshnessOptions {
 }
 
 export interface StoreSupplierReadOptions extends StoreReadFreshnessOptions {
+  readonly registrars?: readonly string[];
   readonly planId?: string;
   readonly orderId?: string;
   readonly disclosureRequest?: StoreDisclosureRequestToken | string;
@@ -132,11 +153,6 @@ export interface StorePlanReadOptions extends StoreReadFreshnessOptions {
   readonly asOf?: string;
 }
 
-export interface StoreComplianceProofPackOptions extends StoreReadFreshnessOptions {
-  readonly maxDepth?: number;
-  readonly disclosureRequest?: StoreDisclosureRequestToken | string;
-}
-
 export interface StoreReadClient {
   listSuppliers(query?: StoreSuppliersQuery): Promise<readonly StoreSupplierProjection[]>;
   listSuppliersWithReceipt(query?: StoreSuppliersQuery): Promise<StoreSuppliersResponse>;
@@ -157,21 +173,130 @@ export interface StoreReadClient {
     planId: string,
     options?: StorePlanReadOptions,
   ): Promise<StorePlanCatalogEntry | undefined>;
-  getComplianceProofPack(
+  getVisibilityPolicy(
     planId: string,
-    orderId: string,
-    options?: StoreComplianceProofPackOptions,
-  ): Promise<StoreComplianceProofPack | undefined>;
+    options?: StoreReadFreshnessOptions,
+  ): Promise<StoreAdminVisibilityPolicyRecord | undefined>;
+  mirrorVisibilityPolicy(
+    input: SignedVisibilityPolicyRecordWireInput,
+  ): Promise<StoreAdminVisibilityPolicyRecord>;
 }
+
+const defaultStoreReadFetcher: StoreReadFetcher = (url, init) =>
+  fetch(url, {
+    method: init.method,
+    headers: init.headers,
+    signal: init.signal,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+  });
 
 export function createStoreReadClient(
   options: CreateStoreReadClientOptions,
 ): StoreReadClient {
+  const fetcher: StoreReadFetcher = options.fetcher ?? defaultStoreReadFetcher;
   const transport = createStoreHttpTransport({
     baseUrl: options.baseUrl,
-    ...(options.fetcher !== undefined ? { fetcher: options.fetcher } : {}),
+    fetcher,
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
   });
+  const baseUrl = validateHttpBaseUrl(options.baseUrl);
+  const timeoutMs = validatePositiveTimeoutMs(options.timeoutMs);
+
+  async function postJson(pathname: string, payload: unknown): Promise<unknown> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const timeoutError = (cause?: unknown): StoreReadError =>
+      new StoreReadError(
+        "timeout",
+        `store read timed out after ${timeoutMs}ms (request or response body): POST ${pathname}`,
+        cause === undefined ? { retryable: true } : { retryable: true, cause },
+      );
+
+    try {
+      let response: StoreReadHttpResponse;
+      try {
+        response = await fetcher(`${baseUrl}${pathname}`, {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (timedOut) {
+          throw timeoutError(error);
+        }
+        throw new StoreReadError("transport", `store read transport failed: POST ${pathname}`, {
+          retryable: true,
+          cause: error,
+        });
+      }
+
+      let text: string;
+      try {
+        text = await readBody(response, controller.signal);
+      } catch (error) {
+        if (timedOut) {
+          throw timeoutError(error);
+        }
+        throw new StoreReadError(
+          "transport",
+          `store read response body could not be read: POST ${pathname}`,
+          { retryable: true, cause: error },
+        );
+      }
+      if (timedOut) {
+        throw timeoutError();
+      }
+
+      if (!response.ok) {
+        const parsedError = parseErrorBody(text);
+        const serverErrorCode = serverErrorCodeFromRecord(parsedError);
+
+        if (response.status === 404) {
+          throw new StoreReadError(
+            "not_found",
+            `store read resource was not found: POST ${pathname}`,
+            {
+              status: 404,
+              retryable: false,
+              ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
+            },
+          );
+        }
+
+        throw new StoreReadError(
+          "http",
+          `store read failed with HTTP ${response.status}` +
+            `${serverErrorCode === undefined ? "" : ` (${serverErrorCode})`}: POST ${pathname}`,
+          {
+            status: response.status,
+            retryable: response.status >= 500,
+            ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
+          },
+        );
+      }
+
+      try {
+        return JSON.parse(text) as unknown;
+      } catch (error) {
+        throw new StoreReadError(
+          "invalid_response",
+          `store read returned invalid JSON: POST ${pathname}`,
+          { retryable: false, cause: error },
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   return {
     async listSuppliers(query) {
@@ -182,11 +307,13 @@ export function createStoreReadClient(
       if (sids.kind === "empty") {
         return { suppliers: [] };
       }
+      const registrars = parseCsvFilter(query?.registrars);
       const pathname = withQuery("/store/suppliers", [
         ["sids", sids.value],
         ["region", query?.region],
         ["category", query?.category],
         ["capability", query?.capability],
+        ["registrars", registrars.value],
         ["activeOnly", query?.activeOnly === undefined ? undefined : String(query.activeOnly)],
         ["planId", query?.planId],
         ["orderId", query?.orderId],
@@ -196,13 +323,24 @@ export function createStoreReadClient(
         pathname,
         disclosureRequestHeaders(query?.disclosureRequest),
       );
-      return transport.parseWire("suppliers", () => decodeStoreSuppliersResponse(body));
+      const response = transport.parseWire("suppliers", () => decodeStoreSuppliersResponse(body));
+      return registrars.kind === "empty"
+        ? {
+            ...response,
+            suppliers: response.suppliers.map((supplier) => ({
+              ...supplier,
+              kybAttestations: [],
+            })),
+          }
+        : response;
     },
     async getSupplier(sid, options) {
       return (await this.getSupplierWithReceipt(sid, options))?.supplier;
     },
     async getSupplierWithReceipt(sid, options) {
+      const registrars = parseCsvFilter(options?.registrars);
       const pathname = withQuery(`/store/suppliers/${encodeURIComponent(sid)}`, [
+        ["registrars", registrars.value],
         ["planId", options?.planId],
         ["orderId", options?.orderId],
         ["minBlock", formatBlockParam(options?.minBlock)],
@@ -211,9 +349,16 @@ export function createStoreReadClient(
         pathname,
         disclosureRequestHeaders(options?.disclosureRequest),
       );
-      return body === undefined
-        ? undefined
-        : transport.parseWire("supplier", () => decodeStoreSupplierResponse(body));
+      if (body === undefined) {
+        return undefined;
+      }
+      const response = transport.parseWire("supplier", () => decodeStoreSupplierResponse(body));
+      return registrars.kind === "empty"
+        ? {
+            ...response,
+            supplier: { ...response.supplier, kybAttestations: [] },
+          }
+        : response;
     },
     async listDisclosureReceipts(sid, options) {
       const pathname = withQuery(
@@ -276,24 +421,25 @@ export function createStoreReadClient(
       const plan = transport.parseWire("plan", () => decodeStorePlanResponse(body).plan);
       return attesters.kind === "empty" ? { ...plan, attestations: [] } : plan;
     },
-    async getComplianceProofPack(planId, orderId, options) {
+    async getVisibilityPolicy(planId, options) {
       const pathname = withQuery(
-        `/store/compliance-proof-packs/${encodeURIComponent(planId)}/${encodeURIComponent(orderId)}`,
-        [
-          ["maxDepth", options?.maxDepth === undefined ? undefined : String(options.maxDepth)],
-          ["minBlock", formatBlockParam(options?.minBlock)],
-        ],
+        `/store/plans/${encodeURIComponent(planId)}/visibility-policy`,
+        [["minBlock", formatBlockParam(options?.minBlock)]],
       );
-      const body = await transport.requestOptional(
-        pathname,
-        disclosureRequestHeaders(options?.disclosureRequest),
-      );
+      const body = await transport.requestOptional(pathname);
       return body === undefined
         ? undefined
         : transport.parseWire(
-            "compliance-proof-pack",
-            () => decodeStoreComplianceProofPackResponse(body).proofPack,
+            "visibility-policy",
+            () => decodeStoreVisibilityPolicyResponse(body).policy,
           );
+    },
+    async mirrorVisibilityPolicy(input) {
+      const body = await postJson("/store/visibility-policies", input);
+      return transport.parseWire(
+        "visibility-policy",
+        () => decodeStoreAdminVisibilityPolicyRecordResponse(body).record,
+      );
     },
   };
 }
@@ -327,6 +473,7 @@ export function createMissingStoreReadClient(): StoreReadClient {
     listDisclosureReceipts: unavailable,
     listPlans: unavailable,
     getPlan: unavailable,
-    getComplianceProofPack: unavailable,
+    getVisibilityPolicy: unavailable,
+    mirrorVisibilityPolicy: unavailable,
   };
 }

@@ -1,35 +1,44 @@
 // Unit tests for @zhixu-store/service pure DB-free helpers: fail-closed env
-// config validation and ChainIdentityState per-block BigInt authorization.
+// config validation, admin token auth, narrow revocation batching, and
+// anchorer fail-fast validation.
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
-import type { ChainIdentityState } from "@uvp-eth/chain-read-contract";
+import {
+  ChainReadError,
+  type ChainComplianceCommitmentsQuery,
+  type ChainComplianceRevocationsQuery,
+  type ChainReadClient,
+} from "@uvp-eth/uvp-client/chain-read";
 import { ConfigError, type Address, type Hex } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@zhixu-store/contract";
-import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import {
   DEFAULT_STORE_SERVICE_PORT,
+  MAX_QUERY_LIST_ITEMS,
+  attestationRevocationKey,
   authorizeAdminRequest,
   createViemDisclosureAnchorClient,
   hashAdminToken,
-  historicalSupplierRegistrarAccounts,
   isLoopbackHost,
-  isSupplierRegistrarAuthorized,
-  isSupplierRegistrarAuthorizedAtBlock,
   loadAnchorKeeperConfig,
   loadStoreServiceConfigFromEnv,
+  lookupAttestationRevocations,
+  lookupDisclosureCommitments,
+  parseOptionalAddressListQuery,
+  parseOptionalBytes32ListQuery,
+  runDisclosureAnchorBatch,
 } from "../src/index.js";
 
-const CHAIN_ID = 31337;
 const REGISTRY_ADDR = "0x0000000000000000000000000000000000000101" as Address;
-const SM_ADDR = "0x0000000000000000000000000000000000000103" as Address;
-const OWNER = "0x0000000000000000000000000000000000000201" as Address;
-const OWNER_2 = "0x0000000000000000000000000000000000000209" as Address;
-const SM_OWNER = "0x0000000000000000000000000000000000000999" as Address;
-const SID_TARGET = `0x${"22".padStart(64, "0")}` as Hex;
+const ANCHOR_ADDR = "0x0000000000000000000000000000000000000105" as Address;
+const REVOKER_A = "0x0000000000000000000000000000000000000201" as Address;
+const REVOKER_B = "0x0000000000000000000000000000000000000202" as Address;
 
-describe("store service config and ChainIdentityState helpers", () => {
+const b32 = (n: number): Hex => `0x${n.toString(16).padStart(64, "0")}`;
+const addr = (n: number): Address => `0x${n.toString(16).padStart(40, "0")}`;
+
+describe("store service config, auth, and narrow chain lookup helpers", () => {
   it("validates env fail-closed and enforces HTTPS outside local for non-loopback hosts", () => {
     expect(() =>
       loadStoreServiceConfigFromEnv({
@@ -231,68 +240,216 @@ describe("store service config and ChainIdentityState helpers", () => {
     }
   });
 
-  it("compares decimal block numbers with BigInt and isolates registry owners from non-registry contracts", () => {
-    const registrar = privateKeyToAccount(generatePrivateKey()).address.toLowerCase() as Address;
-    const targetAcct = privateKeyToAccount(generatePrivateKey()).address.toLowerCase() as Address;
-    const regProv = {
-      chainId: CHAIN_ID,
-      contractAddress: REGISTRY_ADDR,
-      blockNumber: "3",
-      transactionIndex: 0,
-      transactionHash: `0x${"3ec".padStart(64, "0")}` as Hex,
-      logIndex: 0,
-    };
-    const state: ChainIdentityState = {
-      chainId: CHAIN_ID,
-      eventCount: 6,
-      suppliers: [
-        {
-          chainId: CHAIN_ID,
-          registryAddress: REGISTRY_ADDR,
-          sid: SID_TARGET,
-          account: targetAcct,
-          onChainStatus: "active",
-          registeredAt: regProv,
-          updatedAt: regProv,
+  it("skips empty revocation queries, chunks > 100 targets into <= 100 batches for both revokers and uids, and enforces 100-item GET CSV query caps", async () => {
+    expect(MAX_QUERY_LIST_ITEMS).toBe(100);
+
+    const ok100Addrs = Array.from({ length: 100 }, (_, i) => addr(i + 1)).join(",");
+    const over101Addrs = Array.from({ length: 101 }, (_, i) => addr(i + 1)).join(",");
+    expect(parseOptionalAddressListQuery(ok100Addrs, "registrars")).toMatchObject({ ok: true });
+    expect(parseOptionalAddressListQuery(over101Addrs, "registrars")).toMatchObject({
+      ok: false,
+      response: { status: 400, body: { error: "invalid_query" } },
+    });
+
+    const ok100B32 = Array.from({ length: 100 }, (_, i) => b32(i + 1)).join(",");
+    const over101B32 = Array.from({ length: 101 }, (_, i) => b32(i + 1)).join(",");
+    expect(parseOptionalBytes32ListQuery(ok100B32, "sids")).toMatchObject({ ok: true });
+    expect(parseOptionalBytes32ListQuery(over101B32, "sids")).toMatchObject({
+      ok: false,
+      response: { status: 400, body: { error: "invalid_query" } },
+    });
+
+    const queries: ChainComplianceRevocationsQuery[] = [];
+    const targetRevoker = addr(103);
+    const targetRevokedUid = b32(103);
+    const stubClient = {
+      async listComplianceRevocations(query: ChainComplianceRevocationsQuery) {
+        queries.push(query);
+        const matched =
+          (query.revokers ?? []).includes(targetRevoker) &&
+          (query.uids ?? []).includes(targetRevokedUid);
+        return {
+          revocations: matched
+            ? [
+                {
+                  anchorAddress: ANCHOR_ADDR,
+                  revoker: targetRevoker,
+                  uid: targetRevokedUid,
+                  revokedAt: 1_760_000_099,
+                },
+              ]
+            : [],
+        };
+      },
+    } as unknown as ChainReadClient;
+
+    const emptyResult = await lookupAttestationRevocations(stubClient, []);
+    expect(emptyResult.revokedAtByKey.size).toBe(0);
+    expect(queries).toHaveLength(0);
+
+    const targets = Array.from({ length: 105 }, (_, i) => ({
+      revoker: addr(i + 1),
+      uid: b32(i + 1),
+    }));
+    targets.push({ revoker: addr(1), uid: b32(1) });
+
+    const batched = await lookupAttestationRevocations(stubClient, targets, { minBlock: 12n });
+    expect(queries).toHaveLength(2);
+    expect(queries[0]?.revokers?.length).toBe(100);
+    expect(queries[0]?.uids?.length).toBe(100);
+    expect(queries[1]?.revokers?.length).toBe(5);
+    expect(queries[1]?.uids?.length).toBe(5);
+    expect(queries[0]?.minBlock).toBe(12n);
+    expect(queries[1]?.minBlock).toBe(12n);
+    expect(
+      batched.revokedAtByKey.get(attestationRevocationKey(targetRevoker, targetRevokedUid)),
+    ).toBe(1_760_000_099);
+    expect(batched.revokedAtByKey.get(attestationRevocationKey(addr(1), b32(1)))).toBeUndefined();
+  });
+
+  it("follows nextCursor across multiple pages in lookupAttestationRevocations without dropping revocations and fails closed on cursor loops or page cap overflow", async () => {
+    const page1Uid = b32(1);
+    const page2Uid = b32(2);
+    const page3Uid = b32(3);
+    const seenCursors: Array<string | undefined> = [];
+
+    const paginatedClient = {
+      async listComplianceRevocations(query: ChainComplianceRevocationsQuery) {
+        seenCursors.push(query.cursor);
+        if (query.cursor === undefined) {
+          return {
+            revocations: [
+              { anchorAddress: ANCHOR_ADDR, revoker: REVOKER_A, uid: page1Uid, revokedAt: 1001 },
+            ],
+            nextCursor: "cur-page-2",
+          };
+        }
+        if (query.cursor === "cur-page-2") {
+          return {
+            revocations: [
+              { anchorAddress: ANCHOR_ADDR, revoker: REVOKER_A, uid: page2Uid, revokedAt: 1002 },
+            ],
+            nextCursor: "cur-page-3",
+          };
+        }
+        if (query.cursor === "cur-page-3") {
+          return {
+            revocations: [
+              { anchorAddress: ANCHOR_ADDR, revoker: REVOKER_B, uid: page3Uid, revokedAt: 1003 },
+            ],
+          };
+        }
+        throw new Error(`unexpected cursor: ${query.cursor}`);
+      },
+    } as unknown as ChainReadClient;
+
+    const result = await lookupAttestationRevocations(paginatedClient, [
+      { revoker: REVOKER_A, uid: page1Uid },
+      { revoker: REVOKER_A, uid: page2Uid },
+      { revoker: REVOKER_B, uid: page3Uid },
+    ]);
+    expect(seenCursors).toEqual([undefined, "cur-page-2", "cur-page-3"]);
+    expect(result.revokedAtByKey.get(attestationRevocationKey(REVOKER_A, page1Uid))).toBe(1001);
+    expect(result.revokedAtByKey.get(attestationRevocationKey(REVOKER_A, page2Uid))).toBe(1002);
+    expect(result.revokedAtByKey.get(attestationRevocationKey(REVOKER_B, page3Uid))).toBe(1003);
+
+    const loopingClient = {
+      async listComplianceRevocations() {
+        return { revocations: [], nextCursor: "same-cursor" };
+      },
+    } as unknown as ChainReadClient;
+    await expect(
+      lookupAttestationRevocations(loopingClient, [{ revoker: REVOKER_A, uid: page1Uid }]),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ChainReadError &&
+        err.code === "invalid_response" &&
+        /repeated nextCursor/i.test(err.message),
+    );
+
+    let counter = 0;
+    const endlessClient = {
+      async listComplianceRevocations() {
+        counter += 1;
+        return { revocations: [], nextCursor: `cur-${counter}` };
+      },
+    } as unknown as ChainReadClient;
+    await expect(
+      lookupAttestationRevocations(
+        endlessClient,
+        [{ revoker: REVOKER_A, uid: page1Uid }],
+        { maxPages: 3 },
+      ),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ChainReadError &&
+        err.code === "invalid_response" &&
+        /exceeded 3 pages/i.test(err.message),
+    );
+  });
+
+  it("chunks lookupDisclosureCommitments hashes into <= 100 batches and skips empty hash lists", async () => {
+    const queries: ChainComplianceCommitmentsQuery[] = [];
+    const matchedHash = b32(104);
+    const stubClient = {
+      async listComplianceCommitments(query: ChainComplianceCommitmentsQuery) {
+        queries.push(query);
+        const found = query.hashes.includes(matchedHash);
+        return {
+          commitments: found
+            ? [
+                {
+                  anchorAddress: ANCHOR_ADDR,
+                  committer: REVOKER_A,
+                  blindedReceiptHash: matchedHash,
+                  committedAt: 1_760_000_000,
+                  transactionHash: b32(999),
+                  blockNumber: "25",
+                },
+              ]
+            : [],
+        };
+      },
+    } as unknown as ChainReadClient;
+
+    const emptyRes = await lookupDisclosureCommitments(stubClient, REVOKER_A, []);
+    expect(emptyRes.commitmentByHash.size).toBe(0);
+    expect(queries).toHaveLength(0);
+
+    const hashes = Array.from({ length: 105 }, (_, i) => b32(i + 1));
+    hashes.push(b32(1));
+    const res = await lookupDisclosureCommitments(stubClient, REVOKER_A, hashes, { minBlock: 9n });
+    expect(queries).toHaveLength(2);
+    expect(queries[0]?.hashes.length).toBe(100);
+    expect(queries[1]?.hashes.length).toBe(5);
+    expect(queries[0]?.minBlock).toBe(9n);
+    expect(res.commitmentByHash.get(matchedHash)?.transactionHash).toBe(b32(999));
+  });
+
+  it("rejects zero-address anchorer before reading unanchored receipts or anchoring on-chain", async () => {
+    let storeTouched = false;
+    let chainTouched = false;
+    await expect(
+      runDisclosureAnchorBatch({
+        chainId: 31337,
+        anchorer: ZERO_ADDRESS,
+        store: {
+          async listUnanchoredDisclosureReceipts() {
+            storeTouched = true;
+            return [];
+          },
+          async markReceiptsAnchored() {
+            storeTouched = true;
+            return 0;
+          },
         },
-      ],
-      registrars: { [registrar]: false },
-      registrarHistory: {
-        [registrar]: [
-          { blockNumber: "9", allowed: true },
-          { blockNumber: "15", allowed: false },
-        ],
-      },
-      owners: {
-        [SM_ADDR.toLowerCase()]: SM_OWNER,
-        [REGISTRY_ADDR.toLowerCase()]: OWNER_2,
-      },
-      ownerHistory: {
-        [SM_ADDR.toLowerCase()]: [{ blockNumber: "1", owner: SM_OWNER }],
-        [REGISTRY_ADDR.toLowerCase()]: [
-          { blockNumber: "2", owner: OWNER },
-          { blockNumber: "12", owner: OWNER_2 },
-        ],
-      },
-      attestationRevocations: {},
-      disclosureCommitments: {},
-      anchoredDisclosureRoots: {},
-    };
-
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, registrar, "8", REGISTRY_ADDR)).toBe(false);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, registrar, "9", REGISTRY_ADDR)).toBe(true);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, registrar, "10", REGISTRY_ADDR)).toBe(true);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, registrar, "15", REGISTRY_ADDR)).toBe(false);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, OWNER, "10", REGISTRY_ADDR)).toBe(true);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, OWNER, "12", REGISTRY_ADDR)).toBe(false);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, OWNER_2, "12", REGISTRY_ADDR)).toBe(true);
-    expect(isSupplierRegistrarAuthorized(state, SM_OWNER)).toBe(false);
-    expect(isSupplierRegistrarAuthorizedAtBlock(state, SM_OWNER, "10")).toBe(false);
-
-    const historical = historicalSupplierRegistrarAccounts(state);
-    expect(historical).toContain(registrar);
-    expect(historical).toContain(OWNER.toLowerCase());
-    expect(historical).toContain(OWNER_2.toLowerCase());
-    expect(historical).not.toContain(SM_OWNER.toLowerCase());
+        anchorRootOnChain: async () => {
+          chainTouched = true;
+          return b32(1);
+        },
+      }),
+    ).rejects.toThrow(ConfigError);
+    expect(storeTouched).toBe(false);
+    expect(chainTouched).toBe(false);
   });
 });

@@ -14,7 +14,9 @@
   - `SupplierKybAttestationRecord` 由 `registrarAccount` 签名（唯一键 `(chainId, sid, registrarAccount, version)`）；
   - `VisibilityPolicyRecord` 由 `registeredBy` 签名（唯一键 `(chainId, planId, planHash, registeredBy, version)`）；
   - `DisclosureReceiptRecord` 由 `viewerAccount` 签名（唯一键 `(chainId, viewerAccount, nonce)`）。
-- `recordDisclosureReceipt(input, { verifiedRequest })` 默认强制验签；仅当调用方传入由 `verifyDisclosureRequestSignature()` 产出的、且全部签名字段完全匹配的不可伪造 `VerifiedDisclosureRequest` 凭证时跳过重复验签。
+- `recordDisclosureReceipt(input, { verifiedRequest })` 默认强制验签（`scope` 仅限 `"profile" | "disclosure_receipts"`）；仅当调用方传入由 `verifyDisclosureRequestSignature()` 产出的、且全部签名字段完全匹配的不可伪造 `VerifiedDisclosureRequest` 凭证时跳过重复验签。`markReceiptsAnchored(input)` 持久化写入 `anchor_root`、非零 `anchorer`、可选 `anchor_tx_hash` 与 `merkle_proof_json`。
+- `registerVisibilityPolicy(input, options?)` 支持可选事务级防刷护栏（`requireMonotonicVersion` 强制 `version > currentMaxVersion`，`maxVersionsPerKey` 限制同一 `(chainId, planId, planHash, registeredBy)` 版本总数，常量默认值 `REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS = 64`），使用 `pg_advisory_xact_lock` 串行化并发写入，超限或版本非严格递增时抛 `RegistryEntryConflictError`。
+- `listStoreSupplierSids({ chainId, limit })` 合并去重并按字典序返回本库 `zhixu_registry_supplier_profiles` 与 `zhixu_registry_supplier_kyb_attestations` 中的 SID 列表。
 - 只追加：重复键抛 `RegistryEntryConflictError`；无 update/delete 路径。
 - 单基线迁移：`migrations/0001_schema.sql`。
 

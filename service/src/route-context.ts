@@ -1,14 +1,15 @@
-// Shared HTTP router types, parameter/header/freshness parsers, wire provenance
-// ordering, and ChainReadError optional-order lookup for zhixu-store/service.
+// Shared HTTP router types, parameter/header/freshness parsers, registry write
+// error mapping, and narrow ChainReadClient lookups for zhixu-store/service.
 
 import type {
+  ChainDisclosureCommitment,
+  ChainOnChainSupplier,
   ChainOrderResponse,
-  ChainProvenance,
   ChainReadMeta,
 } from "@uvp-eth/chain-read-contract";
 import {
   ConfigError,
-  compareChainPointers,
+  normalizeAddress,
   normalizeBytes32,
   redactErrorMessage,
   type Address,
@@ -20,11 +21,18 @@ import {
   type ChainReadFreshnessOptions,
 } from "@uvp-eth/uvp-client/chain-read";
 import { ZERO_BYTES32 } from "@zhixu-store/contract";
-import type {
-  Eip1271SignatureVerifier,
-  PostgresZhixuRegistryStore,
+import {
+  RegistryEntryConflictError,
+  RegistrySignatureError,
+  RegistryValidationError,
+  type Eip1271SignatureVerifier,
+  type PostgresZhixuRegistryStore,
 } from "@zhixu-store/registry";
 import type { AdminAuthPolicy } from "./admin-auth.js";
+
+export const MAX_QUERY_LIST_ITEMS = 100;
+const MAX_COMPLIANCE_REVOCATION_QUERY_LIMIT = 1_000;
+export const MAX_COMPLIANCE_REVOCATION_PAGES = 100;
 
 export interface StoreApiRequest {
   readonly method: string;
@@ -132,6 +140,77 @@ export function parseBytes32(value: string, field: string): Hex | undefined {
   }
 }
 
+export function parseAddress(value: string, field: string): Address | undefined {
+  try {
+    return normalizeAddress(value, field);
+  } catch (error) {
+    if (error instanceof ConfigError) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+export function parseOptionalBytes32ListQuery(
+  raw: string | undefined,
+  field: string,
+):
+  | { readonly ok: true; readonly value?: readonly Hex[] }
+  | { readonly ok: false; readonly response: StoreApiResponse } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  const parts = raw.split(",").map((part) => part.trim());
+  if (
+    parts.length === 0 ||
+    parts.length > MAX_QUERY_LIST_ITEMS ||
+    parts.some((part) => part.length === 0)
+  ) {
+    return invalidQuery(
+      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated 32-byte hex values`,
+    );
+  }
+  const unique = new Set<Hex>();
+  for (const part of parts) {
+    const normalized = parseBytes32(part, field);
+    if (!normalized) {
+      return invalidQuery(`${field} must contain valid 32-byte hex values`);
+    }
+    unique.add(normalized);
+  }
+  return { ok: true, value: [...unique] };
+}
+
+export function parseOptionalAddressListQuery(
+  raw: string | undefined,
+  field: string,
+):
+  | { readonly ok: true; readonly value?: readonly Address[] }
+  | { readonly ok: false; readonly response: StoreApiResponse } {
+  if (raw === undefined) {
+    return { ok: true };
+  }
+  const parts = raw.split(",").map((part) => part.trim());
+  if (
+    parts.length === 0 ||
+    parts.length > MAX_QUERY_LIST_ITEMS ||
+    parts.some((part) => part.length === 0)
+  ) {
+    return invalidQuery(
+      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated EVM addresses`,
+    );
+  }
+  const unique = new Set<Address>();
+  for (const part of parts) {
+    const normalized = parseAddress(part, field);
+    if (!normalized) {
+      return invalidQuery(`${field} must contain valid EVM addresses`);
+    }
+    unique.add(normalized);
+  }
+  return { ok: true, value: [...unique] };
+}
+
 export function normalizeOptionalNonZeroBytes32(value: string | undefined): Hex | undefined {
   if (!value) {
     return undefined;
@@ -218,14 +297,36 @@ export function readMetaHeaders(
   };
 }
 
-export function compareWireProvenance(
-  left: ChainProvenance,
-  right: ChainProvenance,
-): number {
-  return compareChainPointers(
-    { ...left, blockNumber: BigInt(left.blockNumber) },
-    { ...right, blockNumber: BigInt(right.blockNumber) },
-  );
+export function mapRegistryWriteError(error: unknown): StoreApiResponse {
+  if (error instanceof RegistryValidationError) {
+    return {
+      status: 400,
+      body: {
+        error: error.code,
+        message: error.message || "invalid registry record input",
+      },
+    };
+  }
+  if (error instanceof RegistrySignatureError) {
+    return {
+      status: 400,
+      body: {
+        error: error.code,
+        message: error.message || "invalid registry record signature",
+      },
+    };
+  }
+  if (error instanceof RegistryEntryConflictError) {
+    return {
+      status: 409,
+      body: {
+        error: error.code,
+        message: error.message,
+        key: error.key,
+      },
+    };
+  }
+  throw error;
 }
 
 export async function lookupOptionalOrderResponse(
@@ -242,6 +343,240 @@ export async function lookupOptionalOrderResponse(
     }
     throw error;
   }
+}
+
+export async function lookupSupplierByAccount(
+  chainReadClient: ChainReadClient,
+  account: Address,
+  freshness?: ChainReadFreshnessOptions,
+): Promise<ChainOnChainSupplier | undefined> {
+  const normalized = account.toLowerCase() as Address;
+  const suppliers = await chainReadClient.listSuppliers({
+    account: normalized,
+    ...(freshness ?? {}),
+  });
+  return (
+    suppliers.find(
+      (supplier) =>
+        supplier.account.toLowerCase() === normalized && supplier.onChainStatus === "active",
+    ) ?? suppliers.find((supplier) => supplier.account.toLowerCase() === normalized)
+  );
+}
+
+export async function lookupSuppliersBySids(
+  chainReadClient: ChainReadClient,
+  sids: readonly Hex[],
+  options?: {
+    readonly activeOnly?: boolean;
+    readonly freshness?: ChainReadFreshnessOptions;
+  },
+): Promise<readonly ChainOnChainSupplier[]> {
+  const uniqueSids = [...new Set(sids.map((sid) => sid.toLowerCase() as Hex))];
+  if (uniqueSids.length === 0) {
+    return [];
+  }
+  const batches = chunkArray(uniqueSids, MAX_QUERY_LIST_ITEMS);
+  const results = await Promise.all(
+    batches.map((batch) =>
+      chainReadClient.listSuppliers({
+        sids: batch,
+        ...(options?.activeOnly !== undefined ? { activeOnly: options.activeOnly } : {}),
+        ...(options?.freshness ?? {}),
+      }),
+    ),
+  );
+  const bySid = new Map<string, ChainOnChainSupplier>();
+  for (const suppliers of results) {
+    for (const supplier of suppliers) {
+      const key = supplier.sid.toLowerCase();
+      if (!bySid.has(key)) {
+        bySid.set(key, supplier);
+      }
+    }
+  }
+  return [...bySid.values()].sort((left, right) =>
+    left.sid.toLowerCase().localeCompare(right.sid.toLowerCase()),
+  );
+}
+
+export interface AttestationRevocationLookupTarget {
+  readonly revoker: Address;
+  readonly uid: Hex;
+}
+
+export interface AttestationRevocationLookupResult {
+  readonly revokedAtByKey: ReadonlyMap<string, number>;
+  readonly meta?: ChainReadMeta;
+}
+
+export function attestationRevocationKey(revoker: string, uid: string): string {
+  return `${revoker.toLowerCase()}:${uid.toLowerCase()}`;
+}
+
+export interface LookupAttestationRevocationsOptions extends ChainReadFreshnessOptions {
+  readonly maxPages?: number;
+}
+
+export async function lookupAttestationRevocations(
+  chainReadClient: ChainReadClient,
+  targets: readonly AttestationRevocationLookupTarget[],
+  options?: LookupAttestationRevocationsOptions,
+): Promise<AttestationRevocationLookupResult> {
+  const revokedAtByKey = new Map<string, number>();
+  if (targets.length === 0) {
+    return { revokedAtByKey };
+  }
+
+  const maxPages = options?.maxPages ?? MAX_COMPLIANCE_REVOCATION_PAGES;
+  const freshness: ChainReadFreshnessOptions | undefined =
+    options?.minBlock !== undefined ? { minBlock: options.minBlock } : undefined;
+
+  const uniqueTargets = new Map<string, AttestationRevocationLookupTarget>();
+  for (const target of targets) {
+    const revoker = target.revoker.toLowerCase() as Address;
+    const uid = target.uid.toLowerCase() as Hex;
+    const key = attestationRevocationKey(revoker, uid);
+    if (!uniqueTargets.has(key)) {
+      uniqueTargets.set(key, { revoker, uid });
+    }
+  }
+
+  const batches = chunkArray([...uniqueTargets.values()], MAX_QUERY_LIST_ITEMS);
+  const batchResults = await Promise.all(
+    batches.map(async (batch) => {
+      const revokers = [...new Set(batch.map((target) => target.revoker))];
+      const uids = [...new Set(batch.map((target) => target.uid))];
+      const batchRevocations: Array<{ readonly key: string; readonly revokedAt: number }> = [];
+      let batchMeta: ChainReadMeta | undefined;
+      let cursor: string | undefined;
+      let pages = 0;
+      const seenCursors = new Set<string>();
+
+      for (;;) {
+        pages += 1;
+        if (pages > maxPages) {
+          throw new ChainReadError(
+            "invalid_response",
+            `chain compliance revocations pagination exceeded ${maxPages} pages`,
+            { retryable: false },
+          );
+        }
+        const response = await chainReadClient.listComplianceRevocations({
+          revokers,
+          uids,
+          ...(cursor !== undefined ? { cursor } : {}),
+          limit: MAX_COMPLIANCE_REVOCATION_QUERY_LIMIT,
+          ...(freshness ?? {}),
+        });
+        if (response.meta && !batchMeta) {
+          batchMeta = response.meta;
+        }
+        for (const revocation of response.revocations) {
+          batchRevocations.push({
+            key: attestationRevocationKey(revocation.revoker, revocation.uid),
+            revokedAt: revocation.revokedAt,
+          });
+        }
+        const nextCursor = response.nextCursor;
+        if (nextCursor === undefined) {
+          break;
+        }
+        if (seenCursors.has(nextCursor)) {
+          throw new ChainReadError(
+            "invalid_response",
+            "chain compliance revocations pagination returned a repeated nextCursor",
+            { retryable: false },
+          );
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+
+      return { batchRevocations, batchMeta };
+    }),
+  );
+
+  let meta: ChainReadMeta | undefined;
+  for (const { batchRevocations, batchMeta } of batchResults) {
+    if (batchMeta && !meta) {
+      meta = batchMeta;
+    }
+    for (const entry of batchRevocations) {
+      if (!revokedAtByKey.has(entry.key)) {
+        revokedAtByKey.set(entry.key, entry.revokedAt);
+      }
+    }
+  }
+
+  return {
+    revokedAtByKey,
+    ...(meta ? { meta } : {}),
+  };
+}
+
+export interface DisclosureCommitmentLookupResult {
+  readonly commitmentByHash: ReadonlyMap<string, ChainDisclosureCommitment>;
+  readonly meta?: ChainReadMeta;
+}
+
+export async function lookupDisclosureCommitments(
+  chainReadClient: ChainReadClient,
+  committer: Address,
+  hashes: readonly Hex[],
+  freshness?: ChainReadFreshnessOptions,
+): Promise<DisclosureCommitmentLookupResult> {
+  const commitmentByHash = new Map<string, ChainDisclosureCommitment>();
+  const uniqueHashes = [...new Set(hashes.map((hash) => hash.toLowerCase() as Hex))];
+  if (uniqueHashes.length === 0) {
+    return { commitmentByHash };
+  }
+
+  const normalizedCommitter = committer.toLowerCase() as Address;
+  const batches = chunkArray(uniqueHashes, MAX_QUERY_LIST_ITEMS);
+  const responses = await Promise.all(
+    batches.map((batch) =>
+      chainReadClient.listComplianceCommitments({
+        committer: normalizedCommitter,
+        hashes: batch,
+        ...(freshness ?? {}),
+      }),
+    ),
+  );
+
+  let meta: ChainReadMeta | undefined;
+  for (const response of responses) {
+    if (response.meta && !meta) {
+      meta = response.meta;
+    }
+    for (const entry of response.commitments) {
+      if (entry.committer.toLowerCase() !== normalizedCommitter) {
+        continue;
+      }
+      const key = entry.blindedReceiptHash.toLowerCase();
+      if (!commitmentByHash.has(key)) {
+        commitmentByHash.set(key, entry);
+      }
+    }
+  }
+
+  return {
+    commitmentByHash,
+    ...(meta ? { meta } : {}),
+  };
+}
+
+export async function resolveRouteChainId(
+  context: StoreRouteContext,
+  knownChainId?: number,
+): Promise<number> {
+  if (knownChainId !== undefined && knownChainId > 0) {
+    return knownChainId;
+  }
+  if (context.fallbackChainId !== undefined && context.fallbackChainId > 0) {
+    return context.fallbackChainId;
+  }
+  const syncState = await context.chainReadClient.getSyncState();
+  return syncState.chainId;
 }
 
 const CORRELATION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;

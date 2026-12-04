@@ -1,56 +1,94 @@
-// Neutral 5-state supplier onboarding gate and hosted store launch trigger.
-// Onboarding state types and URL/popup helpers are single-sourced in
+// Orthogonal two-layer supplier onboarding and verification gate with hosted
+// store launch trigger. Layer 1 enforces pure 2-state on-chain registration
+// ("unregistered" | "registered"); optional Layer 2 surfaces or gates on
+// federated multi-store KYB trust ("trusted" | "untrusted" | "unknown").
+// State types and onboarding URL/popup helpers are single-sourced in
 // @zhixu-store/client/compliance.
 
 import {
   buildOnboardingUrl,
   openOnboardingFlow,
+  type FederatedStoreError,
+  type SupplierKybTrustState,
+  type SupplierKybTrustStatus,
+  type SupplierOnChainRegistrationStatus,
   type SupplierOnboardingState,
-  type SupplierOnboardingStatus,
 } from "@zhixu-store/client/compliance";
 import { useEffect, useRef, type MouseEvent, type ReactNode } from "react";
 
-const DEFAULT_ALLOWED_STATUSES: readonly SupplierOnboardingStatus[] = ["active"];
+const DEFAULT_ALLOWED_STATUSES: readonly SupplierOnChainRegistrationStatus[] = ["registered"];
 
-const STATUS_DESCRIPTIONS: Readonly<
-  Record<SupplierOnboardingStatus, { readonly title: string; readonly actionLabel: string }>
+const REGISTRATION_COPY: Readonly<
+  Record<SupplierOnChainRegistrationStatus, { readonly title: string; readonly actionLabel: string }>
 > = {
   unregistered: {
-    title: "当前钱包尚未完成供应商链上注册",
-    actionLabel: "前往商店完成注册",
+    title: "Account not registered",
+    actionLabel: "Register account",
   },
-  pending: {
-    title: "供应商身份正在审核中",
-    actionLabel: "查看审核进度",
+  registered: {
+    title: "Account registered",
+    actionLabel: "Manage account",
   },
-  active: {
-    title: "供应商身份已激活",
-    actionLabel: "查看供应商档案",
+};
+
+const KYB_STATUS_LABELS: Readonly<Record<SupplierKybTrustStatus, string>> = {
+  trusted: "Verified",
+  untrusted: "Unverified",
+  unknown: "Unable to verify",
+};
+
+const KYB_BLOCKED_COPY: Readonly<
+  Record<Exclude<SupplierKybTrustStatus, "trusted">, { readonly title: string; readonly actionLabel: string }>
+> = {
+  untrusted: {
+    title: "Verification required",
+    actionLabel: "Verify account",
   },
-  suspended: {
-    title: "供应商身份已暂停",
-    actionLabel: "前往商店查看状态",
-  },
-  revoked: {
-    title: "供应商身份已吊销",
-    actionLabel: "前往商店查看详情",
+  unknown: {
+    title: "Unable to verify status",
+    actionLabel: "Check verification status",
   },
 };
 
 export interface SupplierStatusGateProps {
   readonly state: SupplierOnboardingState;
+  readonly kybTrustState?: SupplierKybTrustState;
+  readonly requireTrustedKyb?: boolean;
   readonly storeOrigin: string;
   readonly chainId: number;
   readonly returnTo?: string;
-  readonly allowedStatuses?: readonly SupplierOnboardingStatus[];
+  readonly allowedStatuses?: readonly SupplierOnChainRegistrationStatus[];
   readonly mode?: "popup" | "redirect";
   readonly onRefreshSignal?: () => void;
   readonly children?: ReactNode;
   readonly className?: string;
 }
 
+function renderStoreErrorDetails(storeErrors: readonly FederatedStoreError[]): ReactNode {
+  if (storeErrors.length === 0) {
+    return null;
+  }
+  return (
+    <ul data-uvp-list="store-errors">
+      {storeErrors.map((err, index) => (
+        <li
+          key={`${err.storeIndex}:${err.storeId}:${err.operation}:${index}`}
+          data-uvp-item="store-error"
+          data-uvp-error-code={err.code}
+        >
+          <span data-uvp-field="store-id">{err.storeId}</span>
+          {" — "}
+          <span data-uvp-field="store-error-message">{err.message}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function SupplierStatusGate({
   state,
+  kybTrustState,
+  requireTrustedKyb = false,
   storeOrigin,
   chainId,
   returnTo,
@@ -70,7 +108,9 @@ export function SupplierStatusGate({
     [],
   );
 
-  if (allowedStatuses.includes(state.status)) {
+  const registrationAllowed = allowedStatuses.includes(state.status);
+
+  if (registrationAllowed && kybTrustState === undefined) {
     return <>{children}</>;
   }
 
@@ -81,8 +121,6 @@ export function SupplierStatusGate({
     tab: "identity",
     ...(returnTo !== undefined ? { returnTo } : {}),
   });
-
-  const description = STATUS_DESCRIPTIONS[state.status];
 
   const handleOpen = (event: MouseEvent<HTMLAnchorElement>): void => {
     event.preventDefault();
@@ -98,35 +136,155 @@ export function SupplierStatusGate({
     });
   };
 
+  if (!registrationAllowed) {
+    const copy = REGISTRATION_COPY[state.status];
+    return (
+      <section
+        data-uvp-component="supplier-status-gate"
+        data-uvp-status={state.status}
+        data-uvp-blocked="true"
+        className={className}
+      >
+        <p data-uvp-field="status-title">{copy.title}</p>
+        <a
+          href={onboardingUrl}
+          target={mode === "redirect" ? undefined : "_blank"}
+          rel={mode === "redirect" ? undefined : "noopener noreferrer"}
+          data-uvp-action="open-onboarding"
+          data-uvp-mode={mode}
+          onClick={handleOpen}
+        >
+          {copy.actionLabel}
+        </a>
+        <details data-uvp-section="technical-details">
+          <summary>Technical details</summary>
+          <dl data-uvp-section="supplier-identity">
+            <dt>Registration status</dt>
+            <dd data-uvp-field="status">{state.status}</dd>
+            <dt>Account</dt>
+            <dd data-uvp-field="account">{state.account}</dd>
+            {"sid" in state ? (
+              <>
+                <dt>Supplier ID</dt>
+                <dd data-uvp-field="sid">{state.sid}</dd>
+              </>
+            ) : null}
+          </dl>
+        </details>
+      </section>
+    );
+  }
+
+  const trustState = kybTrustState!;
+  const hasStoreErrors = trustState.storeErrors.length > 0;
+
+  if (requireTrustedKyb && trustState.status !== "trusted") {
+    const blockedCopy = KYB_BLOCKED_COPY[trustState.status];
+    return (
+      <section
+        data-uvp-component="supplier-status-gate"
+        data-uvp-status={state.status}
+        data-uvp-kyb-status={trustState.status}
+        data-uvp-blocked="true"
+        className={className}
+      >
+        <p data-uvp-field="status-title">{blockedCopy.title}</p>
+        <span data-uvp-field="kyb-status" data-uvp-badge={trustState.status}>
+          {KYB_STATUS_LABELS[trustState.status]}
+        </span>
+        {hasStoreErrors ? (
+          <p role="status" data-uvp-field="store-errors-notice">
+            Some verification sources are temporarily unavailable.
+          </p>
+        ) : null}
+        <a
+          href={onboardingUrl}
+          target={mode === "redirect" ? undefined : "_blank"}
+          rel={mode === "redirect" ? undefined : "noopener noreferrer"}
+          data-uvp-action="open-onboarding"
+          data-uvp-mode={mode}
+          onClick={handleOpen}
+        >
+          {blockedCopy.actionLabel}
+        </a>
+        <details data-uvp-section="technical-details">
+          <summary>Technical details</summary>
+          <dl data-uvp-section="supplier-identity">
+            <dt>Registration status</dt>
+            <dd data-uvp-field="status">{state.status}</dd>
+            <dt>Verification status</dt>
+            <dd data-uvp-field="kyb-status-raw">{trustState.status}</dd>
+            <dt>Account</dt>
+            <dd data-uvp-field="account">{state.account}</dd>
+            {"sid" in state ? (
+              <>
+                <dt>Supplier ID</dt>
+                <dd data-uvp-field="sid">{state.sid}</dd>
+              </>
+            ) : null}
+            <dt>Sources reached</dt>
+            <dd data-uvp-field="reachable-stores">
+              {trustState.reachableStoreCount}/{trustState.totalStoreCount}
+            </dd>
+          </dl>
+          {renderStoreErrorDetails(trustState.storeErrors)}
+        </details>
+      </section>
+    );
+  }
+
   return (
-    <section
+    <div
       data-uvp-component="supplier-status-gate"
       data-uvp-status={state.status}
+      data-uvp-kyb-status={trustState.status}
+      data-uvp-blocked="false"
       className={className}
     >
-      <p data-uvp-field="status-title">{description.title}</p>
-      <dl data-uvp-section="supplier-identity">
-        <dt>状态</dt>
-        <dd data-uvp-field="status">{state.status}</dd>
-        <dt>账户</dt>
-        <dd data-uvp-field="account">{state.account}</dd>
-        {"sid" in state ? (
-          <>
-            <dt>SID</dt>
-            <dd data-uvp-field="sid">{state.sid}</dd>
-          </>
+      <header data-uvp-section="kyb-status">
+        {trustState.profile?.displayName !== undefined ? (
+          <strong data-uvp-field="display-name">{trustState.profile.displayName}</strong>
         ) : null}
-      </dl>
-      <a
-        href={onboardingUrl}
-        target={mode === "redirect" ? undefined : "_blank"}
-        rel={mode === "redirect" ? undefined : "noopener noreferrer"}
-        data-uvp-action="open-onboarding"
-        data-uvp-mode={mode}
-        onClick={handleOpen}
-      >
-        {description.actionLabel}
-      </a>
-    </section>
+        <span data-uvp-field="kyb-status" data-uvp-badge={trustState.status}>
+          {KYB_STATUS_LABELS[trustState.status]}
+        </span>
+        {trustState.status !== "trusted" ? (
+          <a
+            href={onboardingUrl}
+            target={mode === "redirect" ? undefined : "_blank"}
+            rel={mode === "redirect" ? undefined : "noopener noreferrer"}
+            data-uvp-action="open-onboarding"
+            data-uvp-mode={mode}
+            onClick={handleOpen}
+          >
+            Manage verification
+          </a>
+        ) : null}
+        {hasStoreErrors ? (
+          <p role="status" data-uvp-field="store-errors-notice">
+            Some verification sources are temporarily unavailable.
+          </p>
+        ) : null}
+        {hasStoreErrors ? (
+          <details data-uvp-section="technical-details">
+            <summary>Technical details</summary>
+            <dl data-uvp-section="supplier-identity">
+              <dt>Sources reached</dt>
+              <dd data-uvp-field="reachable-stores">
+                {trustState.reachableStoreCount}/{trustState.totalStoreCount}
+              </dd>
+              {"sid" in state ? (
+                <>
+                  <dt>Supplier ID</dt>
+                  <dd data-uvp-field="sid">{state.sid}</dd>
+                </>
+              ) : null}
+            </dl>
+            {renderStoreErrorDetails(trustState.storeErrors)}
+          </details>
+        ) : null}
+      </header>
+      <div data-uvp-section="gate-content">{children}</div>
+    </div>
   );
 }

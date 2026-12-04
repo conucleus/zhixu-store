@@ -1,43 +1,50 @@
-// Store plan catalog routes (/store/plans, /store/plans/:planId): reads
-// on-chain plans and identity/revocation state strictly over ChainReadClient,
-// enriches with PostgresZhixuRegistryStore descriptors and KYZ attestations cross-checked
-// against plan publishers, authorized registrars, and on-chain revocations.
-// Store wire DTOs are single-sourced in @zhixu-store/contract.
+// Store plan catalog and visibility-policy routes (/store/plans,
+// /store/plans/:planId, /store/plans/:planId/visibility-policy,
+// POST /store/visibility-policies): reads on-chain plans and attestation
+// revocations strictly via narrow ChainReadClient queries, enriches with
+// PostgresZhixuRegistryStore descriptors and KYZ attestations, and allows
+// permissionless publisher-signed visibility-policy mirroring verified against
+// finalized on-chain plan state. Store wire DTOs are single-sourced in
+// @zhixu-store/contract.
 
-import type {
-  ChainIdentityState,
-  ChainOnChainPlan,
-} from "@uvp-eth/chain-read-contract";
-import {
-  ConfigError,
-  normalizeAddress,
-  type Address,
-  type Hex,
-} from "@uvp-eth/service-runtime";
+import type { ChainOnChainPlan } from "@uvp-eth/chain-read-contract";
+import type { Address, Hex } from "@uvp-eth/service-runtime";
 import type { ChainReadFreshnessOptions } from "@uvp-eth/uvp-client/chain-read";
 import {
   computeZhixuAttestationUid,
+  type StoreAdminVisibilityPolicyRecord,
   type StorePlanCatalogEntry,
   type StorePlanResponse,
   type StorePlansResponse,
+  type StoreVisibilityPolicyResponse,
+  type StoreVisibilityPolicyWriteResponse,
   type StoreZhixuAttestation,
   type StoreZhixuDescriptor,
 } from "@zhixu-store/contract";
-import type { ZhixuAttestationRecord, ZhixuRecord } from "@zhixu-store/registry";
 import {
-  authorizedSupplierRegistrarAccounts,
-  getAttestationOnChainRevokedAt,
-  isSupplierRegistrarAuthorized,
-} from "../identity-lookup.js";
+  REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+  type SignedVisibilityPolicyRecordInput,
+  type VisibilityPolicyRecord,
+  type ZhixuAttestationRecord,
+  type ZhixuRecord,
+} from "@zhixu-store/registry";
 import {
+  MAX_QUERY_LIST_ITEMS,
+  attestationRevocationKey,
   chunkArray,
   decodePathParameter,
   invalidQuery,
+  lookupAttestationRevocations,
+  mapRegistryWriteError,
   normalizeOptionalNonZeroBytes32,
+  parseAddress,
   parseBytes32,
   parseMinBlockQuery,
+  parseOptionalAddressListQuery,
+  parseOptionalBytes32ListQuery,
   readMetaHeaders,
   trimmedOptional,
+  type AttestationRevocationLookupTarget,
   type StoreApiRequest,
   type StoreApiResponse,
   type StoreRouteContext,
@@ -45,10 +52,12 @@ import {
 } from "../route-context.js";
 
 const PLANS_PATH = "/store/plans";
+const PLAN_VISIBILITY_POLICY_PATH = /^\/store\/plans\/([^/]+)\/visibility-policy$/;
 const PLAN_PATH = /^\/store\/plans\/([^/]+)$/;
+const VISIBILITY_POLICIES_PATH = "/store/visibility-policies";
 
-const MAX_QUERY_LIST_ITEMS = 500;
 const MAX_REGISTRY_BATCH_ROWS = 1_000;
+const MAX_UNFILTERED_ATTESTATION_PLAN_BATCH = 100;
 const ISO_8601_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 
@@ -75,15 +84,47 @@ interface ParsedPlanDetailQuery {
   readonly minBlock?: bigint;
 }
 
+interface PreparedZhixuAttestation {
+  readonly record: ZhixuAttestationRecord;
+  readonly attestationUid: Hex;
+}
+
 export function createStorePlansRouteModule(): StoreRouteModule {
   return {
     async handle(request, context) {
-      if (request.method !== "GET" || !request.pathname.startsWith("/store/")) {
+      if (!request.pathname.startsWith("/store/")) {
+        return undefined;
+      }
+
+      if (request.pathname === VISIBILITY_POLICIES_PATH) {
+        if (request.method !== "POST") {
+          return {
+            status: 405,
+            headers: { allow: "POST, OPTIONS" },
+            body: {
+              error: "method_not_allowed",
+              message: "only POST is supported on /store/visibility-policies",
+            },
+          };
+        }
+        return registerPublicVisibilityPolicyWrite(request, context);
+      }
+
+      if (request.method !== "GET") {
         return undefined;
       }
 
       if (request.pathname === PLANS_PATH) {
         return listPlansRead(request, context);
+      }
+
+      const visibilityPolicyMatch = PLAN_VISIBILITY_POLICY_PATH.exec(request.pathname);
+      if (visibilityPolicyMatch) {
+        return getPlanVisibilityPolicyRead(
+          request,
+          context,
+          decodePathParameter(visibilityPolicyMatch[1] ?? ""),
+        );
       }
 
       const planMatch = PLAN_PATH.exec(request.pathname);
@@ -108,17 +149,11 @@ async function listPlansRead(
   const freshness: ChainReadFreshnessOptions | undefined =
     query.minBlock !== undefined ? { minBlock: query.minBlock } : undefined;
 
-  const [onChainPlans, identityResp] = await Promise.all([
-    context.chainReadClient.listPlans({
-      ...(query.planIds !== undefined ? { planIds: [...query.planIds] } : {}),
-      ...(query.publishers !== undefined ? { publishers: [...query.publishers] } : {}),
-      ...(freshness ?? {}),
-    }),
-    context.chainReadClient.getIdentityState(freshness),
-  ]);
-  const identityState = identityResp.identityState;
-  const meta = identityResp.meta;
-  const headers = readMetaHeaders(meta);
+  const onChainPlans = await context.chainReadClient.listPlans({
+    ...(query.planIds !== undefined ? { planIds: [...query.planIds] } : {}),
+    ...(query.publishers !== undefined ? { publishers: [...query.publishers] } : {}),
+    ...(freshness ?? {}),
+  });
 
   const candidates = onChainPlans
     .filter((plan) => {
@@ -137,23 +172,25 @@ async function listPlansRead(
   if (candidates.length === 0) {
     const response: StorePlansResponse = {
       plans: [],
-      ...(meta ? { meta } : {}),
     };
-    return { status: 200, ...(headers ? { headers } : {}), body: response };
+    return { status: 200, body: response };
   }
 
-  const queryAttesters =
-    query.attesters ?? authorizedSupplierRegistrarAccounts(identityState);
   const [descriptorsByKey, attestationsByKey] = await loadPlanRegistryEnrichment(
     context,
     candidates,
-    queryAttesters,
+    query.attesters,
     query,
   );
 
   const hasDescriptorFilter = Boolean(query.region || query.category || query.capability);
-  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
-  const plans: StorePlanCatalogEntry[] = [];
+  const selectedEntries: Array<{
+    readonly plan: ChainOnChainPlan;
+    readonly verifiedDescriptor: StoreZhixuDescriptor | undefined;
+    readonly preparedAttestations: readonly PreparedZhixuAttestation[];
+  }> = [];
+  const revocationTargets: AttestationRevocationLookupTarget[] = [];
+
   for (const plan of candidates) {
     const rawDescriptor = plan.publisher
       ? descriptorsByKey.get(
@@ -167,10 +204,33 @@ async function listPlansRead(
 
     const rawAttestations =
       attestationsByKey.get(planAttestationKey(plan.chainId, plan.planId, plan.planHash)) ?? [];
-    const attestations = mapZhixuAttestations(
-      rawAttestations,
-      identityState,
+    const preparedAttestations = prepareZhixuAttestations(rawAttestations);
+    for (const item of preparedAttestations) {
+      revocationTargets.push({
+        revoker: item.record.attesterAccount.toLowerCase() as Address,
+        uid: item.attestationUid,
+      });
+    }
+    selectedEntries.push({
+      plan,
       verifiedDescriptor,
+      preparedAttestations,
+    });
+  }
+
+  const revocationsResult = await lookupAttestationRevocations(
+    context.chainReadClient,
+    revocationTargets,
+    freshness,
+  );
+
+  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
+  const plans: StorePlanCatalogEntry[] = [];
+  for (const entry of selectedEntries) {
+    const attestations = mapZhixuAttestations(
+      entry.preparedAttestations,
+      revocationsResult.revokedAtByKey,
+      entry.verifiedDescriptor,
     );
     if (
       query.attestedOnly === true &&
@@ -179,9 +239,11 @@ async function listPlansRead(
       continue;
     }
 
-    plans.push(buildPlanCatalogEntry(plan, verifiedDescriptor, attestations));
+    plans.push(buildPlanCatalogEntry(entry.plan, entry.verifiedDescriptor, attestations));
   }
 
+  const meta = revocationsResult.meta;
+  const headers = readMetaHeaders(meta);
   const response: StorePlansResponse = {
     plans,
     ...(meta ? { meta } : {}),
@@ -212,24 +274,14 @@ async function getPlanRead(
   const freshness: ChainReadFreshnessOptions | undefined =
     query.minBlock !== undefined ? { minBlock: query.minBlock } : undefined;
 
-  const [found, identityResp] = await Promise.all([
-    context.chainReadClient.getPlan(planId, freshness),
-    context.chainReadClient.getIdentityState(freshness),
-  ]);
-  const identityState = identityResp.identityState;
-  const meta = identityResp.meta;
-  const headers = readMetaHeaders(meta);
-
+  const found = await context.chainReadClient.getPlan(planId, freshness);
   if (!found) {
     return {
       status: 404,
-      ...(headers ? { headers } : {}),
       body: { error: "chain_plan_not_found" },
     };
   }
 
-  const queryAttesters =
-    query.attesters ?? authorizedSupplierRegistrarAccounts(identityState);
   const [rawDescriptor, rawAttestations] = await Promise.all([
     found.publisher
       ? context.registry.getLatestZhixuRecord({
@@ -239,16 +291,27 @@ async function getPlanRead(
           registeredBy: found.publisher.toLowerCase(),
         })
       : Promise.resolve(undefined),
-    loadSinglePlanAttestations(context, found, queryAttesters, query.asOf),
+    loadSinglePlanAttestations(context, found, query.attesters, query.asOf),
   ]);
 
   const verifiedDescriptor = verifyDescriptorAgainstPublisher(rawDescriptor, found);
+  const preparedAttestations = prepareZhixuAttestations(rawAttestations);
+  const revocationsResult = await lookupAttestationRevocations(
+    context.chainReadClient,
+    preparedAttestations.map((item) => ({
+      revoker: item.record.attesterAccount.toLowerCase() as Address,
+      uid: item.attestationUid,
+    })),
+    freshness,
+  );
   const attestations = mapZhixuAttestations(
-    rawAttestations,
-    identityState,
+    preparedAttestations,
+    revocationsResult.revokedAtByKey,
     verifiedDescriptor,
   );
   const plan = buildPlanCatalogEntry(found, verifiedDescriptor, attestations);
+  const meta = revocationsResult.meta;
+  const headers = readMetaHeaders(meta);
   const response: StorePlanResponse = {
     plan,
     ...(meta ? { meta } : {}),
@@ -256,12 +319,219 @@ async function getPlanRead(
   return { status: 200, ...(headers ? { headers } : {}), body: response };
 }
 
+async function getPlanVisibilityPolicyRead(
+  request: StoreApiRequest,
+  context: StoreRouteContext,
+  rawPlanId: string,
+): Promise<StoreApiResponse> {
+  const planId = parseBytes32(rawPlanId, "planId");
+  if (!planId) {
+    return {
+      status: 400,
+      body: {
+        error: "invalid_plan_id",
+        message: "planId must be a 32-byte hex value",
+      },
+    };
+  }
+  const parsedMinBlock = parseMinBlockQuery(request.query);
+  if (!parsedMinBlock.ok) {
+    return parsedMinBlock.response;
+  }
+  const freshness: ChainReadFreshnessOptions | undefined =
+    parsedMinBlock.minBlock !== undefined ? { minBlock: parsedMinBlock.minBlock } : undefined;
+
+  const found = await context.chainReadClient.getPlan(planId, freshness);
+  if (!found) {
+    return {
+      status: 404,
+      body: { error: "chain_plan_not_found" },
+    };
+  }
+  if (!found.publisher) {
+    return {
+      status: 404,
+      body: { error: "visibility_policy_not_found" },
+    };
+  }
+
+  const policy = await context.registry.getLatestVisibilityPolicy({
+    chainId: found.chainId,
+    planId: found.planId,
+    planHash: found.planHash,
+    registeredBy: found.publisher.toLowerCase(),
+  });
+  if (!policy) {
+    return {
+      status: 404,
+      body: { error: "visibility_policy_not_found" },
+    };
+  }
+
+  const response: StoreVisibilityPolicyResponse = {
+    policy: mapVisibilityPolicyRecord(policy),
+  };
+  return { status: 200, body: response };
+}
+
+async function registerPublicVisibilityPolicyWrite(
+  request: StoreApiRequest,
+  context: StoreRouteContext,
+): Promise<StoreApiResponse> {
+  const parsedMinBlock = parseMinBlockQuery(request.query);
+  if (!parsedMinBlock.ok) {
+    return parsedMinBlock.response;
+  }
+  const freshness: ChainReadFreshnessOptions | undefined =
+    parsedMinBlock.minBlock !== undefined ? { minBlock: parsedMinBlock.minBlock } : undefined;
+
+  if (
+    request.body === null ||
+    typeof request.body !== "object" ||
+    Array.isArray(request.body)
+  ) {
+    return {
+      status: 400,
+      body: {
+        error: "invalid_request_body",
+        message: "request body must be a JSON object",
+      },
+    };
+  }
+
+  const body = request.body as Record<string, unknown>;
+  const rawChainId = body["chainId"];
+  if (typeof rawChainId !== "number" || !Number.isSafeInteger(rawChainId) || rawChainId <= 0) {
+    return {
+      status: 400,
+      body: {
+        error: "registry_input_invalid",
+        message: "chainId must be a positive safe integer",
+      },
+    };
+  }
+  const rawPlanId = body["planId"];
+  const planId = typeof rawPlanId === "string" ? parseBytes32(rawPlanId, "planId") : undefined;
+  if (!planId) {
+    return {
+      status: 400,
+      body: {
+        error: "registry_input_invalid",
+        message: "planId must be a 32-byte hex value",
+      },
+    };
+  }
+  const rawPlanHash = body["planHash"];
+  const planHash =
+    typeof rawPlanHash === "string" ? parseBytes32(rawPlanHash, "planHash") : undefined;
+  if (!planHash) {
+    return {
+      status: 400,
+      body: {
+        error: "registry_input_invalid",
+        message: "planHash must be a 32-byte hex value",
+      },
+    };
+  }
+  const rawRegisteredBy = body["registeredBy"];
+  const registeredBy =
+    typeof rawRegisteredBy === "string"
+      ? parseAddress(rawRegisteredBy, "registeredBy")
+      : undefined;
+  if (!registeredBy) {
+    return {
+      status: 400,
+      body: {
+        error: "registry_input_invalid",
+        message: "registeredBy must be an EVM address",
+      },
+    };
+  }
+
+  const onChainPlan = await context.chainReadClient.getPlan(planId, freshness);
+  if (!onChainPlan || !onChainPlan.finalizedAt) {
+    return {
+      status: 404,
+      body: {
+        error: "chain_plan_not_found",
+        message: onChainPlan
+          ? "on-chain plan is not finalized"
+          : "finalized on-chain plan was not found",
+      },
+    };
+  }
+  if (onChainPlan.chainId !== rawChainId) {
+    return {
+      status: 400,
+      body: {
+        error: "visibility_policy_chain_id_mismatch",
+        message: "visibility policy chainId does not match on-chain plan chainId",
+      },
+    };
+  }
+  if (onChainPlan.planHash.toLowerCase() !== planHash) {
+    return {
+      status: 409,
+      body: {
+        error: "visibility_policy_plan_hash_mismatch",
+        message: "visibility policy planHash does not match on-chain plan planHash",
+      },
+    };
+  }
+  if (!onChainPlan.publisher || onChainPlan.publisher.toLowerCase() !== registeredBy) {
+    return {
+      status: 403,
+      body: {
+        error: "visibility_policy_publisher_mismatch",
+        message: "visibility policy registeredBy does not match on-chain plan publisher",
+      },
+    };
+  }
+
+  try {
+    const record = await context.registry.registerVisibilityPolicy(
+      request.body as SignedVisibilityPolicyRecordInput,
+      {
+        requireMonotonicVersion: true,
+        maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+      },
+    );
+    const response: StoreVisibilityPolicyWriteResponse = {
+      record: mapVisibilityPolicyRecord(record),
+    };
+    return {
+      status: 201,
+      body: response,
+    };
+  } catch (error) {
+    return mapRegistryWriteError(error);
+  }
+}
+
 async function loadSinglePlanAttestations(
   context: StoreRouteContext,
   plan: ChainOnChainPlan,
-  queryAttesters: readonly Address[],
+  queryAttesters: readonly Address[] | undefined,
   asOf: ParsedIsoTimestamp | undefined,
 ): Promise<readonly ZhixuAttestationRecord[]> {
+  if (queryAttesters === undefined) {
+    const records = await context.registry.listZhixuAttestations({
+      chainId: plan.chainId,
+      planId: plan.planId,
+      planHash: plan.planHash,
+      ...(asOf !== undefined ? { asOf: asOf.isoUtc } : {}),
+      latestPerPair: true,
+      limit: MAX_REGISTRY_BATCH_ROWS,
+    });
+    return collectLatestAttestationsForPlan(
+      records,
+      plan.chainId,
+      plan.planId,
+      plan.planHash,
+      undefined,
+      asOf,
+    );
+  }
   if (queryAttesters.length === 0) {
     return [];
   }
@@ -293,7 +563,7 @@ async function loadSinglePlanAttestations(
 async function loadPlanRegistryEnrichment(
   context: StoreRouteContext,
   plans: readonly ChainOnChainPlan[],
-  queryAttesters: readonly Address[],
+  queryAttesters: readonly Address[] | undefined,
   query: ParsedPlansQuery,
 ): Promise<
   readonly [
@@ -317,9 +587,14 @@ async function loadPlanRegistryEnrichment(
     }
   }
 
-  const attesterSet = new Set(queryAttesters.map((account) => account.toLowerCase()));
+  const attesterSet =
+    queryAttesters !== undefined
+      ? new Set(queryAttesters.map((account) => account.toLowerCase()))
+      : undefined;
   const attesterBatches =
-    queryAttesters.length > 0 ? chunkArray(queryAttesters, MAX_QUERY_LIST_ITEMS) : [];
+    queryAttesters !== undefined && queryAttesters.length > 0
+      ? chunkArray(queryAttesters, MAX_QUERY_LIST_ITEMS)
+      : undefined;
 
   const descriptorPromises: Array<Promise<readonly ZhixuRecord[]>> = [];
   const attestationPromises: Array<Promise<readonly ZhixuAttestationRecord[]>> = [];
@@ -360,8 +635,23 @@ async function loadPlanRegistryEnrichment(
       );
     }
 
-    if (attesterBatches.length > 0) {
-      const uniquePlanIds = [...new Set(chainPlans.map((plan) => plan.planId))];
+    const uniquePlanIds = [...new Set(chainPlans.map((plan) => plan.planId))];
+    if (queryAttesters === undefined) {
+      for (const batchPlanIds of chunkArray(
+        uniquePlanIds,
+        MAX_UNFILTERED_ATTESTATION_PLAN_BATCH,
+      )) {
+        attestationPromises.push(
+          context.registry.listZhixuAttestations({
+            chainId,
+            planIds: batchPlanIds,
+            ...(query.asOf !== undefined ? { asOf: query.asOf.isoUtc } : {}),
+            latestPerPair: true,
+            limit: MAX_REGISTRY_BATCH_ROWS,
+          }),
+        );
+      }
+    } else if (attesterBatches !== undefined) {
       for (const attesterBatch of attesterBatches) {
         const planIdBatchSize = Math.min(
           MAX_QUERY_LIST_ITEMS,
@@ -406,7 +696,7 @@ async function loadPlanRegistryEnrichment(
   const latestByPlanAndAttester = new Map<string, ZhixuAttestationRecord>();
   for (const records of attestationBatches) {
     for (const record of records) {
-      if (!attesterSet.has(record.attesterAccount.toLowerCase())) {
+      if (attesterSet !== undefined && !attesterSet.has(record.attesterAccount.toLowerCase())) {
         continue;
       }
       if (
@@ -445,7 +735,7 @@ function collectLatestAttestationsForPlan(
   chainId: number,
   planId: Hex,
   planHash: Hex,
-  attesterSet: ReadonlySet<string>,
+  attesterSet: ReadonlySet<string> | undefined,
   asOf: ParsedIsoTimestamp | undefined,
 ): readonly ZhixuAttestationRecord[] {
   const normalizedPlanId = planId.toLowerCase();
@@ -460,7 +750,7 @@ function collectLatestAttestationsForPlan(
       continue;
     }
     const attesterKey = record.attesterAccount.toLowerCase();
-    if (!attesterSet.has(attesterKey)) {
+    if (attesterSet !== undefined && !attesterSet.has(attesterKey)) {
       continue;
     }
     if (asOf !== undefined && !isAttestedAtOrBefore(record.attestedAt, asOf.epochMs)) {
@@ -505,19 +795,18 @@ function verifyDescriptorAgainstPublisher(
   };
 }
 
-function mapZhixuAttestations(
+function prepareZhixuAttestations(
   records: readonly ZhixuAttestationRecord[],
-  identityState: ChainIdentityState,
-  verifiedDescriptor: StoreZhixuDescriptor | undefined,
-): readonly StoreZhixuAttestation[] {
+): readonly PreparedZhixuAttestation[] {
   return [...records]
     .sort(
       (left, right) =>
         left.attesterAccount.toLowerCase().localeCompare(right.attesterAccount.toLowerCase()) ||
         right.version - left.version,
     )
-    .map((record): StoreZhixuAttestation => {
-      const attestationUid = computeZhixuAttestationUid({
+    .map((record) => ({
+      record,
+      attestationUid: computeZhixuAttestationUid({
         chainId: record.chainId,
         planId: record.planId,
         planHash: record.planHash,
@@ -525,45 +814,63 @@ function mapZhixuAttestations(
         attesterAccount: record.attesterAccount,
         version: record.version,
         proofHash: record.proofHash,
-      });
-      const onChainRevokedAt = getAttestationOnChainRevokedAt(
-        identityState,
-        record.attesterAccount,
-        attestationUid,
-      );
-      const isOnChainRegistrar = isSupplierRegistrarAuthorized(
-        identityState,
-        record.attesterAccount,
-      );
-      const descriptorHash = normalizeOptionalNonZeroBytes32(record.descriptorHash);
-      const attesterSid = normalizeOptionalNonZeroBytes32(record.attesterSid);
-      return {
-        attestationUid,
-        version: record.version,
-        ...(descriptorHash !== undefined
-          ? {
-              descriptorHash,
-              descriptorMatchesCurrent: Boolean(
-                verifiedDescriptor?.descriptorHash &&
-                  verifiedDescriptor.descriptorHash.toLowerCase() === descriptorHash.toLowerCase(),
-              ),
-            }
-          : {}),
-        ...(attesterSid !== undefined ? { attesterSid } : {}),
-        attesterAccount: record.attesterAccount.toLowerCase() as Address,
-        isOnChainRegistrar,
-        ...(onChainRevokedAt !== undefined ? { onChainRevokedAt: String(onChainRevokedAt) } : {}),
-        attesterName: record.attesterName,
-        level: record.level,
-        status: onChainRevokedAt !== undefined ? "revoked" : record.status,
-        attestedAt: record.attestedAt,
-        ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}),
-        proofHash: record.proofHash.toLowerCase() as Hex,
-        ...(record.proofUri ? { proofUri: record.proofUri } : {}),
-        signature: record.signature.toLowerCase() as Hex,
-        createdAt: record.createdAt,
-      };
-    });
+      }),
+    }));
+}
+
+function mapZhixuAttestations(
+  prepared: readonly PreparedZhixuAttestation[],
+  revokedAtByKey: ReadonlyMap<string, number>,
+  verifiedDescriptor: StoreZhixuDescriptor | undefined,
+): readonly StoreZhixuAttestation[] {
+  return prepared.map(({ record, attestationUid }): StoreZhixuAttestation => {
+    const onChainRevokedAt = revokedAtByKey.get(
+      attestationRevocationKey(record.attesterAccount, attestationUid),
+    );
+    const descriptorHash = normalizeOptionalNonZeroBytes32(record.descriptorHash);
+    const attesterSid = normalizeOptionalNonZeroBytes32(record.attesterSid);
+    return {
+      attestationUid,
+      version: record.version,
+      ...(descriptorHash !== undefined
+        ? {
+            descriptorHash,
+            descriptorMatchesCurrent: Boolean(
+              verifiedDescriptor?.descriptorHash &&
+                verifiedDescriptor.descriptorHash.toLowerCase() === descriptorHash.toLowerCase(),
+            ),
+          }
+        : {}),
+      ...(attesterSid !== undefined ? { attesterSid } : {}),
+      attesterAccount: record.attesterAccount.toLowerCase() as Address,
+      ...(onChainRevokedAt !== undefined ? { onChainRevokedAt: String(onChainRevokedAt) } : {}),
+      attesterName: record.attesterName,
+      level: record.level,
+      status: onChainRevokedAt !== undefined ? "revoked" : record.status,
+      attestedAt: record.attestedAt,
+      ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}),
+      proofHash: record.proofHash.toLowerCase() as Hex,
+      ...(record.proofUri ? { proofUri: record.proofUri } : {}),
+      signature: record.signature.toLowerCase() as Hex,
+      createdAt: record.createdAt,
+    };
+  });
+}
+
+function mapVisibilityPolicyRecord(
+  record: VisibilityPolicyRecord,
+): StoreAdminVisibilityPolicyRecord {
+  return {
+    chainId: record.chainId,
+    planId: record.planId.toLowerCase() as Hex,
+    planHash: record.planHash.toLowerCase() as Hex,
+    version: record.version,
+    rules: record.rules,
+    rulesJson: record.rulesJson,
+    registeredBy: record.registeredBy.toLowerCase() as Address,
+    signature: record.signature.toLowerCase() as Hex,
+    createdAt: record.createdAt,
+  };
 }
 
 function buildPlanCatalogEntry(
@@ -705,66 +1012,6 @@ function parsePlanDetailQuery(
   };
 }
 
-function parseOptionalBytes32ListQuery(
-  raw: string | undefined,
-  field: string,
-):
-  | { readonly ok: true; readonly value?: readonly Hex[] }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  if (raw === undefined) {
-    return { ok: true };
-  }
-  const parts = raw.split(",").map((part) => part.trim());
-  if (
-    parts.length === 0 ||
-    parts.length > MAX_QUERY_LIST_ITEMS ||
-    parts.some((part) => part.length === 0)
-  ) {
-    return invalidQuery(
-      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated 32-byte hex values`,
-    );
-  }
-  const unique = new Set<Hex>();
-  for (const part of parts) {
-    const normalized = parseBytes32(part, field);
-    if (!normalized) {
-      return invalidQuery(`${field} must contain valid 32-byte hex values`);
-    }
-    unique.add(normalized);
-  }
-  return { ok: true, value: [...unique] };
-}
-
-function parseOptionalAddressListQuery(
-  raw: string | undefined,
-  field: string,
-):
-  | { readonly ok: true; readonly value?: readonly Address[] }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  if (raw === undefined) {
-    return { ok: true };
-  }
-  const parts = raw.split(",").map((part) => part.trim());
-  if (
-    parts.length === 0 ||
-    parts.length > MAX_QUERY_LIST_ITEMS ||
-    parts.some((part) => part.length === 0)
-  ) {
-    return invalidQuery(
-      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated EVM addresses`,
-    );
-  }
-  const unique = new Set<Address>();
-  for (const part of parts) {
-    const normalized = parseAddress(part, field);
-    if (!normalized) {
-      return invalidQuery(`${field} must contain valid EVM addresses`);
-    }
-    unique.add(normalized);
-  }
-  return { ok: true, value: [...unique] };
-}
-
 function parseOptionalIsoTimestampQuery(
   raw: string | undefined,
   field: string,
@@ -812,17 +1059,6 @@ function parseOptionalIsoTimestampQuery(
   }
   const isoUtc = timezone === "Z" ? trimmed : new Date(epochMs).toISOString();
   return { ok: true, value: { isoUtc, epochMs } };
-}
-
-function parseAddress(value: string, field: string): Address | undefined {
-  try {
-    return normalizeAddress(value, field);
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      return undefined;
-    }
-    throw error;
-  }
 }
 
 function descriptorLookupKey(

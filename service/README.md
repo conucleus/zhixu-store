@@ -1,22 +1,23 @@
 # @zhixu-store/service
 
-非用户面的 Store 只读、隐私披露留痕与批量锚定薄服务（见 [../STORE-CHARTER.md](../STORE-CHARTER.md)）。
+非用户面的 Store 只读、可见性策略镜像、隐私披露留痕与批量锚定薄服务（见 [../STORE-CHARTER.md](../STORE-CHARTER.md)）。
 
 ## 定位与边界
 
-- **承载职责**：供应商私密档案 / KYB 富集与可见性裁剪、秩序自述 / KYZ 目录读取、合规证明包组装、私密披露审计回执读写，以及未锚定披露回执的批量 Merkle 锚定。
+- **承载职责**：供应商档案 / KYB 富集与单单可见性裁剪、秩序自述 / KYZ 目录读取、发布方签名的 `VisibilityPolicyRecord` 公开读取与自助镜像写入、私密披露审计回执读写，以及未锚定披露回执的批量 Merkle 锚定（持久化 `anchorer`）。
 - **独占资源**：`ZHIXU_REGISTRY_DATABASE_URL` 对应的 `@zhixu-store/registry` 数据库读写访问权。
-- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 经 HTTP 读取；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；Store wire DTO 单源在 `@zhixu-store/contract`。
+- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 窄查询接口（`/chain/suppliers`、`/chain/plans`、`/chain/orders`、`/chain/compliance-anchor/*`、`/chain/sync-state`）经 HTTP 读取（列表参数按 ≤ 100 分片，`/chain/compliance-anchor/revocations` 完整消费 `nextCursor` 游标分页）；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；Store wire DTO 单源在 `@zhixu-store/contract`。
 
 ## HTTP 路由
 
 - `GET /healthz`
-- `GET /store/suppliers`
-- `GET /store/suppliers/:sid`
-- `GET /store/suppliers/:sid/disclosure-receipts`
-- `GET /store/plans`
-- `GET /store/plans/:planId`
-- `GET /store/compliance-proof-packs/:planId/:orderId`
+- `GET /store/suppliers`（未传 `?sids=` 时以本店已登记 Profile/KYB 的 SID 列表为目录基准；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项）
+- `GET /store/suppliers/:sid`（支持 `?registrars=`（上限 100 项）、`?planId=&orderId=`、`?minBlock=`；`public` Profile 免签名返回，私密主体或缺 Profile 时 fail-closed 并落库披露回执）
+- `GET /store/suppliers/:sid/disclosure-receipts`（需主体本人签名 `DisclosureRequest`）
+- `GET /store/plans`（支持 `?planIds=`、`?publishers=`、`?attesters=`、`?attestedOnly=`、`?asOf=`、`?region=`、`?category=`、`?capability=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；未传 `?attesters=` 时返回库内全部合法签名 KYZ）
+- `GET /store/plans/:planId`（支持 `?attesters=`（上限 100 项）、`?asOf=`、`?minBlock=`）
+- `GET /store/plans/:planId/visibility-policy`（公开读取链上计划当前发布方的最新 `VisibilityPolicyRecord`）
+- `POST /store/visibility-policies`（免 admin token 自助跨店镜像写入，强制 `Content-Type: application/json`；前置校验链上存在已 finalize 计划及 `chainId`/`planHash`/`publisher` 匹配，再验 EIP-712/EIP-1271 签名并强制版本严格递增与单键版本上限）
 - `POST /admin/store/zhixu-records`
 - `POST /admin/store/zhixu-attestations`
 - `POST /admin/store/visibility-policies`
@@ -31,14 +32,14 @@
 - `CHAIN_SERVICES_READ_URL`（必填）：`uvp-chain-services` 绝对 `http(s)` 读地址；非 `local` 环境下非 loopback 地址强制 `https`。
 - `ZHIXU_STORE_RUNTIME_ENV`（默认 `local`，当 `ZHIXU_STORE_HOST` 非 loopback 时必填）：`local | testnet | staging | production`。
 - `ZHIXU_STORE_HOST`（默认 `127.0.0.1`）、`ZHIXU_STORE_PORT`（默认 `8789`）。
-- `ZHIXU_STORE_ADMIN_TOKEN_HASHES`（可选，非 `local` 或非 loopback 监听地址启用管理写入时必填）：逗号分隔的 64 位十六进制 SHA-256 哈希；用于校验 `Authorization: Bearer <token>` 或 `x-zhixu-admin-token`，未配置时写接口 fail-closed 返回 `403`；`POST /admin/store/*` 强制要求 `Content-Type: application/json`。
+- `ZHIXU_STORE_ADMIN_TOKEN_HASHES`（可选，非 `local` 或非 loopback 监听地址启用管理写入时必填）：逗号分隔的 64 位十六进制 SHA-256 哈希；用于校验 `Authorization: Bearer <token>` 或 `x-zhixu-admin-token`，未配置时管理写接口 fail-closed 返回 `403`；所有 `POST` 路由均强制要求 `Content-Type: application/json`。
 - `ZHIXU_STORE_CORS_ALLOWED_ORIGINS`（可选）：逗号分隔的允许 Origin 列表。
 - `ZHIXU_STORE_MIGRATIONS_AUTO_RUN`（默认 `false`）：启动时是否自动执行 `@zhixu-store/registry` 迁移。
 - `CHAIN_SERVICES_READ_TIMEOUT_MS`（可选）：读链服务 HTTP 超时毫秒数。
-- `UVP_CHAIN_ID`（可选）：链 ID 回退值（在 `anchor-keeper` 中显式设置时会与 RPC `eth_chainId` 对拍）。
+- `UVP_CHAIN_ID`（可选）：链 ID（未设置时按需经 `/chain/sync-state` 解析；在 `anchor-keeper` 中显式设置时会与 RPC `eth_chainId` 对拍）。
 - `UVP_RPC_URL`（可选，`UVP_STAGE_VIEW_DELEGATE_ENABLED=true` 或 `anchor-keeper` CLI 必填）：用于只读 EIP-1271 验签与可选 `stageViewDelegate`。
 - `UVP_STAGE_VIEW_DELEGATE_ENABLED`（默认 `false`）：启用链上阶段视图委托检查（需配置 `UVP_RPC_URL`）。
-- `UVP_COMPLIANCE_ANCHOR_ADDRESS`、`ZHIXU_ANCHORER_PRIVATE_KEY`（`anchor-keeper` CLI 必填，地址不可为零地址）：批量锚定披露回执 Merkle root 到 `UVPComplianceAnchor`。
+- `UVP_COMPLIANCE_ANCHOR_ADDRESS`、`ZHIXU_ANCHORER_PRIVATE_KEY`（`anchor-keeper` CLI 必填，地址不可为零地址）：批量锚定披露回执 Merkle root 到 `UVPComplianceAnchor` 并将 `anchorer` 落库。
 
 ## 运行与验证
 

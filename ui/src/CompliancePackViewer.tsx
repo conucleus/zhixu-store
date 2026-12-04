@@ -1,17 +1,30 @@
 // Dual-mode compliance proof pack viewer supporting raw store mode and
-// presenter-enriched ComplianceBundle mode without parsing fileResource contents.
-// Store DTOs are single-sourced in @zhixu-store/contract; bundle and
-// verification types are single-sourced in @zhixu-store/client.
+// presenter-enriched ComplianceBundle mode. Surfaces on-chain fact check
+// status, rule/template certifications (plans[]), participant profiles &
+// credentials, 3-state fail-closed document verification
+// (matched / mismatch / unverified_no_content), and federated disclosure
+// receipts. Store DTOs are single-sourced in @zhixu-store/contract; bundle
+// and verification types are single-sourced in @zhixu-store/client.
 
-import type {
-  ComplianceBundle,
-  ComplianceBundleFileResourcePresentation,
-  ComplianceBundleMilestonePresentation,
-  ComplianceBundleRolePresentation,
-  ComplianceBundleVerificationResult,
+import {
+  complianceDocumentContentKey,
+  type ComplianceBundle,
+  type ComplianceBundleFileResourcePresentation,
+  type ComplianceBundleMilestonePresentation,
+  type ComplianceBundleRolePresentation,
+  type ComplianceBundleVerificationResult,
+  type DocumentContentVerificationResult,
+  type DocumentContentVerificationStatus,
 } from "@zhixu-store/client/compliance";
 import type { ComplianceProofPackVerificationResult } from "@zhixu-store/client/store-read";
-import type { StoreComplianceProofPack } from "@zhixu-store/contract";
+import type { StoreComplianceProofPack, StoreDisclosureReceipt } from "@zhixu-store/contract";
+import { DisclosureReceiptsTable } from "./DisclosureReceiptsTable.js";
+
+const DOCUMENT_STATUS_LABELS: Readonly<Record<DocumentContentVerificationStatus, string>> = {
+  matched: "File matches record",
+  mismatch: "File does not match record",
+  unverified_no_content: "File not provided for check",
+};
 
 export interface CompliancePackViewerProps {
   readonly bundle?: ComplianceBundle;
@@ -20,21 +33,14 @@ export interface CompliancePackViewerProps {
     | ComplianceProofPackVerificationResult
     | ComplianceBundleVerificationResult;
   readonly onExportJson?: (payload: ComplianceBundle | StoreComplianceProofPack) => void;
+  readonly onExportReceipt?: (receipt: StoreDisclosureReceipt) => void;
   readonly className?: string;
 }
 
-function readDisclosureReceiptAnchoredAt(
-  verification:
-    | ComplianceProofPackVerificationResult
-    | ComplianceBundleVerificationResult
-    | undefined,
-): number | undefined {
-  if (verification === undefined) {
-    return undefined;
-  }
-  return "proofPackVerification" in verification
-    ? verification.proofPackVerification.disclosureReceiptAnchoredAt
-    : verification.disclosureReceiptAnchoredAt;
+function isBundleVerificationResult(
+  verification: ComplianceProofPackVerificationResult | ComplianceBundleVerificationResult,
+): verification is ComplianceBundleVerificationResult {
+  return "proofPackResult" in verification;
 }
 
 function roleKey(sid: string, planId: string, orderId: string, stageId: string): string {
@@ -51,15 +57,12 @@ function milestoneKey(
   return `${planId.toLowerCase()}:${orderId.toLowerCase()}:${sourceId.toLowerCase()}:${signalId.toLowerCase()}:${stageId?.toLowerCase() ?? ""}`;
 }
 
-function fileResourceKey(planId: string, orderId: string, stageId: string, fileKey: string): string {
-  return `${planId.toLowerCase()}:${orderId.toLowerCase()}:${stageId.toLowerCase()}:${fileKey}`;
-}
-
 export function CompliancePackViewer({
   bundle,
   proofPack,
   verification,
   onExportJson,
+  onExportReceipt,
   className,
 }: CompliancePackViewerProps) {
   const resolvedPack = bundle?.rawProofPack ?? proofPack;
@@ -74,16 +77,26 @@ export function CompliancePackViewer({
         data-uvp-empty="true"
         className={className}
       >
-        暂无合规证明包数据
+        No compliance record available
       </section>
     );
   }
+
+  const bundleVerification =
+    resolvedVerification !== undefined && isBundleVerificationResult(resolvedVerification)
+      ? resolvedVerification
+      : undefined;
+  const proofPackResult: ComplianceProofPackVerificationResult | undefined =
+    resolvedVerification === undefined
+      ? undefined
+      : isBundleVerificationResult(resolvedVerification)
+        ? resolvedVerification.proofPackResult
+        : resolvedVerification;
 
   const roleMap = new Map<string, ComplianceBundleRolePresentation>();
   const milestoneMap = new Map<string, ComplianceBundleMilestonePresentation>();
   const fileResourceMap = new Map<string, ComplianceBundleFileResourcePresentation>();
 
-  const mismatchedFileKeys: string[] = [];
   if (presentation !== undefined) {
     for (const item of presentation.roles) {
       roleMap.set(roleKey(item.sid, item.planId, item.orderId, item.stageId), item);
@@ -95,33 +108,100 @@ export function CompliancePackViewer({
       );
     }
     for (const item of presentation.fileResources) {
-      fileResourceMap.set(
-        fileResourceKey(item.planId, item.orderId, item.stageId, item.fileKey),
-        item,
-      );
-      if (item.contentHashMatches === false) {
-        mismatchedFileKeys.push(item.fileKey);
-      }
+      fileResourceMap.set(complianceDocumentContentKey(item), item);
+    }
+  }
+
+  const docVerificationMap = new Map<string, DocumentContentVerificationResult>();
+  if (bundleVerification !== undefined) {
+    for (const doc of bundleVerification.documentVerifications) {
+      docVerificationMap.set(complianceDocumentContentKey(doc), doc);
     }
   }
 
   const verificationErrors: string[] = [...(resolvedVerification?.errors ?? [])];
-  for (const fileKey of mismatchedFileKeys) {
-    const errorCode = `bundle_file_resource_hash_mismatch:${fileKey}`;
-    if (!verificationErrors.includes(errorCode)) {
-      verificationErrors.push(errorCode);
-    }
-  }
+  let fallbackMatchedCount = 0;
+  let fallbackUnverifiedCount = 0;
+  let fallbackMismatchedCount = 0;
 
-  const disclosureReceiptAnchoredAt = readDisclosureReceiptAnchoredAt(resolvedVerification);
+  const resolvedDocuments = resolvedPack.documentFingerprints.map((fp) => {
+    const key = complianceDocumentContentKey(fp);
+    const resolvedResource = fileResourceMap.get(key);
+    const docVerification = docVerificationMap.get(key);
+
+    let status: DocumentContentVerificationStatus;
+    if (docVerification !== undefined) {
+      status = docVerification.status;
+    } else if (resolvedResource?.contentHashMatches === false) {
+      status = "mismatch";
+      const mismatchError = `document_content_mismatch:${key}`;
+      if (!verificationErrors.includes(mismatchError)) {
+        verificationErrors.push(mismatchError);
+      }
+    } else {
+      status = "unverified_no_content";
+    }
+
+    if (status === "matched") {
+      fallbackMatchedCount += 1;
+    } else if (status === "mismatch") {
+      fallbackMismatchedCount += 1;
+    } else {
+      fallbackUnverifiedCount += 1;
+    }
+
+    return {
+      key,
+      fingerprint: fp,
+      resource: resolvedResource,
+      verification: docVerification,
+      status,
+    };
+  });
+
+  const matchedDocumentCount = bundleVerification?.matchedDocumentCount ?? fallbackMatchedCount;
+  const unverifiedDocumentCount =
+    bundleVerification?.unverifiedDocumentCount ?? fallbackUnverifiedCount;
+  const mismatchedDocumentCount =
+    bundleVerification?.mismatchedDocumentCount ?? fallbackMismatchedCount;
+
   const verificationStatus =
-    mismatchedFileKeys.length > 0
+    mismatchedDocumentCount > 0
       ? "invalid"
       : resolvedVerification === undefined
         ? "unverified"
         : resolvedVerification.valid
           ? "valid"
           : "invalid";
+
+  const chainFactsVerified = proofPackResult?.chainFactsVerified === true;
+  const untrustedPlanIdSet = new Set(
+    (proofPackResult?.untrustedPlanIds ?? []).map((id) => id.toLowerCase()),
+  );
+  const untrustedParticipantSidSet = new Set(
+    (proofPackResult?.untrustedParticipantSids ?? []).map((sid) => sid.toLowerCase()),
+  );
+  const revokedUidSet = new Set(
+    (proofPackResult?.onChainRevokedUids ?? []).map((uid) => uid.toLowerCase()),
+  );
+
+  const planNameByIdLower = new Map<string, string>();
+  for (const plan of resolvedPack.plans) {
+    if (plan.descriptor?.displayName !== undefined) {
+      planNameByIdLower.set(plan.planId.toLowerCase(), plan.descriptor.displayName);
+    }
+  }
+
+  const participantLabels: Record<string, string> = {};
+  for (const participant of resolvedPack.participants) {
+    if (participant.profile?.displayName !== undefined) {
+      participantLabels[participant.sid] = participant.profile.displayName;
+      participantLabels[participant.sid.toLowerCase()] = participant.profile.displayName;
+    }
+  }
+
+  const payloadScheme =
+    bundleVerification?.payloadVerificationScheme ?? bundle?.payloadVerificationScheme;
 
   return (
     <article
@@ -135,39 +215,29 @@ export function CompliancePackViewer({
       >
         <div data-uvp-field="verification-badge" data-uvp-badge={verificationStatus}>
           {verificationStatus === "valid"
-            ? "验真通过"
+            ? "Verified"
             : verificationStatus === "invalid"
-              ? "验真失败"
-              : "未验真"}
+              ? "Verification failed"
+              : "Not verified"}
         </div>
 
-        <dl data-uvp-section="verification-meta">
-          <dt>packHash</dt>
-          <dd data-uvp-field="pack-hash">{resolvedPack.packHash}</dd>
-          {resolvedPack.asOfBlock !== undefined ? (
-            <>
-              <dt>asOfBlock</dt>
-              <dd data-uvp-field="as-of-block">{resolvedPack.asOfBlock}</dd>
-            </>
-          ) : null}
-          {disclosureReceiptAnchoredAt !== undefined ? (
-            <>
-              <dt>disclosureReceiptAnchoredAt</dt>
-              <dd data-uvp-field="disclosure-receipt-anchored-at">
-                {disclosureReceiptAnchoredAt}
-              </dd>
-            </>
-          ) : null}
-        </dl>
+        <p
+          data-uvp-field="chain-facts-status"
+          data-uvp-chain-facts-verified={chainFactsVerified ? "true" : "false"}
+        >
+          {proofPackResult === undefined
+            ? "Chain records not checked"
+            : chainFactsVerified
+              ? "Verified on chain"
+              : "Offline verification only — chain records not checked"}
+        </p>
 
         {verificationErrors.length > 0 ? (
-          <ul data-uvp-field="verification-errors">
-            {verificationErrors.map((errorCode, index) => (
-              <li key={`${errorCode}:${index}`} data-uvp-error-code={errorCode}>
-                {errorCode}
-              </li>
-            ))}
-          </ul>
+          <p role="alert" data-uvp-field="verification-issues-summary">
+            {verificationErrors.length === 1
+              ? "1 verification issue found."
+              : `${verificationErrors.length} verification issues found.`}
+          </p>
         ) : null}
 
         {onExportJson !== undefined && exportPayload !== undefined ? (
@@ -176,189 +246,488 @@ export function CompliancePackViewer({
             data-uvp-action="export-json"
             onClick={() => onExportJson(exportPayload)}
           >
-            导出 JSON
+            Export JSON
           </button>
         ) : null}
-      </header>
 
-      <section data-uvp-section="orders">
-        <h3>订单与里程碑</h3>
-        {resolvedPack.orders.map((order) => (
-          <div
-            key={`${order.planId}:${order.orderId}`}
-            data-uvp-item="order"
-            data-uvp-relation={order.relationToRoot}
-          >
-            <dl>
-              <dt>planId</dt>
-              <dd data-uvp-field="plan-id">{order.planId}</dd>
-              <dt>orderId</dt>
-              <dd data-uvp-field="order-id">{order.orderId}</dd>
-              <dt>relation</dt>
-              <dd data-uvp-field="relation">{order.relationToRoot}</dd>
-            </dl>
-            <ul data-uvp-list="milestones">
-              {order.milestones.map((milestone, index) => {
-                const presentedMilestone = milestoneMap.get(
-                  milestoneKey(
-                    order.planId,
-                    order.orderId,
-                    milestone.sourceId,
-                    milestone.signalId,
-                    milestone.stageId,
-                  ),
-                );
-                return (
-                  <li
-                    key={`${milestone.sourceId}:${milestone.signalId}:${milestone.provenance.transactionHash}:${index}`}
-                    data-uvp-item="milestone"
-                  >
-                    {presentedMilestone !== undefined ? (
-                      <>
-                        <strong data-uvp-field="milestone-title">{presentedMilestone.title}</strong>
-                        {presentedMilestone.summary !== undefined ? (
-                          <p data-uvp-field="milestone-summary">{presentedMilestone.summary}</p>
-                        ) : null}
-                      </>
-                    ) : (
-                      <>
-                        <span data-uvp-field="milestone-source-id">{milestone.sourceId}</span>
-                        <span data-uvp-field="milestone-signal-id">{milestone.signalId}</span>
-                        {milestone.stageId !== undefined ? (
-                          <span data-uvp-field="milestone-stage-id">{milestone.stageId}</span>
-                        ) : null}
-                      </>
-                    )}
-                    <span data-uvp-field="milestone-submitter">{milestone.submitter}</span>
-                    <span data-uvp-field="milestone-payload-hash">{milestone.payloadHash}</span>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ))}
-      </section>
+        <details data-uvp-section="technical-details">
+          <summary>Technical details</summary>
+          <dl data-uvp-section="verification-meta">
+            <dt>Generated at</dt>
+            <dd data-uvp-field="generated-at">{resolvedPack.generatedAt}</dd>
+            <dt>Pack hash</dt>
+            <dd data-uvp-field="pack-hash">{resolvedPack.packHash}</dd>
+            {resolvedPack.asOfBlock !== undefined ? (
+              <>
+                <dt>Block number</dt>
+                <dd data-uvp-field="as-of-block">{resolvedPack.asOfBlock}</dd>
+              </>
+            ) : null}
+            {resolvedPack.blockHash !== undefined ? (
+              <>
+                <dt>Block hash</dt>
+                <dd data-uvp-field="block-hash">{resolvedPack.blockHash}</dd>
+              </>
+            ) : null}
+            {payloadScheme !== undefined ? (
+              <>
+                <dt>Document verification scheme</dt>
+                <dd data-uvp-field="payload-verification-scheme">{payloadScheme}</dd>
+              </>
+            ) : null}
+          </dl>
 
-      <section data-uvp-section="participants">
-        <h3>参与方与 KYB 背书</h3>
-        {resolvedPack.participants.map((participant) => (
-          <div
-            key={participant.sid}
-            data-uvp-item="participant"
-            data-uvp-status={participant.onChainStatus}
-          >
-            <dl>
-              <dt>SID</dt>
-              <dd data-uvp-field="sid">{participant.sid}</dd>
-              {participant.account !== undefined ? (
-                <>
-                  <dt>账户</dt>
-                  <dd data-uvp-field="account">{participant.account}</dd>
-                </>
-              ) : null}
-              <dt>链上状态</dt>
-              <dd data-uvp-field="onchain-status">{participant.onChainStatus}</dd>
-              {participant.profile?.displayName !== undefined ? (
-                <>
-                  <dt>档案名称</dt>
-                  <dd data-uvp-field="display-name">{participant.profile.displayName}</dd>
-                </>
-              ) : null}
-            </dl>
-
-            <ul data-uvp-list="roles">
-              {participant.roles.map((role) => {
-                const presentedRole = roleMap.get(
-                  roleKey(participant.sid, role.planId, role.orderId, role.stageId),
-                );
-                return (
-                  <li
-                    key={`${role.planId}:${role.orderId}:${role.stageId}`}
-                    data-uvp-item="role"
-                  >
-                    {presentedRole !== undefined ? (
-                      <span data-uvp-field="role-label">{presentedRole.label}</span>
-                    ) : (
-                      <span data-uvp-field="role-stage-id">{role.stageId}</span>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-
-            <ul data-uvp-list="kyb-attestations">
-              {participant.kybAttestations.map((kyb) => (
-                <li
-                  key={`${kyb.attestationUid}:${kyb.version}`}
-                  data-uvp-item="kyb-attestation"
-                  data-uvp-kyb-status={kyb.status}
-                >
-                  <span data-uvp-field="kyb-attestation-uid">{kyb.attestationUid}</span>
-                  <span data-uvp-field="kyb-registrar-name">{kyb.registrarName}</span>
-                  <span data-uvp-field="kyb-level">{kyb.level}</span>
-                  <span data-uvp-field="kyb-status">{kyb.status}</span>
-                  <span
-                    data-uvp-field="kyb-registrar-authorized"
-                    data-uvp-value={String(kyb.registrarAuthorized)}
-                  >
-                    {kyb.registrarAuthorized ? "授权有效" : "未授权"}
-                  </span>
-                  {kyb.authorizedAtEvent !== undefined ? (
-                    <span
-                      data-uvp-field="kyb-authorized-at-event"
-                      data-uvp-value={String(kyb.authorizedAtEvent)}
-                    >
-                      {kyb.authorizedAtEvent ? "签发时已授权" : "签发时未授权"}
-                    </span>
-                  ) : null}
-                  {kyb.onChainRevokedAt !== undefined ? (
-                    <span data-uvp-field="kyb-onchain-revoked-at">{kyb.onChainRevokedAt}</span>
-                  ) : null}
+          {verificationErrors.length > 0 ? (
+            <ul data-uvp-field="verification-errors">
+              {verificationErrors.map((errorCode, index) => (
+                <li key={`${errorCode}:${index}`} data-uvp-error-code={errorCode}>
+                  {errorCode}
                 </li>
               ))}
             </ul>
-          </div>
-        ))}
+          ) : null}
+        </details>
+      </header>
+
+      <section data-uvp-section="plans">
+        <h3>Rules &amp; templates</h3>
+        {resolvedPack.plans.length === 0 ? (
+          <p data-uvp-empty="true">No rule records included.</p>
+        ) : (
+          resolvedPack.plans.map((plan) => {
+            const hasActiveAttestation = plan.attestations.some(
+              (att) =>
+                att.status === "attested" &&
+                att.onChainRevokedAt === undefined &&
+                !revokedUidSet.has(att.attestationUid.toLowerCase()),
+            );
+            const planTrustStatus =
+              proofPackResult === undefined
+                ? "unverified"
+                : untrustedPlanIdSet.has(plan.planId.toLowerCase()) || !hasActiveAttestation
+                  ? "untrusted"
+                  : "trusted";
+
+            return (
+              <div
+                key={plan.planId}
+                data-uvp-item="plan"
+                data-uvp-trust-status={planTrustStatus}
+              >
+                <div>
+                  <strong data-uvp-field="plan-display-name">
+                    {plan.descriptor?.displayName ?? "Unnamed rule"}
+                  </strong>{" "}
+                  <span data-uvp-field="plan-trust-status" data-uvp-badge={planTrustStatus}>
+                    {planTrustStatus === "trusted"
+                      ? "Certified by trusted authority"
+                      : planTrustStatus === "untrusted"
+                        ? "Not certified by a trusted authority"
+                        : "Not verified"}
+                  </span>
+                </div>
+
+                {plan.descriptor !== undefined ? (
+                  <dl data-uvp-section="plan-descriptor">
+                    {plan.descriptor.regions.length > 0 ? (
+                      <>
+                        <dt>Regions</dt>
+                        <dd data-uvp-field="plan-regions">{plan.descriptor.regions.join(", ")}</dd>
+                      </>
+                    ) : null}
+                    {plan.descriptor.categories.length > 0 ? (
+                      <>
+                        <dt>Categories</dt>
+                        <dd data-uvp-field="plan-categories">
+                          {plan.descriptor.categories.join(", ")}
+                        </dd>
+                      </>
+                    ) : null}
+                    {plan.descriptor.capabilities.length > 0 ? (
+                      <>
+                        <dt>Capabilities</dt>
+                        <dd data-uvp-field="plan-capabilities">
+                          {plan.descriptor.capabilities.join(", ")}
+                        </dd>
+                      </>
+                    ) : null}
+                  </dl>
+                ) : null}
+
+                {plan.attestations.length > 0 ? (
+                  <ul data-uvp-list="plan-attestations">
+                    {plan.attestations.map((att) => {
+                      const isRevoked =
+                        att.status === "revoked" ||
+                        att.onChainRevokedAt !== undefined ||
+                        revokedUidSet.has(att.attestationUid.toLowerCase());
+                      const effectiveStatus = isRevoked ? "revoked" : att.status;
+                      return (
+                        <li
+                          key={`${att.attestationUid}:${att.version}`}
+                          data-uvp-item="plan-attestation"
+                          data-uvp-attestation-status={effectiveStatus}
+                        >
+                          <span data-uvp-field="attester-name">{att.attesterName}</span>{" "}
+                          <span data-uvp-field="attestation-level">{att.level}</span>{" "}
+                          <span data-uvp-field="attestation-status">
+                            {isRevoked ? "Revoked" : "Active"}
+                          </span>
+                          {att.descriptorMatchesCurrent === false ? (
+                            <span data-uvp-field="descriptor-version-mismatch">
+                              {" "}
+                              (Issued for an older version)
+                            </span>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+
+                <details data-uvp-section="technical-details">
+                  <summary>Technical details</summary>
+                  <dl>
+                    <dt>Rule ID</dt>
+                    <dd data-uvp-field="plan-id">{plan.planId}</dd>
+                    <dt>Rule hash</dt>
+                    <dd data-uvp-field="plan-hash">{plan.planHash}</dd>
+                    {plan.publisher !== undefined ? (
+                      <>
+                        <dt>Publisher</dt>
+                        <dd data-uvp-field="plan-publisher">{plan.publisher}</dd>
+                      </>
+                    ) : null}
+                    {plan.descriptor?.descriptorHash !== undefined ? (
+                      <>
+                        <dt>Descriptor hash</dt>
+                        <dd data-uvp-field="descriptor-hash">{plan.descriptor.descriptorHash}</dd>
+                      </>
+                    ) : null}
+                  </dl>
+                  {plan.attestations.length > 0 ? (
+                    <ul>
+                      {plan.attestations.map((att) => (
+                        <li key={`${att.attestationUid}:${att.version}`}>
+                          <span data-uvp-field="plan-attestation-uid">{att.attestationUid}</span>{" "}
+                          <span data-uvp-field="attester-account">{att.attesterAccount}</span>
+                          {att.onChainRevokedAt !== undefined ? (
+                            <>
+                              {" "}
+                              <span data-uvp-field="plan-onchain-revoked-at">
+                                {att.onChainRevokedAt}
+                              </span>
+                            </>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </details>
+              </div>
+            );
+          })
+        )}
+      </section>
+
+      <section data-uvp-section="orders">
+        <h3>Orders &amp; milestones</h3>
+        {resolvedPack.orders.map((order) => {
+          const planTitle = planNameByIdLower.get(order.planId.toLowerCase());
+          return (
+            <div
+              key={`${order.planId}:${order.orderId}`}
+              data-uvp-item="order"
+              data-uvp-relation={order.relationToRoot}
+            >
+              <div>
+                {planTitle !== undefined ? (
+                  <strong data-uvp-field="order-plan-name">{planTitle}</strong>
+                ) : null}{" "}
+                <span data-uvp-field="relation">
+                  {order.relationToRoot === "root" ? "Primary order" : "Linked order"}
+                </span>
+              </div>
+
+              <ul data-uvp-list="milestones">
+                {order.milestones.map((milestone, index) => {
+                  const presentedMilestone = milestoneMap.get(
+                    milestoneKey(
+                      order.planId,
+                      order.orderId,
+                      milestone.sourceId,
+                      milestone.signalId,
+                      milestone.stageId,
+                    ),
+                  );
+                  return (
+                    <li
+                      key={`${milestone.sourceId}:${milestone.signalId}:${milestone.provenance.transactionHash}:${index}`}
+                      data-uvp-item="milestone"
+                    >
+                      {presentedMilestone !== undefined ? (
+                        <>
+                          <strong data-uvp-field="milestone-title">
+                            {presentedMilestone.title}
+                          </strong>
+                          {presentedMilestone.summary !== undefined ? (
+                            <p data-uvp-field="milestone-summary">{presentedMilestone.summary}</p>
+                          ) : null}
+                        </>
+                      ) : (
+                        <span data-uvp-field="milestone-title">Recorded milestone</span>
+                      )}
+                      <details data-uvp-section="technical-details">
+                        <summary>Technical details</summary>
+                        <dl>
+                          <dt>Source ID</dt>
+                          <dd data-uvp-field="milestone-source-id">{milestone.sourceId}</dd>
+                          <dt>Signal ID</dt>
+                          <dd data-uvp-field="milestone-signal-id">{milestone.signalId}</dd>
+                          {milestone.stageId !== undefined ? (
+                            <>
+                              <dt>Stage ID</dt>
+                              <dd data-uvp-field="milestone-stage-id">{milestone.stageId}</dd>
+                            </>
+                          ) : null}
+                          <dt>Submitter</dt>
+                          <dd data-uvp-field="milestone-submitter">{milestone.submitter}</dd>
+                          <dt>Payload hash</dt>
+                          <dd data-uvp-field="milestone-payload-hash">{milestone.payloadHash}</dd>
+                        </dl>
+                      </details>
+                    </li>
+                  );
+                })}
+              </ul>
+
+              <details data-uvp-section="technical-details">
+                <summary>Technical details</summary>
+                <dl>
+                  <dt>Rule ID</dt>
+                  <dd data-uvp-field="plan-id">{order.planId}</dd>
+                  <dt>Order ID</dt>
+                  <dd data-uvp-field="order-id">{order.orderId}</dd>
+                </dl>
+              </details>
+            </div>
+          );
+        })}
+      </section>
+
+      <section data-uvp-section="participants">
+        <h3>Participants &amp; credentials</h3>
+        {resolvedPack.participants.map((participant) => {
+          const hasActiveKyb = participant.kybAttestations.some(
+            (kyb) =>
+              kyb.status === "attested" &&
+              kyb.onChainRevokedAt === undefined &&
+              !revokedUidSet.has(kyb.attestationUid.toLowerCase()),
+          );
+          const participantTrustStatus =
+            proofPackResult === undefined
+              ? "unverified"
+              : untrustedParticipantSidSet.has(participant.sid.toLowerCase()) || !hasActiveKyb
+                ? "untrusted"
+                : "trusted";
+
+          return (
+            <div
+              key={participant.sid}
+              data-uvp-item="participant"
+              data-uvp-status={participant.onChainStatus}
+              data-uvp-trust-status={participantTrustStatus}
+            >
+              <div>
+                <strong data-uvp-field="display-name">
+                  {participant.profile?.displayName ?? "Unnamed participant"}
+                </strong>{" "}
+                <span
+                  data-uvp-field="participant-trust-status"
+                  data-uvp-badge={participantTrustStatus}
+                >
+                  {participantTrustStatus === "trusted"
+                    ? "Verified by trusted authority"
+                    : participantTrustStatus === "untrusted"
+                      ? "Not verified by a trusted authority"
+                      : "Not verified"}
+                </span>{" "}
+                <span data-uvp-field="onchain-status">
+                  {participant.onChainStatus === "active"
+                    ? "Registered on chain"
+                    : "Registration status unknown"}
+                </span>
+              </div>
+
+              {participant.roles.length > 0 ? (
+                <ul data-uvp-list="roles">
+                  {participant.roles.map((role) => {
+                    const presentedRole = roleMap.get(
+                      roleKey(participant.sid, role.planId, role.orderId, role.stageId),
+                    );
+                    return (
+                      <li
+                        key={`${role.planId}:${role.orderId}:${role.stageId}`}
+                        data-uvp-item="role"
+                      >
+                        <span data-uvp-field="role-label">
+                          {presentedRole?.label ?? "Assigned role"}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+
+              {participant.kybAttestations.length > 0 ? (
+                <ul data-uvp-list="kyb-attestations">
+                  {participant.kybAttestations.map((kyb) => {
+                    const isRevoked =
+                      kyb.status === "revoked" ||
+                      kyb.onChainRevokedAt !== undefined ||
+                      revokedUidSet.has(kyb.attestationUid.toLowerCase());
+                    const effectiveStatus = isRevoked ? "revoked" : kyb.status;
+                    return (
+                      <li
+                        key={`${kyb.attestationUid}:${kyb.version}`}
+                        data-uvp-item="kyb-attestation"
+                        data-uvp-kyb-status={effectiveStatus}
+                      >
+                        <span data-uvp-field="kyb-registrar-name">{kyb.registrarName}</span>{" "}
+                        <span data-uvp-field="kyb-level">{kyb.level}</span>{" "}
+                        <span data-uvp-field="kyb-status">{isRevoked ? "Revoked" : "Active"}</span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
+
+              <details data-uvp-section="technical-details">
+                <summary>Technical details</summary>
+                <dl>
+                  <dt>Supplier ID</dt>
+                  <dd data-uvp-field="sid">{participant.sid}</dd>
+                  {participant.account !== undefined ? (
+                    <>
+                      <dt>Account</dt>
+                      <dd data-uvp-field="account">{participant.account}</dd>
+                    </>
+                  ) : null}
+                  {participant.roles.length > 0 ? (
+                    <>
+                      <dt>Role stages</dt>
+                      <dd>
+                        <ul>
+                          {participant.roles.map((role) => (
+                            <li
+                              key={`${role.planId}:${role.orderId}:${role.stageId}`}
+                              data-uvp-field="role-stage-id"
+                            >
+                              {role.stageId}
+                            </li>
+                          ))}
+                        </ul>
+                      </dd>
+                    </>
+                  ) : null}
+                </dl>
+                {participant.kybAttestations.length > 0 ? (
+                  <ul>
+                    {participant.kybAttestations.map((kyb) => (
+                      <li key={`${kyb.attestationUid}:${kyb.version}`}>
+                        <span data-uvp-field="kyb-attestation-uid">{kyb.attestationUid}</span>{" "}
+                        <span data-uvp-field="kyb-registrar-account">{kyb.registrarAccount}</span>
+                        {kyb.onChainRevokedAt !== undefined ? (
+                          <>
+                            {" "}
+                            <span data-uvp-field="kyb-onchain-revoked-at">
+                              {kyb.onChainRevokedAt}
+                            </span>
+                          </>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </details>
+            </div>
+          );
+        })}
       </section>
 
       <section data-uvp-section="document-fingerprints">
-        <h3>文档指纹</h3>
+        <h3>Documents</h3>
+        <div data-uvp-section="document-verification-summary">
+          <span data-uvp-field="matched-document-count" data-uvp-count={matchedDocumentCount}>
+            Matched: {matchedDocumentCount}
+          </span>{" "}
+          <span data-uvp-field="unverified-document-count" data-uvp-count={unverifiedDocumentCount}>
+            Not provided: {unverifiedDocumentCount}
+          </span>{" "}
+          <span data-uvp-field="mismatched-document-count" data-uvp-count={mismatchedDocumentCount}>
+            Mismatched: {mismatchedDocumentCount}
+          </span>
+        </div>
+
         <ul data-uvp-list="document-fingerprints">
-          {resolvedPack.documentFingerprints.map((fp) => {
-            const resolvedResource = fileResourceMap.get(
-              fileResourceKey(fp.planId, fp.orderId, fp.stageId, fp.fileKey),
-            );
-            return (
-              <li
-                key={`${fp.planId}:${fp.orderId}:${fp.stageId}:${fp.fileKey}`}
-                data-uvp-item="document-fingerprint"
-              >
-                {resolvedResource !== undefined ? (
-                  <>
-                    <strong data-uvp-field="file-resource-title">{resolvedResource.title}</strong>
-                    {resolvedResource.mimeType !== undefined ? (
-                      <span data-uvp-field="file-resource-mime-type">
-                        {resolvedResource.mimeType}
-                      </span>
-                    ) : null}
-                    {resolvedResource.contentHashMatches !== undefined ? (
-                      <span
-                        data-uvp-field="content-hash-match"
-                        data-uvp-hash-match={resolvedResource.contentHashMatches ? "true" : "false"}
-                      >
-                        {resolvedResource.contentHashMatches ? "内容哈希校验通过" : "内容哈希不匹配"}
-                      </span>
-                    ) : null}
-                  </>
-                ) : (
-                  <span data-uvp-field="fingerprint-stage-id">{fp.stageId}</span>
-                )}
-                <span data-uvp-field="fingerprint-file-key">{fp.fileKey}</span>
-                <code data-uvp-field="fingerprint-hash">{fp.payload}</code>
-              </li>
-            );
-          })}
+          {resolvedDocuments.map(({ key, fingerprint: fp, resource, verification: docVer, status }) => (
+            <li
+              key={key}
+              data-uvp-item="document-fingerprint"
+              data-uvp-document-status={status}
+            >
+              <strong data-uvp-field="file-resource-title">
+                {resource?.title ?? fp.fileKey}
+              </strong>
+              {resource?.mimeType !== undefined ? (
+                <>
+                  {" "}
+                  <span data-uvp-field="file-resource-mime-type">{resource.mimeType}</span>
+                </>
+              ) : null}{" "}
+              <span data-uvp-field="document-verification-status" data-uvp-badge={status}>
+                {DOCUMENT_STATUS_LABELS[status]}
+              </span>
+              <details data-uvp-section="technical-details">
+                <summary>Technical details</summary>
+                <dl>
+                  <dt>File key</dt>
+                  <dd data-uvp-field="fingerprint-file-key">{fp.fileKey}</dd>
+                  <dt>Stage ID</dt>
+                  <dd data-uvp-field="fingerprint-stage-id">{fp.stageId}</dd>
+                  <dt>Record hash</dt>
+                  <dd>
+                    <code data-uvp-field="fingerprint-hash">{fp.payload}</code>
+                  </dd>
+                  {docVer?.schemeId !== undefined ? (
+                    <>
+                      <dt>Verification scheme</dt>
+                      <dd data-uvp-field="document-verification-scheme">{docVer.schemeId}</dd>
+                    </>
+                  ) : null}
+                  {docVer?.error !== undefined ? (
+                    <>
+                      <dt>Error</dt>
+                      <dd data-uvp-error-code={docVer.error}>{docVer.error}</dd>
+                    </>
+                  ) : null}
+                </dl>
+              </details>
+            </li>
+          ))}
         </ul>
+      </section>
+
+      <section data-uvp-section="disclosure-receipts">
+        <h3>Disclosure records</h3>
+        <DisclosureReceiptsTable
+          receipts={resolvedPack.disclosureReceipts}
+          {...(proofPackResult !== undefined
+            ? { anchoredAtByReceiptId: proofPackResult.disclosureReceiptAnchoredAtById }
+            : {})}
+          participantLabels={participantLabels}
+          {...(onExportReceipt !== undefined ? { onExportReceipt } : {})}
+        />
       </section>
     </article>
   );

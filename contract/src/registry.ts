@@ -24,7 +24,7 @@ export const SUPPLIER_KYB_ATTESTATION_RECORD_PRIMARY_TYPE = "SupplierKybAttestat
 export const VISIBILITY_POLICY_RECORD_PRIMARY_TYPE = "VisibilityPolicyRecord";
 export const DISCLOSURE_REQUEST_PRIMARY_TYPE = "DisclosureRequest";
 
-export const DISCLOSURE_SCOPES = ["profile", "proof_pack", "disclosure_receipts"] as const;
+export const DISCLOSURE_SCOPES = ["profile", "disclosure_receipts"] as const;
 export type DisclosureScope = (typeof DISCLOSURE_SCOPES)[number];
 
 export const SUPPLIER_PROFILE_ENTITY_TYPES = ["organization", "individual", "contract"] as const;
@@ -38,9 +38,6 @@ export type AttestationStatus = (typeof ATTESTATION_STATUSES)[number];
 export const SUPPLIER_KYB_ATTESTATION_STATUSES = ATTESTATION_STATUSES;
 export type SupplierKybAttestationStatus = AttestationStatus;
 export type ZhixuAttestationStatus = AttestationStatus;
-
-export const VISIBILITY_DOCK_DIRECTIONS = ["incoming", "outgoing"] as const;
-export type VisibilityDockDirection = (typeof VISIBILITY_DOCK_DIRECTIONS)[number];
 
 export const STAGE_VIEW_DELEGATE_ABI = parseAbi([
   "function isAuthorizedStageViewer(bytes32 planId, bytes32 orderId, bytes32 stageId, bytes32 viewerSid) view returns (bool)",
@@ -67,8 +64,6 @@ export interface VisibilityPolicyRule {
   readonly targetStageIds: readonly Hex[];
   readonly includePrevious?: boolean;
   readonly includeHistory?: boolean;
-  readonly viaDockId?: Hex;
-  readonly dockDirection?: VisibilityDockDirection;
   readonly requireOnChainCommitment?: boolean;
 }
 
@@ -77,8 +72,6 @@ export interface VisibilityPolicyRuleInput {
   readonly targetStageIds: readonly string[];
   readonly includePrevious?: boolean;
   readonly includeHistory?: boolean;
-  readonly viaDockId?: string;
-  readonly dockDirection?: VisibilityDockDirection | string;
   readonly requireOnChainCommitment?: boolean;
 }
 
@@ -819,28 +812,11 @@ export function normalizeVisibilityPolicyRules(
       `rules[${i}].requireOnChainCommitment`,
     );
 
-    const hasViaDockId = rule.viaDockId !== undefined;
-    const hasDockDirection = rule.dockDirection !== undefined;
-    if (hasViaDockId !== hasDockDirection) {
-      throw new TypeError(
-        `rules[${i}].viaDockId and rules[${i}].dockDirection must be provided together or omitted together`,
-      );
-    }
-    const viaDockId = hasViaDockId
-      ? normalizeZhixuRegistryBytes32(rule.viaDockId as string, `rules[${i}].viaDockId`)
-      : undefined;
-    const dockDirection = hasDockDirection
-      ? requireVisibilityDockDirection(rule.dockDirection as string, `rules[${i}].dockDirection`)
-      : undefined;
-
     normalized.push({
       viewerStageId,
       targetStageIds,
       ...(includePrevious !== undefined ? { includePrevious } : {}),
       ...(includeHistory !== undefined ? { includeHistory } : {}),
-      ...(viaDockId !== undefined && dockDirection !== undefined
-        ? { viaDockId, dockDirection }
-        : {}),
       ...(requireOnChainCommitment !== undefined ? { requireOnChainCommitment } : {}),
     });
   }
@@ -862,8 +838,8 @@ export function normalizeVisibilityPolicyRecordTypedDataInput(
 }
 
 export function normalizeDisclosureScope(value: string): DisclosureScope {
-  if (value !== "profile" && value !== "proof_pack" && value !== "disclosure_receipts") {
-    throw new TypeError("scope must be one of: profile, proof_pack, disclosure_receipts");
+  if (value !== "profile" && value !== "disclosure_receipts") {
+    throw new TypeError("scope must be one of: profile, disclosure_receipts");
   }
   return value;
 }
@@ -1291,13 +1267,6 @@ function optionalBoolean(value: boolean | undefined, field: string): boolean | u
   }
   if (typeof value !== "boolean") {
     throw new TypeError(`${field} must be a boolean when present`);
-  }
-  return value;
-}
-
-function requireVisibilityDockDirection(value: string, field: string): VisibilityDockDirection {
-  if (value !== "incoming" && value !== "outgoing") {
-    throw new TypeError(`${field} must be one of: incoming, outgoing`);
   }
   return value;
 }

@@ -4,10 +4,10 @@
 
 ## 模块与职责
 
-- `src/registry.ts`：`UVPZhixuRegistry/1` EIP-712 领域与 6 类签名记录字段表/type hash/规范化与 typed-data 构造、背书 UID 与盲化披露 Merkle、`EIP1271_ABI`、`STAGE_VIEW_DELEGATE_ABI`。
+- `src/registry.ts`：`UVPZhixuRegistry/1` EIP-712 领域与 6 类签名记录字段表/type hash/规范化与 typed-data 构造（零 Dock 语义的 `VisibilityPolicyRule`、`DISCLOSURE_SCOPES = ["profile", "disclosure_receipts"]`）、背书 UID 与盲化披露 Merkle、`EIP1271_ABI`、`STAGE_VIEW_DELEGATE_ABI`。
 - `src/zhixu-descriptor.ts`：`uvp.zhixuDescriptor.v1` 内容哈希与密码学解析校验（`stageId`/`signalId` 推导单向复用 `@uvp-eth/protocol-bindings`）。
-- `src/store-wire.ts`：`/store/*` 与 `/admin/store/*` HTTP 接口全部 `Store*` wire DTO、`UVP_DISCLOSURE_REQUEST_HEADER`、`ZHIXU_ADMIN_TOKEN_HEADER`、`COMPLIANCE_PROOF_PACK_SCHEMA_VERSION` 与 `encodeDisclosureRequestHeader`；纯链上嵌套字段单向引用 `@uvp-eth/chain-read-contract`。
-- `src/decode.ts` 与 `src/errors.ts`：全部 `/store/*` 响应与实体运行时解码器及 `StoreReadContractError`。
+- `src/store-wire.ts`：`/store/*` 与 `/admin/store/*` HTTP 接口全部 `Store*` wire DTO（含公开可见性策略读/写 DTO `StoreVisibilityPolicyResponse` / `StoreVisibilityPolicyWriteResponse`、`StoreDisclosureReceipt.anchorer`，以及客户端多商店组装的 `StoreComplianceProofPack` / `StoreComplianceProofPlan` 单源结构）、`UVP_DISCLOSURE_REQUEST_HEADER`、`ZHIXU_ADMIN_TOKEN_HEADER`、`COMPLIANCE_PROOF_PACK_SCHEMA_VERSION` 与 `encodeDisclosureRequestHeader`；纯链上嵌套字段与状态词表（`ChainSupplierOnChainStatus = "active" | "unknown"`）单向引用 `@uvp-eth/chain-read-contract`。
+- `src/decode.ts` 与 `src/errors.ts`：全部 `/store/*` 响应与实体运行时解码器（含 `decodeStoreVisibilityPolicyResponse`、`decodeStoreComplianceProofPack`）及 `StoreReadContractError`。
 
 ## 验证
 

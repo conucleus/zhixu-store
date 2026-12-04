@@ -17,20 +17,22 @@ import {
   decodeStoreAdminVisibilityPolicyRecordResponse,
   decodeStoreAdminZhixuAttestationRecordResponse,
   decodeStoreAdminZhixuRecordResponse,
-  decodeStoreComplianceProofPackResponse,
+  decodeStoreComplianceProofPack,
   decodeStoreDisclosureReceiptsResponse,
   decodeStoreDisclosureRequestTokenWire,
   decodeStorePlanResponse,
   decodeStorePlansResponse,
   decodeStoreSupplierResponse,
   decodeStoreSuppliersResponse,
+  decodeStoreVisibilityPolicyResponse,
   encodeDisclosureRequestHeader,
-  type StoreComplianceProofPackResponse,
+  type StoreComplianceProofPack,
   type StoreDisclosureReceipt,
   type StorePlanResponse,
   type StorePlansResponse,
   type StoreSupplierResponse,
   type StoreSuppliersResponse,
+  type StoreVisibilityPolicyResponse,
 } from "../src/index.js";
 
 const address = (digit: string): Address => `0x${digit.repeat(40)}` as Address;
@@ -99,8 +101,6 @@ describe("store read wire contract", () => {
           version: 1,
           registrarSid: bytes32("6"),
           registrarAccount: address("3"),
-          registrarAuthorized: true,
-          authorizedAtEvent: true,
           onChainRevokedAt: "1700000100",
           registrarName: "Registry Authority",
           level: "tier-1",
@@ -127,15 +127,17 @@ describe("store read wire contract", () => {
       listResponse,
     );
 
-    assert.throws(
-      () =>
-        decodeStoreSupplierResponse({
-          supplier: { ...supplier, onChainStatus: "disabled" },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.supplier.onChainStatus",
-    );
+    for (const removedStatus of ["pending", "suspended", "revoked", "disabled"]) {
+      assert.throws(
+        () =>
+          decodeStoreSupplierResponse({
+            supplier: { ...supplier, onChainStatus: removedStatus },
+          }),
+        (error: unknown) =>
+          error instanceof StoreReadContractError &&
+          error.path === "response.supplier.onChainStatus",
+      );
+    }
     assert.throws(
       () =>
         decodeStoreSupplierResponse({
@@ -173,20 +175,6 @@ describe("store read wire contract", () => {
         error.path === "response.supplier.profile.capabilities[1]",
     );
     assert.throws(
-      () =>
-        decodeStoreSupplierResponse({
-          supplier: {
-            ...supplier,
-            kybAttestations: [
-              { ...supplier.kybAttestations[0]!, registrarAuthorized: "yes" },
-            ],
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.supplier.kybAttestations[0].registrarAuthorized",
-    );
-    assert.throws(
       () => decodeStoreSuppliersResponse({ suppliers: "not-an-array" }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "response.suppliers",
@@ -209,183 +197,282 @@ describe("store read wire contract", () => {
     );
   });
 
-  it("round-trips compliance proof pack response and rejects malformed fields by path", () => {
-    const response: StoreComplianceProofPackResponse = toWire({
-      proofPack: {
-        schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
-        generatedAt: "2026-11-26T00:00:00.000Z",
-        chainId: CHAIN_ID,
-        asOfBlock: "25",
-        blockHash: bytes32("c"),
-        packHash: bytes32("d"),
-        rootOrder: {
+  it("round-trips client compliance proof pack with plans/KYZ and disclosureReceipts and rejects malformed fields by path", () => {
+    const receipt: StoreDisclosureReceipt = {
+      receiptId: bytes32("1"),
+      chainId: CHAIN_ID,
+      viewerAccount: WALLET,
+      viewerSid: bytes32("2"),
+      targetSid: bytes32("3"),
+      planId: PLAN_ID,
+      orderId: ORDER_ID,
+      scope: "profile",
+      purpose: "compliance_audit",
+      disclosedSids: [bytes32("3")],
+      disclosedHash: bytes32("5"),
+      salt: bytes32("6"),
+      nonce: bytes32("7"),
+      issuedAt: 1_700_000_000,
+      expiresAt: 1_700_000_300,
+      viewerSignature: "0x1234" as Hex,
+      anchorRoot: bytes32("8"),
+      anchorer: address("4"),
+      anchorTxHash: bytes32("9"),
+      merkleProof: [bytes32("a")],
+      createdAt: "2026-11-26T00:00:00.000Z",
+    };
+
+    const proofPack: StoreComplianceProofPack = toWire({
+      schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
+      generatedAt: "2026-11-26T00:00:00.000Z",
+      chainId: CHAIN_ID,
+      asOfBlock: "25",
+      blockHash: bytes32("c"),
+      packHash: bytes32("d"),
+      rootOrder: {
+        planId: PLAN_ID,
+        orderId: ORDER_ID,
+      },
+      plans: [
+        {
+          planId: PLAN_ID,
+          planHash: PLAN_HASH,
+          publisher: WALLET,
+          descriptor: {
+            version: 1,
+            displayName: "Standard Order",
+            regions: ["CN"],
+            categories: ["logistics"],
+            capabilities: ["customs"],
+            descriptorUri: "ipfs://zhixu-descriptor-1",
+            descriptorHash: HASH,
+            registeredBy: WALLET,
+            signature: "0x1234" as Hex,
+            createdAt: "2026-11-30T00:00:00.000Z",
+          },
+          attestations: [
+            {
+              attestationUid: bytes32("a"),
+              version: 1,
+              descriptorHash: HASH,
+              descriptorMatchesCurrent: true,
+              attesterSid: bytes32("6"),
+              attesterAccount: address("3"),
+              onChainRevokedAt: "1700000100",
+              attesterName: "Audit Lab One",
+              level: "KYZ-L2",
+              status: "attested" as const,
+              attestedAt: "2026-11-30T00:00:00.000Z",
+              expiresAt: "2027-11-30T00:00:00.000Z",
+              proofHash: HASH,
+              proofUri: "ipfs://kyz-1",
+              signature: "0x5678" as Hex,
+              createdAt: "2026-11-30T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      orders: [
+        {
+          planId: PLAN_ID,
+          planHash: PLAN_HASH,
+          orderId: ORDER_ID,
+          relationToRoot: "root" as const,
+          registeredAt: provenance(10n),
+          milestones: [
+            {
+              sourceId: STAGE_ID,
+              signalId: SIGNAL_ID,
+              stageId: STAGE_ID,
+              submitter: WALLET,
+              payloadHash: HASH,
+              provenance: provenance(13n),
+            },
+          ],
+        },
+      ],
+      dockLinks: [
+        {
+          linkId: bytes32("9"),
+          dkid: bytes32("8"),
+          fromPlanId: PLAN_ID,
+          fromOrderId: ORDER_ID,
+          toPlanId: PLAN_ID,
+          toOrderId: bytes32("7"),
+          toStageId: STAGE_ID,
+          toConsent: WALLET,
+          boundAt: "1700000100",
+          windows: [
+            {
+              outputIndex: 0,
+              signalId: SIGNAL_ID,
+              active: true,
+              srcSatisfied: true,
+              srcDueAt: "0",
+              dstAdmissionReady: true,
+              emitted: true,
+            },
+          ],
+          linkedAt: provenance(25n),
+          proof: proof(25n),
+        },
+      ],
+      participants: [
+        {
+          sid: HASH,
+          account: WALLET,
+          onChainStatus: "active" as const,
+          roles: [
+            {
+              planId: PLAN_ID,
+              orderId: ORDER_ID,
+              stageId: STAGE_ID,
+            },
+          ],
+          profile: {
+            version: 1,
+            entityType: "contract" as const,
+            visibility: "private" as const,
+            displayName: "Escrow Adapter",
+            regions: ["GLOBAL"],
+            categories: ["settlement"],
+            capabilities: ["release"],
+            registeredBy: WALLET,
+            signature: "0xabcd" as Hex,
+            createdAt: "2026-11-26T00:00:00.000Z",
+          },
+          kybAttestations: [],
+        },
+      ],
+      documentFingerprints: [
+        {
           planId: PLAN_ID,
           orderId: ORDER_ID,
+          stageId: STAGE_ID,
+          fileKey: "ipfs://doc/1",
+          payload: "0xdeadbeef" as Hex,
+          updatedAt: provenance(21n),
         },
-        orders: [
-          {
-            planId: PLAN_ID,
-            planHash: PLAN_HASH,
-            orderId: ORDER_ID,
-            relationToRoot: "root" as const,
-            registeredAt: provenance(10n),
-            milestones: [
-              {
-                sourceId: STAGE_ID,
-                signalId: SIGNAL_ID,
-                stageId: STAGE_ID,
-                submitter: WALLET,
-                payloadHash: HASH,
-                provenance: provenance(13n),
-              },
-            ],
-          },
-        ],
-        dockLinks: [
-          {
-            linkId: bytes32("9"),
-            dkid: bytes32("8"),
-            fromPlanId: PLAN_ID,
-            fromOrderId: ORDER_ID,
-            toPlanId: PLAN_ID,
-            toOrderId: bytes32("7"),
-            toStageId: STAGE_ID,
-            toConsent: WALLET,
-            boundAt: "1700000100",
-            windows: [
-              {
-                outputIndex: 0,
-                signalId: SIGNAL_ID,
-                active: true,
-                srcSatisfied: true,
-                srcDueAt: "0",
-                dstAdmissionReady: true,
-                emitted: true,
-              },
-            ],
-            linkedAt: provenance(25n),
-            proof: proof(25n),
-          },
-        ],
-        participants: [
-          {
-            sid: HASH,
-            account: WALLET,
-            onChainStatus: "active" as const,
-            roles: [
-              {
-                planId: PLAN_ID,
-                orderId: ORDER_ID,
-                stageId: STAGE_ID,
-              },
-            ],
-            profile: {
-              version: 1,
-              entityType: "contract" as const,
-              visibility: "private" as const,
-              displayName: "Escrow Adapter",
-              regions: ["GLOBAL"],
-              categories: ["settlement"],
-              capabilities: ["release"],
-              registeredBy: WALLET,
-              signature: "0xabcd" as Hex,
-              createdAt: "2026-11-26T00:00:00.000Z",
-            },
-            kybAttestations: [],
-          },
-        ],
-        documentFingerprints: [
-          {
-            planId: PLAN_ID,
-            orderId: ORDER_ID,
-            stageId: STAGE_ID,
-            fileKey: "ipfs://doc/1",
-            payload: "0xdeadbeef" as Hex,
-            updatedAt: provenance(21n),
-          },
-        ],
-      },
+      ],
+      disclosureReceipts: [receipt],
     });
 
     assert.deepEqual(
-      decodeStoreComplianceProofPackResponse(JSON.parse(JSON.stringify(response))),
-      response,
+      decodeStoreComplianceProofPack(JSON.parse(JSON.stringify(proofPack))),
+      proofPack,
     );
 
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: { ...response.proofPack, schemaVersion: "uvp.complianceProofPack.v2" },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          schemaVersion: "uvp.complianceProofPack.v2",
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.schemaVersion",
+        error.path === "proofPack.schemaVersion",
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: {
-            ...response.proofPack,
-            orders: [{ ...response.proofPack.orders[0]!, relationToRoot: "child" }],
-          },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          plans: [
+            {
+              ...proofPack.plans[0]!,
+              descriptor: { ...proofPack.plans[0]!.descriptor!, descriptorHash: ZERO_BYTES32 },
+            },
+          ],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.orders[0].relationToRoot",
+        error.path === "proofPack.plans[0].descriptor.descriptorHash",
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: {
-            ...response.proofPack,
-            documentFingerprints: [
-              { ...response.proofPack.documentFingerprints[0]!, payload: 123 },
-            ],
-          },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          plans: [
+            {
+              ...proofPack.plans[0]!,
+              attestations: [{ ...proofPack.plans[0]!.attestations[0]!, status: "active" }],
+            },
+          ],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.documentFingerprints[0].payload",
+        error.path === "proofPack.plans[0].attestations[0].status",
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: {
-            ...response.proofPack,
-            dockLinks: [
-              {
-                ...response.proofPack.dockLinks[0]!,
-                windows: [
-                  {
-                    ...response.proofPack.dockLinks[0]!.windows![0]!,
-                    srcDueAt: "invalid",
-                  },
-                ],
-              },
-            ],
-          },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          orders: [{ ...proofPack.orders[0]!, relationToRoot: "child" }],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.dockLinks[0].windows[0].srcDueAt",
+        error.path === "proofPack.orders[0].relationToRoot",
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: { ...response.proofPack, asOfBlock: 25 },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          documentFingerprints: [
+            { ...proofPack.documentFingerprints[0]!, payload: 123 },
+          ],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.asOfBlock",
+        error.path === "proofPack.documentFingerprints[0].payload",
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: { ...response.proofPack, packHash: "0x1234" },
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          dockLinks: [
+            {
+              ...proofPack.dockLinks[0]!,
+              windows: [
+                {
+                  ...proofPack.dockLinks[0]!.windows![0]!,
+                  srcDueAt: "invalid",
+                },
+              ],
+            },
+          ],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.packHash",
+        error.path === "proofPack.dockLinks[0].windows[0].srcDueAt",
+    );
+    assert.throws(
+      () =>
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          asOfBlock: 25,
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "proofPack.asOfBlock",
+    );
+    assert.throws(
+      () =>
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          packHash: "0x1234",
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "proofPack.packHash",
+    );
+    assert.throws(
+      () =>
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          disclosureReceipts: [{ ...receipt, anchorer: ZERO_ADDRESS }],
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "proofPack.disclosureReceipts[0].anchorer",
     );
   });
 
@@ -433,6 +520,15 @@ describe("store read wire contract", () => {
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "disclosureRequest.viewer",
     );
+    assert.throws(
+      () =>
+        decodeStoreDisclosureRequestTokenWire({
+          ...decodedToken,
+          scope: "proof_pack",
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "disclosureRequest.scope",
+    );
 
     const receipt: StoreDisclosureReceipt = {
       receiptId: bytes32("1"),
@@ -455,6 +551,7 @@ describe("store read wire contract", () => {
       asOfBlock: "25",
       commitmentTxHash: TX_HASH,
       anchorRoot: bytes32("8"),
+      anchorer: address("4"),
       anchorTxHash: bytes32("9"),
       merkleProof: [bytes32("a")],
       createdAt: "2026-11-26T00:00:00.000Z",
@@ -462,6 +559,16 @@ describe("store read wire contract", () => {
     assert.deepEqual(decodeStoreDisclosureReceiptsResponse({ receipts: [receipt] }), {
       receipts: [receipt],
     });
+
+    assert.throws(
+      () =>
+        decodeStoreDisclosureReceiptsResponse({
+          receipts: [{ ...receipt, anchorer: ZERO_ADDRESS }],
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.receipts[0].anchorer",
+    );
 
     assert.throws(
       () =>
@@ -525,7 +632,6 @@ describe("store read wire contract", () => {
           descriptorMatchesCurrent: true,
           attesterSid: bytes32("6"),
           attesterAccount: address("3"),
-          isOnChainRegistrar: true,
           onChainRevokedAt: "1700000100",
           attesterName: "Audit Lab One",
           level: "KYZ-L2",
@@ -591,18 +697,6 @@ describe("store read wire contract", () => {
       (error: unknown) =>
         error instanceof StoreReadContractError &&
         error.path === "response.plan.attestations[0].status",
-    );
-    assert.throws(
-      () =>
-        decodeStorePlanResponse({
-          plan: {
-            ...planEntry,
-            attestations: [{ ...planEntry.attestations[0]!, isOnChainRegistrar: "yes" }],
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.plan.attestations[0].isOnChainRegistrar",
     );
     assert.throws(
       () =>
@@ -766,31 +860,31 @@ describe("store read wire contract", () => {
     );
     assert.throws(
       () =>
-        decodeStoreComplianceProofPackResponse({
-          proofPack: {
-            schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
-            generatedAt: "2026-11-26T00:00:00.000Z",
-            chainId: CHAIN_ID,
-            packHash: bytes32("d"),
-            rootOrder: { planId: PLAN_ID, orderId: ORDER_ID },
-            orders: [],
-            dockLinks: [],
-            participants: [],
-            documentFingerprints: [
-              {
-                planId: PLAN_ID,
-                orderId: ORDER_ID,
-                stageId: STAGE_ID,
-                fileKey: "doc",
-                payload: "0x123",
-                updatedAt: toWire(provenance(10n)),
-              },
-            ],
-          },
+        decodeStoreComplianceProofPack({
+          schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
+          generatedAt: "2026-11-26T00:00:00.000Z",
+          chainId: CHAIN_ID,
+          packHash: bytes32("d"),
+          rootOrder: { planId: PLAN_ID, orderId: ORDER_ID },
+          plans: [],
+          orders: [],
+          dockLinks: [],
+          participants: [],
+          documentFingerprints: [
+            {
+              planId: PLAN_ID,
+              orderId: ORDER_ID,
+              stageId: STAGE_ID,
+              fileKey: "doc",
+              payload: "0x123",
+              updatedAt: toWire(provenance(10n)),
+            },
+          ],
+          disclosureReceipts: [],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.proofPack.documentFingerprints[0].payload",
+        error.path === "proofPack.documentFingerprints[0].payload",
     );
 
     const adminZhixu = {
@@ -832,21 +926,51 @@ describe("store read wire contract", () => {
       }).record.level,
       "L2",
     );
+    const visibilityPolicyRecord = {
+      chainId: CHAIN_ID,
+      planId: PLAN_ID,
+      planHash: PLAN_HASH,
+      version: 1,
+      rules: [{ viewerStageId: STAGE_ID, targetStageIds: [STAGE_ID] }],
+      rulesJson: JSON.stringify([{ viewerStageId: STAGE_ID, targetStageIds: [STAGE_ID] }]),
+      registeredBy: WALLET,
+      signature: "0x1234" as Hex,
+      createdAt: "2026-11-30T00:00:00.000Z",
+    };
     assert.deepEqual(
       decodeStoreAdminVisibilityPolicyRecordResponse({
-        record: {
-          chainId: CHAIN_ID,
-          planId: PLAN_ID,
-          planHash: PLAN_HASH,
-          version: 1,
-          rules: [{ viewerStageId: STAGE_ID, targetStageIds: [STAGE_ID] }],
-          rulesJson: JSON.stringify([{ viewerStageId: STAGE_ID, targetStageIds: [STAGE_ID] }]),
-          registeredBy: WALLET,
-          signature: "0x1234" as Hex,
-          createdAt: "2026-11-30T00:00:00.000Z",
-        },
+        record: visibilityPolicyRecord,
       }).record.version,
       1,
+    );
+    const visibilityPolicyResponse: StoreVisibilityPolicyResponse = {
+      policy: visibilityPolicyRecord,
+      meta: { scannedThroughBlock: "100", syncStatus: "current" },
+    };
+    assert.deepEqual(
+      decodeStoreVisibilityPolicyResponse(JSON.parse(JSON.stringify(visibilityPolicyResponse))),
+      visibilityPolicyResponse,
+    );
+    assert.throws(
+      () =>
+        decodeStoreVisibilityPolicyResponse({
+          policy: {
+            ...visibilityPolicyRecord,
+            rules: [{ viewerStageId: STAGE_ID, targetStageIds: [] }],
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.policy.rules[0].targetStageIds",
+    );
+    assert.throws(
+      () =>
+        decodeStoreVisibilityPolicyResponse({
+          policy: visibilityPolicyRecord,
+          meta: { syncStatus: "bogus" },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "response.meta.syncStatus",
     );
     assert.deepEqual(
       decodeStoreAdminSupplierProfileRecordResponse({

@@ -1,15 +1,19 @@
-// DisclosureRequest header signature verification, VisibilityPolicy rule
-// evaluation over ChainReadClient projections, and supplier profile visibility
-// gating; EIP-712 domain/types live in @zhixu-store/contract and signature
-// verification delegates to @zhixu-store/registry.
+// DisclosureRequest header signature verification, intra-order VisibilityPolicy
+// rule evaluation over narrow ChainReadClient lookups, and supplier profile
+// visibility gating; EIP-712 domain/types live in @zhixu-store/contract and
+// signature verification delegates to @zhixu-store/registry.
 
 import type {
-  ChainIdentityState,
   ChainOnChainPlan,
+  ChainOnChainSupplier,
   ChainOrderProjection,
   ChainStageSupplierAssignment,
 } from "@uvp-eth/chain-read-contract";
 import type { Address, Hex } from "@uvp-eth/service-runtime";
+import type {
+  ChainReadClient,
+  ChainReadFreshnessOptions,
+} from "@uvp-eth/uvp-client/chain-read";
 import {
   StoreReadContractError,
   UVP_DISCLOSURE_REQUEST_HEADER,
@@ -27,11 +31,7 @@ import {
   type VisibilityPolicyRecord,
 } from "@zhixu-store/registry";
 import {
-  findActiveSupplierByAccount,
-  findSupplierByAccount,
-  findSupplierBySid,
-} from "./identity-lookup.js";
-import {
+  lookupSupplierByAccount,
   readApiHeader,
   type StageViewDelegateChecker,
   type StoreApiRequest,
@@ -64,6 +64,7 @@ export type DisclosureRequestAuthResult =
       readonly ok: true;
       readonly request?: AuthenticatedDisclosureRequest;
       readonly requesterSid?: Hex;
+      readonly requesterSupplier?: ChainOnChainSupplier;
     }
   | {
       readonly ok: false;
@@ -72,7 +73,8 @@ export type DisclosureRequestAuthResult =
 
 export async function authenticateDisclosureRequestHeader(params: {
   readonly headers: StoreApiRequest["headers"];
-  readonly identityState: ChainIdentityState;
+  readonly chainReadClient: ChainReadClient;
+  readonly freshness?: ChainReadFreshnessOptions;
   readonly expectedChainId?: number;
   readonly expectedScope: DisclosureScope;
   readonly expectedTargetSid?: Hex;
@@ -182,9 +184,11 @@ export async function authenticateDisclosureRequestHeader(params: {
   }
 
   const normalizedViewer = token.viewer.toLowerCase() as Address;
-  const requesterSupplier =
-    findActiveSupplierByAccount(params.identityState, normalizedViewer) ??
-    findSupplierByAccount(params.identityState, normalizedViewer);
+  const requesterSupplier = await lookupSupplierByAccount(
+    params.chainReadClient,
+    normalizedViewer,
+    params.freshness,
+  );
   const requesterSid = requesterSupplier?.sid;
   const requesterActive = requesterSupplier?.onChainStatus === "active";
 
@@ -233,6 +237,7 @@ export async function authenticateDisclosureRequestHeader(params: {
     ok: true,
     request: authenticated,
     ...(requesterSid ? { requesterSid } : {}),
+    ...(requesterSupplier ? { requesterSupplier } : {}),
   };
 }
 
@@ -274,30 +279,26 @@ export interface ResolvedOrderVisibility {
   readonly authorizedSids: ReadonlySet<string>;
   readonly commitmentRequiredSids: ReadonlySet<string>;
   readonly policyVersion?: number;
-  readonly policyVersionBySid?: ReadonlyMap<string, number>;
 }
 
 export async function resolveAuthorizedSupplierSids(params: {
   readonly order: ChainOrderProjection;
   readonly plan: ChainOnChainPlan | undefined;
-  readonly requesterSid: Hex | undefined;
-  readonly identityState: ChainIdentityState;
+  readonly requesterSupplier: ChainOnChainSupplier | undefined;
   readonly policy: VisibilityPolicyRecord | undefined;
+  readonly chainReadClient: ChainReadClient;
+  readonly freshness?: ChainReadFreshnessOptions;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
-  readonly lookupOrder?: (
-    planId: Hex,
-    orderId: Hex,
-  ) => Promise<ChainOrderProjection | undefined>;
-  readonly lookupPlan?: (planId: Hex) => Promise<ChainOnChainPlan | undefined>;
 }): Promise<ResolvedOrderVisibility> {
   const authorized = new Set<string>();
   const commitmentRequired = new Set<string>();
-  const { order, plan, requesterSid, identityState, policy } = params;
-  if (!requesterSid || !policy || !planMatchesOrder(plan, order)) {
-    return { authorizedSids: authorized, commitmentRequiredSids: commitmentRequired };
-  }
-  const requesterSupplier = findSupplierBySid(identityState, requesterSid);
-  if (!requesterSupplier || requesterSupplier.onChainStatus !== "active") {
+  const { order, plan, requesterSupplier, policy } = params;
+  if (
+    !requesterSupplier ||
+    requesterSupplier.onChainStatus !== "active" ||
+    !policy ||
+    !planMatchesOrder(plan, order)
+  ) {
     return { authorizedSids: authorized, commitmentRequiredSids: commitmentRequired };
   }
 
@@ -306,7 +307,9 @@ export async function resolveAuthorizedSupplierSids(params: {
     return { authorizedSids: authorized, commitmentRequiredSids: commitmentRequired };
   }
 
+  const requesterSid = requesterSupplier.sid;
   const normalizedRequesterSid = requesterSid.toLowerCase();
+  const stageSupplierCache = new Map<string, ChainOnChainSupplier | undefined>();
 
   for (const rule of policy.rules) {
     const viewerMatched = await isViewerAuthorizedForStage({
@@ -315,7 +318,9 @@ export async function resolveAuthorizedSupplierSids(params: {
       viewerStageId: rule.viewerStageId,
       requesterSid,
       normalizedRequesterSid,
-      identityState,
+      chainReadClient: params.chainReadClient,
+      ...(params.freshness ? { freshness: params.freshness } : {}),
+      stageSupplierCache,
       ...(params.stageViewDelegateChecker
         ? { stageViewDelegateChecker: params.stageViewDelegateChecker }
         : {}),
@@ -325,33 +330,8 @@ export async function resolveAuthorizedSupplierSids(params: {
     }
 
     const matchedSids = new Set<string>();
-    if (!rule.viaDockId) {
-      for (const targetStageId of rule.targetStageIds) {
-        collectStageSupplierSids(order, plan, targetStageId, rule, matchedSids);
-      }
-    } else if (rule.dockDirection) {
-      const links = order.dockLinks?.[rule.dockDirection] ?? [];
-      const normalizedDockId = rule.viaDockId.toLowerCase();
-      for (const link of links) {
-        if (link.dkid.toLowerCase() !== normalizedDockId) {
-          continue;
-        }
-        const peerPlanId = rule.dockDirection === "incoming" ? link.fromPlanId : link.toPlanId;
-        const peerOrderId = rule.dockDirection === "incoming" ? link.fromOrderId : link.toOrderId;
-        const peerOrder = params.lookupOrder
-          ? await params.lookupOrder(peerPlanId, peerOrderId)
-          : undefined;
-        if (!peerOrder) {
-          continue;
-        }
-        const rawPeerPlan = params.lookupPlan
-          ? await params.lookupPlan(peerOrder.planId)
-          : undefined;
-        const peerPlan = planMatchesOrder(rawPeerPlan, peerOrder) ? rawPeerPlan : undefined;
-        for (const targetStageId of rule.targetStageIds) {
-          collectStageSupplierSids(peerOrder, peerPlan, targetStageId, rule, matchedSids);
-        }
-      }
+    for (const targetStageId of rule.targetStageIds) {
+      collectStageSupplierSids(order, plan, targetStageId, rule, matchedSids);
     }
 
     for (const sid of matchedSids) {
@@ -364,16 +344,11 @@ export async function resolveAuthorizedSupplierSids(params: {
 
   const policyVersion =
     authorized.size > 0 && policy.version !== undefined ? policy.version : undefined;
-  const policyVersionBySid =
-    policyVersion !== undefined
-      ? new Map<string, number>([...authorized].map((sid) => [sid, policyVersion]))
-      : undefined;
 
   return {
     authorizedSids: authorized,
     commitmentRequiredSids: commitmentRequired,
     ...(policyVersion !== undefined ? { policyVersion } : {}),
-    ...(policyVersionBySid !== undefined ? { policyVersionBySid } : {}),
   };
 }
 
@@ -402,7 +377,9 @@ async function isViewerAuthorizedForStage(params: {
   readonly viewerStageId: Hex;
   readonly requesterSid: Hex;
   readonly normalizedRequesterSid: string;
-  readonly identityState: ChainIdentityState;
+  readonly chainReadClient: ChainReadClient;
+  readonly freshness?: ChainReadFreshnessOptions;
+  readonly stageSupplierCache: Map<string, ChainOnChainSupplier | undefined>;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
 }): Promise<boolean> {
   const { supplierId } = resolveEffectiveStageSupplier(
@@ -419,7 +396,14 @@ async function isViewerAuthorizedForStage(params: {
   if (!params.stageViewDelegateChecker) {
     return false;
   }
-  const stageSupplier = findSupplierBySid(params.identityState, supplierId);
+  const cacheKey = supplierId.toLowerCase();
+  let stageSupplier: ChainOnChainSupplier | undefined;
+  if (params.stageSupplierCache.has(cacheKey)) {
+    stageSupplier = params.stageSupplierCache.get(cacheKey);
+  } else {
+    stageSupplier = await params.chainReadClient.getSupplier(supplierId, params.freshness);
+    params.stageSupplierCache.set(cacheKey, stageSupplier);
+  }
   if (!stageSupplier || stageSupplier.onChainStatus !== "active") {
     return false;
   }

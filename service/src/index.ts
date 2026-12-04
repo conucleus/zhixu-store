@@ -1,10 +1,9 @@
-// Public entrypoint for @zhixu-store/service: config loader,
-// ChainIdentityState lookups, admin auth, disclosure/visibility enforcement,
-// batch Merkle anchorer, Store HTTP router, Node server, and keeper CLI.
+// Public entrypoint for @zhixu-store/service: config loader, admin auth,
+// disclosure/visibility enforcement, batch Merkle anchorer, Store HTTP router,
+// Node server, and keeper CLI.
 
 export * from "./config.js";
 export * from "./admin-auth.js";
-export * from "./identity-lookup.js";
 export * from "./route-context.js";
 export * from "./viewer-visibility.js";
 export * from "./disclosure-anchor-keeper.js";

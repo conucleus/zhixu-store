@@ -1,13 +1,13 @@
-// Store-read HTTP client invariants: `/store/*` query serialization, disclosure
-// header encoding/forwarding, empty-filter short-circuits, 404 undefined
-// mapping, typed StoreReadError classification, and fail-closed missing client.
-// Fake fetcher only — no network.
+// Store-read HTTP client invariants: `/store/*` query serialization (including
+// `registrars` and `attesters`), disclosure header encoding/forwarding,
+// empty-filter short-circuits and attestation clearing, visibility policy read
+// and signed mirror POST, 404 undefined mapping, typed StoreReadError
+// classification, and fail-closed missing client. Fake fetcher only — no network.
 
 import { describe, expect, it } from "vitest";
 import type { Address, Hex } from "viem";
 import { supplierIdFromUuid } from "@uvp-eth/protocol-bindings";
 import {
-  COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
   StoreReadContractError,
   StoreReadError,
   UVP_DISCLOSURE_REQUEST_HEADER,
@@ -15,7 +15,8 @@ import {
   createStoreReadClient,
   encodeDisclosureRequestHeader,
   type ChainProvenance,
-  type StoreComplianceProofPack,
+  type SignedVisibilityPolicyRecordWireInput,
+  type StoreAdminVisibilityPolicyRecord,
   type StoreDisclosureReceipt,
   type StoreDisclosureRequestToken,
   type StorePlanCatalogEntry,
@@ -42,12 +43,14 @@ const CHAIN_ID = 31337;
 const STATE_MACHINE = address("1");
 const WALLET = address("2");
 const SUPPLIER_ACCOUNT = address("3");
+const OTHER_REGISTRAR = address("4");
 const ORDER_ID = bytes32("a");
 const PLAN_ID = bytes32("b");
 const OTHER_PLAN_ID = bytes32("2");
 const PLAN_HASH = bytes32("f");
 const HOOK_ID = bytes32("c");
 const STAGE_ID = bytes32("d");
+const TARGET_STAGE_ID = bytes32("7");
 const TX_HASH = bytes32("e");
 const SUPPLIER_ID = supplierIdFromUuid("99999999-9999-4999-8999-999999999999");
 const OTHER_SID = supplierIdFromUuid("11111111-1111-4111-8111-111111111111");
@@ -97,7 +100,6 @@ const SUPPLIER: StoreSupplierProjection = {
       attestationUid: bytes32("a"),
       version: 1,
       registrarAccount: WALLET,
-      registrarAuthorized: true,
       registrarName: "Platform Registrar",
       level: "kyb-standard",
       status: "attested",
@@ -141,7 +143,6 @@ const PLAN_CATALOG_ENTRY: StorePlanCatalogEntry = {
       descriptorHash: bytes32("7"),
       descriptorMatchesCurrent: true,
       attesterAccount: SUPPLIER_ACCOUNT,
-      isOnChainRegistrar: true,
       attesterName: "Audit Authority",
       level: "kyz-standard",
       status: "attested",
@@ -153,51 +154,44 @@ const PLAN_CATALOG_ENTRY: StorePlanCatalogEntry = {
   ],
 };
 
-const PROOF_PACK: StoreComplianceProofPack = {
-  schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
-  generatedAt: "2026-11-26T00:00:00.000Z",
+const VISIBILITY_POLICY_INPUT: SignedVisibilityPolicyRecordWireInput = {
   chainId: CHAIN_ID,
-  packHash: bytes32("c"),
-  rootOrder: { planId: PLAN_ID, orderId: ORDER_ID },
-  orders: [
+  planId: PLAN_ID,
+  planHash: PLAN_HASH,
+  version: 1,
+  rules: [
     {
-      planId: PLAN_ID,
-      planHash: PLAN_HASH,
-      orderId: ORDER_ID,
-      relationToRoot: "root",
-      registeredAt: provenanceAt(8),
-      milestones: [
-        {
-          sourceId: STAGE_ID,
-          signalId: HOOK_ID,
-          stageId: STAGE_ID,
-          submitter: SUPPLIER_ACCOUNT,
-          payloadHash: bytes32("5"),
-          provenance: provenanceAt(10),
-        },
-      ],
+      viewerStageId: STAGE_ID,
+      targetStageIds: [TARGET_STAGE_ID],
+      requireOnChainCommitment: true,
     },
   ],
-  dockLinks: [],
-  participants: [
+  registeredBy: WALLET,
+  signature: `0x${"3".repeat(130)}`,
+};
+
+const VISIBILITY_POLICY_RECORD: StoreAdminVisibilityPolicyRecord = {
+  chainId: CHAIN_ID,
+  planId: PLAN_ID,
+  planHash: PLAN_HASH,
+  version: 1,
+  rules: [
     {
-      sid: SUPPLIER_ID,
-      account: SUPPLIER_ACCOUNT,
-      onChainStatus: "active",
-      roles: [{ planId: PLAN_ID, orderId: ORDER_ID, stageId: STAGE_ID }],
-      kybAttestations: [],
+      viewerStageId: STAGE_ID,
+      targetStageIds: [TARGET_STAGE_ID],
+      requireOnChainCommitment: true,
     },
   ],
-  documentFingerprints: [
+  rulesJson: JSON.stringify([
     {
-      planId: PLAN_ID,
-      orderId: ORDER_ID,
-      stageId: STAGE_ID,
-      fileKey: "invoice",
-      payload: bytes32("6"),
-      updatedAt: provenanceAt(11),
+      viewerStageId: STAGE_ID,
+      targetStageIds: [TARGET_STAGE_ID],
+      requireOnChainCommitment: true,
     },
-  ],
+  ]),
+  registeredBy: WALLET,
+  signature: `0x${"3".repeat(130)}`,
+  createdAt: "2026-12-01T00:00:00.000Z",
 };
 
 const DISCLOSURE_TOKEN: StoreDisclosureRequestToken = {
@@ -231,22 +225,27 @@ const DISCLOSURE_RECEIPT: StoreDisclosureReceipt = {
   issuedAt: 1_764_000_000,
   expiresAt: 1_764_000_300,
   viewerSignature: `0x${"ab".repeat(65)}` as Hex,
+  anchorer: WALLET,
   createdAt: "2026-11-26T00:00:00.000Z",
 };
 
 describe("store read client", () => {
-  it("lists and fetches suppliers, disclosure receipts, and compliance proof packs via /store/* with disclosure headers", async () => {
+  it("lists and fetches suppliers and disclosure receipts via /store/* with registrars CSV, empty-filter handling, and disclosure headers", async () => {
     const encoded = encodeDisclosureRequestHeader(DISCLOSURE_TOKEN);
     expect(encoded).not.toMatch(/[+/=]/u);
     expect(JSON.parse(decodeBase64UrlUtf8(encoded))).toEqual(DISCLOSURE_TOKEN);
 
     const encodedSid = "sid/with spaces#1";
-    const captured: Array<{ url: URL; headers: Readonly<Record<string, string>> }> = [];
+    const captured: Array<{
+      url: URL;
+      method: string;
+      headers: Readonly<Record<string, string>>;
+    }> = [];
     const client = createStoreReadClient({
       baseUrl: BASE_URL,
       fetcher: async (url, init) => {
         const parsed = new URL(url);
-        captured.push({ url: parsed, headers: init.headers });
+        captured.push({ url: parsed, method: init.method, headers: init.headers });
         if (parsed.pathname === "/store/suppliers") {
           return {
             ok: true,
@@ -276,16 +275,6 @@ describe("store read client", () => {
             text: async () => JSON.stringify({ receipts: [DISCLOSURE_RECEIPT] }),
           };
         }
-        if (
-          parsed.pathname ===
-          `/store/compliance-proof-packs/${encodeURIComponent(PLAN_ID)}/${encodeURIComponent(ORDER_ID)}`
-        ) {
-          return {
-            ok: true,
-            status: 200,
-            text: async () => JSON.stringify({ proofPack: PROOF_PACK }),
-          };
-        }
         return {
           ok: false,
           status: 404,
@@ -300,6 +289,7 @@ describe("store read client", () => {
         region: "cn-east",
         category: "",
         capability: "shipping.dispatch",
+        registrars: [WALLET, " ", OTHER_REGISTRAR],
         activeOnly: true,
         planId: PLAN_ID,
         orderId: ORDER_ID,
@@ -316,6 +306,7 @@ describe("store read client", () => {
     ).resolves.toEqual({ suppliers: [SUPPLIER], disclosureReceipt: DISCLOSURE_RECEIPT });
     await expect(
       client.getSupplier(encodedSid, {
+        registrars: [WALLET],
         planId: PLAN_ID,
         orderId: ORDER_ID,
         minBlock: 10n,
@@ -337,20 +328,13 @@ describe("store read client", () => {
         minBlock: 12n,
       }),
     ).resolves.toEqual([DISCLOSURE_RECEIPT]);
-    await expect(
-      client.getComplianceProofPack(PLAN_ID, ORDER_ID, {
-        maxDepth: 3,
-        minBlock: 15n,
-        disclosureRequest: DISCLOSURE_TOKEN,
-      }),
-    ).resolves.toEqual(PROOF_PACK);
-    await expect(client.getComplianceProofPack(PLAN_ID, bytes32("0"))).resolves.toBeUndefined();
 
     expect(captured[0]?.url.pathname).toBe("/store/suppliers");
     expect(captured[0]?.url.searchParams.get("sids")).toBe(`${SUPPLIER_ID},${OTHER_SID}`);
     expect(captured[0]?.url.searchParams.get("region")).toBe("cn-east");
     expect(captured[0]?.url.searchParams.has("category")).toBe(false);
     expect(captured[0]?.url.searchParams.get("capability")).toBe("shipping.dispatch");
+    expect(captured[0]?.url.searchParams.get("registrars")).toBe(`${WALLET},${OTHER_REGISTRAR}`);
     expect(captured[0]?.url.searchParams.get("activeOnly")).toBe("true");
     expect(captured[0]?.url.searchParams.get("planId")).toBe(PLAN_ID);
     expect(captured[0]?.url.searchParams.get("orderId")).toBe(ORDER_ID);
@@ -358,6 +342,7 @@ describe("store read client", () => {
     expect(captured[0]?.headers[UVP_DISCLOSURE_REQUEST_HEADER]).toBe(encoded);
 
     expect(captured[2]?.url.pathname).toBe(`/store/suppliers/${encodeURIComponent(encodedSid)}`);
+    expect(captured[2]?.url.searchParams.get("registrars")).toBe(WALLET);
     expect(captured[2]?.headers[UVP_DISCLOSURE_REQUEST_HEADER]).toBe(encoded);
 
     expect(captured[5]?.url.pathname).toBe(
@@ -367,39 +352,72 @@ describe("store read client", () => {
     expect(captured[5]?.url.searchParams.get("minBlock")).toBe("12");
     expect(captured[5]?.headers[UVP_DISCLOSURE_REQUEST_HEADER]).toBe(encoded);
 
-    expect(captured[6]?.url.pathname).toBe(
-      `/store/compliance-proof-packs/${encodeURIComponent(PLAN_ID)}/${encodeURIComponent(ORDER_ID)}`,
-    );
-    expect(captured[6]?.url.searchParams.get("maxDepth")).toBe("3");
-    expect(captured[6]?.url.searchParams.get("minBlock")).toBe("15");
-    expect(captured[6]?.headers[UVP_DISCLOSURE_REQUEST_HEADER]).toBe(encoded);
-
     const countBeforeShortCircuit = captured.length;
     await expect(client.listSuppliers({ sids: [] })).resolves.toEqual([]);
     await expect(client.listSuppliers({ sids: [" ", "\t"] })).resolves.toEqual([]);
     await expect(client.listSuppliersWithReceipt({ sids: [] })).resolves.toEqual({ suppliers: [] });
     expect(captured).toHaveLength(countBeforeShortCircuit);
+
+    const suppliersWithEmptyRegistrars = await client.listSuppliers({ registrars: [] });
+    expect(suppliersWithEmptyRegistrars).toEqual([{ ...SUPPLIER, kybAttestations: [] }]);
+    expect(captured[countBeforeShortCircuit]?.url.searchParams.has("registrars")).toBe(false);
+
+    const supplierWithEmptyRegistrars = await client.getSupplier(SUPPLIER_ID, {
+      registrars: [" "],
+    });
+    expect(supplierWithEmptyRegistrars).toEqual({ ...SUPPLIER, kybAttestations: [] });
+    expect(captured[countBeforeShortCircuit + 1]?.url.searchParams.has("registrars")).toBe(false);
   });
 
-  it("lists and fetches catalog plans via /store/plans* with empty-filter short-circuits and attester clearing", async () => {
-    const requestedUrls: URL[] = [];
+  it("lists and fetches catalog plans and reads/mirrors visibility policies via /store/*", async () => {
+    const captured: Array<{
+      url: URL;
+      method: string;
+      headers: Readonly<Record<string, string>>;
+      body: string | undefined;
+    }> = [];
     const client = createStoreReadClient({
       baseUrl: BASE_URL,
-      fetcher: async (url) => {
+      fetcher: async (url, init) => {
         const parsed = new URL(url);
-        requestedUrls.push(parsed);
-        if (parsed.pathname === "/store/plans") {
+        captured.push({
+          url: parsed,
+          method: init.method,
+          headers: init.headers,
+          body: init.body,
+        });
+        if (init.method === "GET" && parsed.pathname === "/store/plans") {
           return {
             ok: true,
             status: 200,
             text: async () => JSON.stringify({ plans: [PLAN_CATALOG_ENTRY] }),
           };
         }
-        if (parsed.pathname === `/store/plans/${encodeURIComponent(PLAN_ID)}`) {
+        if (
+          init.method === "GET" &&
+          parsed.pathname === `/store/plans/${encodeURIComponent(PLAN_ID)}`
+        ) {
           return {
             ok: true,
             status: 200,
             text: async () => JSON.stringify({ plan: PLAN_CATALOG_ENTRY }),
+          };
+        }
+        if (
+          init.method === "GET" &&
+          parsed.pathname === `/store/plans/${encodeURIComponent(PLAN_ID)}/visibility-policy`
+        ) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ policy: VISIBILITY_POLICY_RECORD }),
+          };
+        }
+        if (init.method === "POST" && parsed.pathname === "/store/visibility-policies") {
+          return {
+            ok: true,
+            status: 201,
+            text: async () => JSON.stringify({ record: VISIBILITY_POLICY_RECORD }),
           };
         }
         return {
@@ -431,39 +449,60 @@ describe("store read client", () => {
       }),
     ).resolves.toEqual(PLAN_CATALOG_ENTRY);
     await expect(client.getPlan(OTHER_PLAN_ID)).resolves.toBeUndefined();
+    await expect(
+      client.getVisibilityPolicy(PLAN_ID, { minBlock: 15n }),
+    ).resolves.toEqual(VISIBILITY_POLICY_RECORD);
+    await expect(client.getVisibilityPolicy(OTHER_PLAN_ID)).resolves.toBeUndefined();
+    await expect(
+      client.mirrorVisibilityPolicy(VISIBILITY_POLICY_INPUT),
+    ).resolves.toEqual(VISIBILITY_POLICY_RECORD);
 
-    expect(requestedUrls[0]?.pathname).toBe("/store/plans");
-    expect(requestedUrls[0]?.searchParams.get("planIds")).toBe(`${PLAN_ID},${OTHER_PLAN_ID}`);
-    expect(requestedUrls[0]?.searchParams.get("publishers")).toBe(WALLET);
-    expect(requestedUrls[0]?.searchParams.get("region")).toBe("cn-east");
-    expect(requestedUrls[0]?.searchParams.get("category")).toBe("logistics");
-    expect(requestedUrls[0]?.searchParams.get("capability")).toBe("shipping.dispatch");
-    expect(requestedUrls[0]?.searchParams.get("attesters")).toBe(SUPPLIER_ACCOUNT);
-    expect(requestedUrls[0]?.searchParams.get("attestedOnly")).toBe("true");
-    expect(requestedUrls[0]?.searchParams.get("asOf")).toBe("2026-12-01T12:00:00.000Z");
-    expect(requestedUrls[0]?.searchParams.get("minBlock")).toBe("10");
+    expect(captured[0]?.url.pathname).toBe("/store/plans");
+    expect(captured[0]?.url.searchParams.get("planIds")).toBe(`${PLAN_ID},${OTHER_PLAN_ID}`);
+    expect(captured[0]?.url.searchParams.get("publishers")).toBe(WALLET);
+    expect(captured[0]?.url.searchParams.get("region")).toBe("cn-east");
+    expect(captured[0]?.url.searchParams.get("category")).toBe("logistics");
+    expect(captured[0]?.url.searchParams.get("capability")).toBe("shipping.dispatch");
+    expect(captured[0]?.url.searchParams.get("attesters")).toBe(SUPPLIER_ACCOUNT);
+    expect(captured[0]?.url.searchParams.get("attestedOnly")).toBe("true");
+    expect(captured[0]?.url.searchParams.get("asOf")).toBe("2026-12-01T12:00:00.000Z");
+    expect(captured[0]?.url.searchParams.get("minBlock")).toBe("10");
 
-    expect(requestedUrls[1]?.pathname).toBe(`/store/plans/${encodeURIComponent(PLAN_ID)}`);
-    expect(requestedUrls[1]?.searchParams.get("attesters")).toBe(SUPPLIER_ACCOUNT);
-    expect(requestedUrls[1]?.searchParams.get("asOf")).toBe("2026-12-01T12:00:00.000Z");
-    expect(requestedUrls[1]?.searchParams.get("minBlock")).toBe("10");
+    expect(captured[1]?.url.pathname).toBe(`/store/plans/${encodeURIComponent(PLAN_ID)}`);
+    expect(captured[1]?.url.searchParams.get("attesters")).toBe(SUPPLIER_ACCOUNT);
+    expect(captured[1]?.url.searchParams.get("asOf")).toBe("2026-12-01T12:00:00.000Z");
+    expect(captured[1]?.url.searchParams.get("minBlock")).toBe("10");
 
-    const countBeforeShortCircuit = requestedUrls.length;
+    expect(captured[3]?.method).toBe("GET");
+    expect(captured[3]?.url.pathname).toBe(
+      `/store/plans/${encodeURIComponent(PLAN_ID)}/visibility-policy`,
+    );
+    expect(captured[3]?.url.searchParams.get("minBlock")).toBe("15");
+
+    const mirrorReq = captured[5];
+    expect(mirrorReq?.method).toBe("POST");
+    expect(mirrorReq?.url.pathname).toBe("/store/visibility-policies");
+    expect(mirrorReq?.headers["content-type"]).toBe("application/json");
+    expect(mirrorReq?.headers["authorization"]).toBeUndefined();
+    expect(mirrorReq?.headers["x-zhixu-admin-token"]).toBeUndefined();
+    expect(JSON.parse(mirrorReq?.body ?? "{}")).toEqual(VISIBILITY_POLICY_INPUT);
+
+    const countBeforeShortCircuit = captured.length;
     await expect(client.listPlans({ planIds: [] })).resolves.toEqual([]);
     await expect(client.listPlans({ publishers: [" "] })).resolves.toEqual([]);
     await expect(client.listPlans({ attesters: [], attestedOnly: true })).resolves.toEqual([]);
-    expect(requestedUrls).toHaveLength(countBeforeShortCircuit);
+    expect(captured).toHaveLength(countBeforeShortCircuit);
 
     const plansWithEmptyAttesters = await client.listPlans({ attesters: [] });
     expect(plansWithEmptyAttesters).toEqual([{ ...PLAN_CATALOG_ENTRY, attestations: [] }]);
-    expect(requestedUrls[countBeforeShortCircuit]?.searchParams.has("attesters")).toBe(false);
+    expect(captured[countBeforeShortCircuit]?.url.searchParams.has("attesters")).toBe(false);
 
     const planWithEmptyAttesters = await client.getPlan(PLAN_ID, { attesters: [] });
     expect(planWithEmptyAttesters).toEqual({ ...PLAN_CATALOG_ENTRY, attestations: [] });
-    expect(requestedUrls[countBeforeShortCircuit + 1]?.searchParams.has("attesters")).toBe(false);
+    expect(captured[countBeforeShortCircuit + 1]?.url.searchParams.has("attesters")).toBe(false);
   });
 
-  it("maps HTTP auth/422/503/wire-mismatch errors to typed StoreReadError and fails closed on missing client", async () => {
+  it("maps HTTP auth/422/503/mirror/wire-mismatch errors to typed StoreReadError and fails closed on missing client", async () => {
     const authClient = createStoreReadClient({
       baseUrl: BASE_URL,
       fetcher: async () => ({
@@ -473,7 +512,9 @@ describe("store read client", () => {
       }),
     });
     await expect(
-      authClient.getComplianceProofPack(PLAN_ID, ORDER_ID, {
+      authClient.getSupplier(SUPPLIER_ID, {
+        planId: PLAN_ID,
+        orderId: ORDER_ID,
         disclosureRequest: DISCLOSURE_TOKEN,
       }),
     ).rejects.toMatchObject({
@@ -481,6 +522,24 @@ describe("store read client", () => {
       code: "http",
       status: 403,
       serverErrorCode: "onchain_disclosure_commitment_required",
+      retryable: false,
+    });
+
+    const mirrorRejectedClient = createStoreReadClient({
+      baseUrl: BASE_URL,
+      fetcher: async () => ({
+        ok: false,
+        status: 409,
+        text: async () => JSON.stringify({ error: "registry_entry_conflict" }),
+      }),
+    });
+    await expect(
+      mirrorRejectedClient.mirrorVisibilityPolicy(VISIBILITY_POLICY_INPUT),
+    ).rejects.toMatchObject({
+      name: "StoreReadError",
+      code: "http",
+      status: 409,
+      serverErrorCode: "registry_entry_conflict",
       retryable: false,
     });
 
@@ -530,16 +589,16 @@ describe("store read client", () => {
       retryable: true,
     });
 
-    const malformedClient = createStoreReadClient({
+    const malformedPolicyClient = createStoreReadClient({
       baseUrl: BASE_URL,
       fetcher: async () => ({
         ok: true,
         status: 200,
-        text: async () => JSON.stringify({ proofPack: { schemaVersion: "wrong.v0" } }),
+        text: async () => JSON.stringify({ policy: { version: 0 } }),
       }),
     });
-    const malformedError = await malformedClient
-      .getComplianceProofPack(PLAN_ID, ORDER_ID)
+    const malformedError = await malformedPolicyClient
+      .getVisibilityPolicy(PLAN_ID)
       .catch((error: unknown) => error);
     expect(malformedError).toBeInstanceOf(StoreReadError);
     expect((malformedError as StoreReadError).code).toBe("invalid_response");
@@ -563,7 +622,8 @@ describe("store read client", () => {
       () => missingClient.listDisclosureReceipts(SUPPLIER_ID, { disclosureRequest: DISCLOSURE_TOKEN }),
       () => missingClient.listPlans(),
       () => missingClient.getPlan(PLAN_ID),
-      () => missingClient.getComplianceProofPack(PLAN_ID, ORDER_ID),
+      () => missingClient.getVisibilityPolicy(PLAN_ID),
+      () => missingClient.mirrorVisibilityPolicy(VISIBILITY_POLICY_INPUT),
     ]) {
       const err = await call().catch((error: unknown) => error);
       expect(err).toBeInstanceOf(StoreReadError);

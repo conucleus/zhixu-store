@@ -1,24 +1,48 @@
-// Unified on-chain 5-state supplier onboarding reader and hosted store
-// redirect/popup protocol. On-chain ABI and normalizers are single-sourced in
-// @uvp-eth/protocol-bindings.
+// Orthogonal two-layer supplier onboarding & trust readers plus hosted store
+// redirect/popup protocol: Layer 1 reads pure 2-state on-chain registration
+// directly from UVPIdentityRegistry.supplierOf(account); Layer 2 aggregates
+// and cryptographically verifies federated multi-store CA KYB trust with
+// anti-poisoning PKI semantics. ABIs are single-sourced in
+// @uvp-eth/protocol-bindings; profile/KYB verification is single-sourced in
+// store-read/verify.
 
 import {
   IDENTITY_REGISTRY_ABI,
   normalizeAddress,
   normalizeBytes32,
 } from "@uvp-eth/protocol-bindings";
-import { ZERO_BYTES32 } from "@zhixu-store/contract";
+import {
+  ZERO_BYTES32,
+  normalizeZhixuRegistryChainId,
+  type StoreSupplierKybAttestation,
+  type StoreSupplierProfile,
+} from "@zhixu-store/contract";
 import type { Address, Hex } from "viem";
+import {
+  verifySupplierKybAttestation,
+  verifySupplierProfile,
+  type SupplierKybAttestationVerificationResult,
+  type SupplierProfileVerificationResult,
+  type VerifyComplianceOptions,
+} from "../store-read/verify.js";
+import {
+  resolveFederatedStores,
+  toFederatedStoreError,
+  type FederatedStoreError,
+  type FederatedStoresInput,
+} from "./federated-stores.js";
 
-export const SUPPLIER_ONBOARDING_STATUSES = [
+export const SUPPLIER_ONCHAIN_REGISTRATION_STATUSES = [
   "unregistered",
-  "pending",
-  "active",
-  "suspended",
-  "revoked",
+  "registered",
 ] as const;
 
-export type SupplierOnboardingStatus = (typeof SUPPLIER_ONBOARDING_STATUSES)[number];
+export type SupplierOnChainRegistrationStatus =
+  (typeof SUPPLIER_ONCHAIN_REGISTRATION_STATUSES)[number];
+
+export const SUPPLIER_KYB_TRUST_STATUSES = ["trusted", "untrusted", "unknown"] as const;
+
+export type SupplierKybTrustStatus = (typeof SUPPLIER_KYB_TRUST_STATUSES)[number];
 
 export type OnboardingStoreTab = "identity" | "track-record" | "disclosures" | "verify";
 
@@ -35,7 +59,7 @@ export interface IdentityRegistryOnboardingReader {
   readContract(args: {
     readonly address: Address;
     readonly abi: typeof IDENTITY_REGISTRY_ABI;
-    readonly functionName: "supplierOf" | "statusOf";
+    readonly functionName: "supplierOf";
     readonly args: readonly unknown[];
   }): Promise<unknown>;
 }
@@ -54,8 +78,38 @@ export type SupplierOnboardingState =
   | {
       readonly account: Address;
       readonly sid: Hex;
-      readonly status: Exclude<SupplierOnboardingStatus, "unregistered">;
+      readonly status: "registered";
     };
+
+export interface VerifiedSupplierKybAttestationEntry {
+  readonly attestation: StoreSupplierKybAttestation;
+  readonly verification: SupplierKybAttestationVerificationResult;
+  readonly active: boolean;
+}
+
+export interface GetSupplierKybTrustStateParams extends FederatedStoresInput {
+  readonly chainId: number;
+  readonly sid: Hex;
+  readonly account?: Address;
+  readonly trustedCaAddresses: readonly Address[];
+  readonly asOf?: number | string;
+  readonly verifyOptions?: Omit<VerifyComplianceOptions, "trustedCaAddresses" | "asOf">;
+  readonly minBlock?: string | number | bigint;
+}
+
+export interface SupplierKybTrustState {
+  readonly chainId: number;
+  readonly sid: Hex;
+  readonly account?: Address;
+  readonly status: SupplierKybTrustStatus;
+  readonly profile?: StoreSupplierProfile;
+  readonly profileVerification?: SupplierProfileVerificationResult;
+  readonly trustedAttestations: readonly StoreSupplierKybAttestation[];
+  readonly verifiedAttestations: readonly VerifiedSupplierKybAttestationEntry[];
+  readonly storeErrors: readonly FederatedStoreError[];
+  readonly reachableStoreCount: number;
+  readonly totalStoreCount: number;
+}
 
 export interface BuildOnboardingUrlParams {
   readonly storeOrigin: string;
@@ -68,38 +122,6 @@ export interface BuildOnboardingUrlParams {
 export interface OpenOnboardingFlowParams extends BuildOnboardingUrlParams {
   readonly mode?: "popup" | "redirect";
   readonly onRefreshSignal?: () => void;
-}
-
-function decodeSupplierStatus(
-  rawStatus: unknown,
-): Exclude<SupplierOnboardingStatus, "unregistered"> {
-  let code: number;
-  if (typeof rawStatus === "number") {
-    if (!Number.isSafeInteger(rawStatus)) {
-      throw new Error(`unknown_supplier_status:${String(rawStatus)}`);
-    }
-    code = rawStatus;
-  } else if (typeof rawStatus === "bigint") {
-    if (rawStatus < 0n || rawStatus > 3n) {
-      throw new Error(`unknown_supplier_status:${rawStatus.toString()}`);
-    }
-    code = Number(rawStatus);
-  } else {
-    throw new Error(`unknown_supplier_status:${String(rawStatus)}`);
-  }
-
-  switch (code) {
-    case 0:
-      return "pending";
-    case 1:
-      return "active";
-    case 2:
-      return "suspended";
-    case 3:
-      return "revoked";
-    default:
-      throw new Error(`unknown_supplier_status:${code}`);
-  }
 }
 
 function parseHttpUrl(raw: string, errorCode: string): URL {
@@ -138,14 +160,270 @@ export async function getSupplierOnboardingState(
     return { account, status: "unregistered" };
   }
 
-  const rawStatus = await params.publicClient.readContract({
-    address: registryAddress,
-    abi: IDENTITY_REGISTRY_ABI,
-    functionName: "statusOf",
-    args: [sid],
+  return { account, sid, status: "registered" };
+}
+
+function compareProfilesDescending(
+  left: StoreSupplierProfile,
+  right: StoreSupplierProfile,
+): number {
+  if (left.version !== right.version) {
+    return right.version - left.version;
+  }
+  if (left.createdAt !== right.createdAt) {
+    return right.createdAt.localeCompare(left.createdAt);
+  }
+  return left.signature.toLowerCase().localeCompare(right.signature.toLowerCase());
+}
+
+function kybDedupeKey(attestation: StoreSupplierKybAttestation): string {
+  return [
+    attestation.attestationUid.toLowerCase(),
+    attestation.registrarAccount.toLowerCase(),
+    String(attestation.version),
+    attestation.status,
+    attestation.onChainRevokedAt ?? "",
+    attestation.signature.toLowerCase(),
+  ].join(":");
+}
+
+function profileDedupeKey(profile: StoreSupplierProfile): string {
+  return [
+    String(profile.version),
+    profile.registeredBy.toLowerCase(),
+    profile.createdAt,
+    profile.signature.toLowerCase(),
+  ].join(":");
+}
+
+export async function getSupplierKybTrustState(
+  params: GetSupplierKybTrustStateParams,
+): Promise<SupplierKybTrustState> {
+  const chainId = normalizeZhixuRegistryChainId(params.chainId);
+  const sid = normalizeBytes32(params.sid, "sid");
+  if (sid === ZERO_BYTES32) {
+    throw new TypeError("sid must be non-zero");
+  }
+  const explicitAccount =
+    params.account !== undefined ? normalizeAddress(params.account, "account") : undefined;
+  const trustedCaAddresses = params.trustedCaAddresses.map((addr, index) =>
+    normalizeAddress(addr, `trustedCaAddresses[${index}]`),
+  );
+
+  const resolvedStores = resolveFederatedStores(params);
+  if (resolvedStores.length === 0) {
+    return {
+      chainId,
+      sid,
+      ...(explicitAccount !== undefined ? { account: explicitAccount } : {}),
+      status: "unknown",
+      trustedAttestations: [],
+      verifiedAttestations: [],
+      storeErrors: [],
+      reachableStoreCount: 0,
+      totalStoreCount: 0,
+    };
+  }
+
+  const storeErrors: FederatedStoreError[] = [];
+  let reachableStoreCount = 0;
+  const observedAccounts = new Set<Address>();
+  const profilesByKey = new Map<string, StoreSupplierProfile>();
+  const kybsByKey = new Map<string, StoreSupplierKybAttestation>();
+
+  const readOptions =
+    params.minBlock !== undefined ? { minBlock: params.minBlock } : undefined;
+
+  const storeResponses = await Promise.all(
+    resolvedStores.map(async (store) => {
+      try {
+        const projection = await store.client.getSupplier(sid, readOptions);
+        return { ok: true as const, store, projection };
+      } catch (error) {
+        return { ok: false as const, store, error };
+      }
+    }),
+  );
+
+  for (const response of storeResponses) {
+    if (!response.ok) {
+      storeErrors.push(
+        toFederatedStoreError({
+          store: response.store,
+          operation: "getSupplier",
+          sid,
+          error: response.error,
+        }),
+      );
+      continue;
+    }
+
+    const { projection } = response;
+    if (projection === undefined) {
+      reachableStoreCount += 1;
+      continue;
+    }
+
+    if (projection.chainId !== chainId) {
+      storeErrors.push({
+        storeIndex: response.store.storeIndex,
+        storeId: response.store.storeId,
+        operation: "getSupplier",
+        sid,
+        code: "invalid_response",
+        message: `store returned supplier projection for chainId ${projection.chainId}, expected ${chainId}`,
+      });
+      continue;
+    }
+
+    if (projection.sid.toLowerCase() !== sid) {
+      storeErrors.push({
+        storeIndex: response.store.storeIndex,
+        storeId: response.store.storeId,
+        operation: "getSupplier",
+        sid,
+        code: "invalid_response",
+        message: `store returned mismatched sid ${projection.sid}, expected ${sid}`,
+      });
+      continue;
+    }
+
+    reachableStoreCount += 1;
+
+    if (projection.account !== undefined) {
+      observedAccounts.add(normalizeAddress(projection.account, "account"));
+    }
+
+    if (projection.profile !== undefined) {
+      const key = profileDedupeKey(projection.profile);
+      if (!profilesByKey.has(key)) {
+        profilesByKey.set(key, projection.profile);
+      }
+    }
+
+    for (const kyb of projection.kybAttestations) {
+      const key = kybDedupeKey(kyb);
+      if (!kybsByKey.has(key)) {
+        kybsByKey.set(key, kyb);
+      }
+    }
+  }
+
+  const resolvedAccount: Address | undefined =
+    explicitAccount ?? (observedAccounts.size === 1 ? [...observedAccounts][0] : undefined);
+
+  const profileVerifyOptions: VerifyComplianceOptions | undefined = params.verifyOptions;
+  const sortedProfiles = [...profilesByKey.values()].sort(compareProfilesDescending);
+  let selectedProfile: StoreSupplierProfile | undefined;
+  let selectedProfileVerification: SupplierProfileVerificationResult | undefined;
+
+  for (const candidate of sortedProfiles) {
+    const verification = await verifySupplierProfile(
+      {
+        chainId,
+        sid,
+        ...(resolvedAccount !== undefined ? { account: resolvedAccount } : {}),
+        profile: candidate,
+      },
+      profileVerifyOptions,
+    );
+    if (selectedProfileVerification === undefined) {
+      selectedProfileVerification = verification;
+    }
+    if (verification.valid) {
+      selectedProfile = candidate;
+      selectedProfileVerification = verification;
+      break;
+    }
+  }
+
+  const kybVerifyOptions: VerifyComplianceOptions = {
+    ...params.verifyOptions,
+    trustedCaAddresses,
+    ...(params.asOf !== undefined ? { asOf: params.asOf } : {}),
+  };
+
+  const sortedKybs = [...kybsByKey.values()].sort((left, right) => {
+    const uidCmp = left.attestationUid.toLowerCase().localeCompare(right.attestationUid.toLowerCase());
+    if (uidCmp !== 0) {
+      return uidCmp;
+    }
+    if (left.version !== right.version) {
+      return left.version - right.version;
+    }
+    return left.registrarAccount.toLowerCase().localeCompare(right.registrarAccount.toLowerCase());
   });
-  const status = decodeSupplierStatus(rawStatus);
-  return { account, sid, status };
+
+  const rawVerified = await Promise.all(
+    sortedKybs.map(async (attestation) => {
+      const verification = await verifySupplierKybAttestation(
+        {
+          chainId,
+          sid,
+          attestation,
+        },
+        kybVerifyOptions,
+      );
+      return { attestation, verification };
+    }),
+  );
+
+  const latestSignedRevocationVersionByRegistrar = new Map<string, number>();
+  for (const { attestation, verification } of rawVerified) {
+    if (
+      verification.valid &&
+      attestation.status === "revoked" &&
+      attestation.onChainRevokedAt === undefined
+    ) {
+      const registrarKey = attestation.registrarAccount.toLowerCase();
+      const prev = latestSignedRevocationVersionByRegistrar.get(registrarKey);
+      if (prev === undefined || attestation.version > prev) {
+        latestSignedRevocationVersionByRegistrar.set(registrarKey, attestation.version);
+      }
+    }
+  }
+
+  const verifiedAttestations: VerifiedSupplierKybAttestationEntry[] = rawVerified.map(
+    ({ attestation, verification }) => {
+      const registrarKey = attestation.registrarAccount.toLowerCase();
+      const revokedVersion = latestSignedRevocationVersionByRegistrar.get(registrarKey);
+      const supersededBySignedRevocation =
+        revokedVersion !== undefined && revokedVersion > attestation.version;
+      const active =
+        verification.valid &&
+        verification.trusted === true &&
+        attestation.status === "attested" &&
+        !supersededBySignedRevocation;
+      return { attestation, verification, active };
+    },
+  );
+
+  const trustedAttestations = verifiedAttestations
+    .filter((entry) => entry.active)
+    .map((entry) => entry.attestation);
+
+  const status: SupplierKybTrustStatus =
+    trustedAttestations.length > 0
+      ? "trusted"
+      : reachableStoreCount === 0
+        ? "unknown"
+        : "untrusted";
+
+  return {
+    chainId,
+    sid,
+    ...(resolvedAccount !== undefined ? { account: resolvedAccount } : {}),
+    status,
+    ...(selectedProfile !== undefined ? { profile: selectedProfile } : {}),
+    ...(selectedProfileVerification !== undefined
+      ? { profileVerification: selectedProfileVerification }
+      : {}),
+    trustedAttestations,
+    verifiedAttestations,
+    storeErrors,
+    reachableStoreCount,
+    totalStoreCount: resolvedStores.length,
+  };
 }
 
 export function buildOnboardingUrl(params: BuildOnboardingUrlParams): string {

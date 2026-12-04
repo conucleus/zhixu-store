@@ -420,7 +420,6 @@ describe("registry EIP-712", () => {
     const viewerStage = bytes32("a1");
     const targetA = bytes32("b1");
     const targetB = bytes32("b2");
-    const dockId = bytes32("d1");
 
     const upperHex = (value: Hex): string => `0x${value.slice(2).toUpperCase()}`;
 
@@ -431,8 +430,7 @@ describe("registry EIP-712", () => {
       version: 1,
       rules: [
         {
-          dockDirection: "outgoing",
-          viaDockId: upperHex(dockId),
+          requireOnChainCommitment: true,
           includeHistory: true,
           includePrevious: false,
           targetStageIds: [upperHex(targetA), targetB, targetA],
@@ -452,8 +450,7 @@ describe("registry EIP-712", () => {
           targetStageIds: [targetA, targetB],
           includePrevious: false,
           includeHistory: true,
-          viaDockId: dockId,
-          dockDirection: "outgoing",
+          requireOnChainCommitment: true,
         },
       ]),
     );
@@ -484,57 +481,6 @@ describe("registry EIP-712", () => {
         name: "TypeError",
         message: "rules[0].targetStageIds must be a non-empty array of 32-byte hex values",
       },
-    );
-    assert.throws(
-      () =>
-        buildVisibilityPolicyRecordTypedData({
-          ...base,
-          rules: [
-            {
-              viewerStageId: bytes32("a1"),
-              targetStageIds: [bytes32("b1")],
-              viaDockId: bytes32("d1"),
-            },
-          ],
-        }),
-      {
-        name: "TypeError",
-        message:
-          "rules[0].viaDockId and rules[0].dockDirection must be provided together or omitted together",
-      },
-    );
-    assert.throws(
-      () =>
-        buildVisibilityPolicyRecordTypedData({
-          ...base,
-          rules: [
-            {
-              viewerStageId: bytes32("a1"),
-              targetStageIds: [bytes32("b1")],
-              dockDirection: "incoming",
-            },
-          ],
-        }),
-      {
-        name: "TypeError",
-        message:
-          "rules[0].viaDockId and rules[0].dockDirection must be provided together or omitted together",
-      },
-    );
-    assert.throws(
-      () =>
-        buildVisibilityPolicyRecordTypedData({
-          ...base,
-          rules: [
-            {
-              viewerStageId: bytes32("a1"),
-              targetStageIds: [bytes32("b1")],
-              viaDockId: bytes32("d1"),
-              dockDirection: "bidirectional",
-            },
-          ],
-        }),
-      { name: "TypeError", message: "rules[0].dockDirection must be one of: incoming, outgoing" },
     );
   });
 
@@ -573,13 +519,13 @@ describe("registry EIP-712", () => {
         buildDisclosureRequestTypedData({
           chainId: 31337,
           viewer: account.address,
-          scope: "invalid",
+          scope: "proof_pack",
           purpose: "audit",
           nonce,
           issuedAt: 1_760_000_000,
           expiresAt: 1_760_000_300,
         }),
-      { name: "TypeError", message: "scope must be one of: profile, proof_pack, disclosure_receipts" },
+      { name: "TypeError", message: "scope must be one of: profile, disclosure_receipts" },
     );
     assert.throws(
       () =>

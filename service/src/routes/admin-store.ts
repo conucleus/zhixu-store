@@ -3,22 +3,19 @@
 // all EIP-712 / EIP-1271 cryptographic signature verification inside
 // PostgresZhixuRegistryStore.
 
-import {
-  RegistryEntryConflictError,
-  RegistrySignatureError,
-  RegistryValidationError,
-  type SignedSupplierKybAttestationRecordInput,
-  type SignedSupplierProfileRecordInput,
-  type SignedVisibilityPolicyRecordInput,
-  type SignedZhixuAttestationRecordInput,
-  type SignedZhixuRecordInput,
+import type {
+  SignedSupplierKybAttestationRecordInput,
+  SignedSupplierProfileRecordInput,
+  SignedVisibilityPolicyRecordInput,
+  SignedZhixuAttestationRecordInput,
+  SignedZhixuRecordInput,
 } from "@zhixu-store/registry";
 import { authorizeAdminRequest } from "../admin-auth.js";
-import type {
-  StoreApiRequest,
-  StoreApiResponse,
-  StoreRouteContext,
-  StoreRouteModule,
+import {
+  mapRegistryWriteError,
+  type StoreApiRequest,
+  type StoreRouteContext,
+  type StoreRouteModule,
 } from "../route-context.js";
 
 const ADMIN_ZHIXU_RECORDS_PATH = "/admin/store/zhixu-records";
@@ -105,40 +102,8 @@ export function createAdminStoreRouteModule(): StoreRouteModule {
           body: { record },
         };
       } catch (error) {
-        return mapAdminWriteError(error);
+        return mapRegistryWriteError(error);
       }
     },
   };
-}
-
-function mapAdminWriteError(error: unknown): StoreApiResponse {
-  if (error instanceof RegistryValidationError) {
-    return {
-      status: 400,
-      body: {
-        error: error.code,
-        message: error.message || "invalid registry record input",
-      },
-    };
-  }
-  if (error instanceof RegistrySignatureError) {
-    return {
-      status: 400,
-      body: {
-        error: error.code,
-        message: error.message || "invalid registry record signature",
-      },
-    };
-  }
-  if (error instanceof RegistryEntryConflictError) {
-    return {
-      status: 409,
-      body: {
-        error: error.code,
-        message: error.message,
-        key: error.key,
-      },
-    };
-  }
-  throw error;
 }

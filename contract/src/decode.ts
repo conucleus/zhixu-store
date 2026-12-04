@@ -94,31 +94,21 @@ export function decodeStoreSuppliersResponse(body: unknown): wire.StoreSuppliers
   return response;
 }
 
-export function decodeStoreComplianceProofPackWire(
+export function decodeStoreComplianceProofPack(
   value: unknown,
   path = "proofPack",
 ): wire.StoreComplianceProofPack {
   const pack = assertSchema(wire.StoreComplianceProofPackSchema, value, path);
+  pack.plans.forEach((plan, index) => {
+    if (plan.descriptor !== undefined) {
+      assertDescriptorHashBinding(plan.descriptor, `${path}.plans[${index}].descriptor`);
+    }
+  });
   decodeProofPackChainFields(pack, path);
-  if (pack.disclosureReceipt !== undefined) {
-    assertDisclosureReceiptInvariants(pack.disclosureReceipt, `${path}.disclosureReceipt`);
-  }
+  pack.disclosureReceipts.forEach((receipt, index) => {
+    assertDisclosureReceiptInvariants(receipt, `${path}.disclosureReceipts[${index}]`);
+  });
   return pack;
-}
-
-export function decodeStoreComplianceProofPackResponse(
-  body: unknown,
-): wire.StoreComplianceProofPackResponse {
-  const response = assertSchema(wire.StoreComplianceProofPackResponseSchema, body, "response");
-  decodeProofPackChainFields(response.proofPack, "response.proofPack");
-  if (response.proofPack.disclosureReceipt !== undefined) {
-    assertDisclosureReceiptInvariants(
-      response.proofPack.disclosureReceipt,
-      "response.proofPack.disclosureReceipt",
-    );
-  }
-  optionalReadMeta(response.meta);
-  return response;
 }
 
 export function decodeStoreZhixuDescriptorWire(
@@ -159,6 +149,14 @@ export function decodeStorePlansResponse(body: unknown): wire.StorePlansResponse
 export function decodeStorePlanResponse(body: unknown): wire.StorePlanResponse {
   const response = assertSchema(wire.StorePlanResponseSchema, body, "response");
   decodeStorePlanCatalogEntryWire(response.plan, "response.plan");
+  optionalReadMeta(response.meta);
+  return response;
+}
+
+export function decodeStoreVisibilityPolicyResponse(
+  body: unknown,
+): wire.StoreVisibilityPolicyResponse {
+  const response = assertSchema(wire.StoreVisibilityPolicyResponseSchema, body, "response");
   optionalReadMeta(response.meta);
   return response;
 }
@@ -250,6 +248,13 @@ function assertDisclosureReceiptInvariants(
     receipt.viewerAccount.toLowerCase() === ZERO_ADDRESS
   ) {
     throw new StoreReadContractError(`${path}.viewerAccount`, "must be a non-zero EVM address");
+  }
+  if (
+    receipt.anchorer !== undefined &&
+    (!isAddress(receipt.anchorer, { strict: false }) ||
+      receipt.anchorer.toLowerCase() === ZERO_ADDRESS)
+  ) {
+    throw new StoreReadContractError(`${path}.anchorer`, "must be a non-zero EVM address");
   }
   if (receipt.expiresAt <= receipt.issuedAt) {
     throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");

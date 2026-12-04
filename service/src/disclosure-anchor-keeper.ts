@@ -1,13 +1,19 @@
 // Batch Merkle anchorer for unanchored signed disclosure receipts; builds the
 // sorted-pair Merkle root from @zhixu-store/contract, anchors it on
-// UVPComplianceAnchor, and records per-receipt inclusion proofs in
-// PostgresZhixuRegistryStore.
+// UVPComplianceAnchor, and records per-receipt inclusion proofs and anchorer
+// identity in PostgresZhixuRegistryStore.
 
 import {
+  ZERO_ADDRESS,
   buildDisclosureMerkleTree,
   computeCanonicalPayloadHash,
 } from "@zhixu-store/contract";
-import type { Hex } from "@uvp-eth/service-runtime";
+import {
+  ConfigError,
+  normalizeAddress,
+  type Address,
+  type Hex,
+} from "@uvp-eth/service-runtime";
 import type { PostgresZhixuRegistryStore } from "@zhixu-store/registry";
 
 export type DisclosureAnchorStore = Pick<
@@ -22,6 +28,7 @@ export interface AnchoredRootOnChainInfo {
 
 export interface RunDisclosureAnchorBatchParams {
   readonly chainId: number;
+  readonly anchorer: Address;
   readonly store: DisclosureAnchorStore;
   readonly anchorRootOnChain: (merkleRoot: Hex, batchMetaHash: Hex) => Promise<Hex>;
   readonly findAnchoredRootOnChain?: (
@@ -33,6 +40,7 @@ export interface RunDisclosureAnchorBatchParams {
 export interface RunDisclosureAnchorBatchResult {
   readonly anchoredCount: number;
   readonly anchorRoot?: Hex;
+  readonly anchorer?: Address;
   readonly anchorTxHash?: Hex;
   readonly batchMetaHash?: Hex;
 }
@@ -40,6 +48,11 @@ export interface RunDisclosureAnchorBatchResult {
 export async function runDisclosureAnchorBatch(
   params: RunDisclosureAnchorBatchParams,
 ): Promise<RunDisclosureAnchorBatchResult> {
+  const anchorer = normalizeAddress(params.anchorer, "anchorer");
+  if (anchorer === ZERO_ADDRESS) {
+    throw new ConfigError("anchorer must not be the zero address");
+  }
+
   const unanchored = await params.store.listUnanchoredDisclosureReceipts({
     chainId: params.chainId,
     ...(params.batchSize !== undefined ? { limit: params.batchSize } : {}),
@@ -90,6 +103,7 @@ export async function runDisclosureAnchorBatch(
   const anchoredCount = await params.store.markReceiptsAnchored({
     chainId: params.chainId,
     anchorRoot: tree.root,
+    anchorer,
     ...(anchorTxHash !== undefined ? { anchorTxHash } : {}),
     entries,
   });
@@ -97,6 +111,7 @@ export async function runDisclosureAnchorBatch(
   return {
     anchoredCount,
     anchorRoot: tree.root,
+    anchorer,
     ...(anchorTxHash !== undefined ? { anchorTxHash } : {}),
     batchMetaHash,
   };

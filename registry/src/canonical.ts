@@ -4,6 +4,7 @@
 
 import type { Address, Hex } from "viem";
 import {
+  ZERO_ADDRESS,
   ZERO_BYTES32,
   computeDisclosureReceiptLeaf,
   isValidHexSignature,
@@ -31,6 +32,7 @@ import type {
   ListDisclosureReceiptsQuery,
   ListLatestSupplierProfilesQuery,
   ListLatestZhixuRecordsQuery,
+  ListStoreSupplierSidsQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
   ListUnanchoredDisclosureReceiptsQuery,
@@ -60,6 +62,7 @@ export const REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS = 500;
 export const REGISTRY_MAX_QUERY_ATTESTER_ACCOUNTS = 500;
 export const REGISTRY_DEFAULT_QUERY_LIMIT = 500;
 export const REGISTRY_MAX_QUERY_LIMIT = 1_000;
+export const REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS = 64;
 
 export function normalizeZhixuRecordFields(
   fields: ZhixuRecordFields
@@ -305,6 +308,15 @@ export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSuppli
   });
 }
 
+export function normalizeListStoreSupplierSidsQuery(
+  query: ListStoreSupplierSidsQuery
+): { readonly chainId: number; readonly limit: number } {
+  return asRegistryValidation(() => ({
+    chainId: normalizeZhixuRegistryChainId(query.chainId),
+    limit: normalizeQueryLimit(query.limit),
+  }));
+}
+
 export function normalizeVisibilityPolicyRecordFields(
   fields: VisibilityPolicyRecordFields
 ): NormalizedVisibilityPolicyRecordTypedDataInput {
@@ -317,6 +329,33 @@ export function normalizeVisibilityPolicyRecordFields(
     );
   }
   return normalized;
+}
+
+export function normalizeRegisterVisibilityPolicyOptions(options?: {
+  readonly requireMonotonicVersion?: boolean;
+  readonly maxVersionsPerKey?: number;
+}): {
+  readonly requireMonotonicVersion: boolean;
+  readonly maxVersionsPerKey?: number;
+} {
+  if (options === undefined) {
+    return { requireMonotonicVersion: false };
+  }
+  const requireMonotonicVersion = normalizeOptionalBoolean(
+    options.requireMonotonicVersion,
+    "requireMonotonicVersion",
+  );
+  let maxVersionsPerKey: number | undefined;
+  if (options.maxVersionsPerKey !== undefined) {
+    if (!Number.isSafeInteger(options.maxVersionsPerKey) || options.maxVersionsPerKey < 1) {
+      throw new RegistryValidationError("maxVersionsPerKey must be a positive safe integer");
+    }
+    maxVersionsPerKey = options.maxVersionsPerKey;
+  }
+  return {
+    requireMonotonicVersion,
+    ...(maxVersionsPerKey !== undefined ? { maxVersionsPerKey } : {}),
+  };
 }
 
 export function normalizeVisibilityPolicyLookupKey(key: VisibilityPolicyLookupKey): {
@@ -462,6 +501,7 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
 ): {
   readonly chainId: number;
   readonly anchorRoot: Hex;
+  readonly anchorer: Address;
   readonly anchorTxHash?: Hex;
   readonly entries: readonly { readonly receiptId: Hex; readonly merkleProof: readonly Hex[] }[];
 } {
@@ -470,6 +510,10 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
     const anchorRoot = normalizeZhixuRegistryBytes32(input.anchorRoot, "anchorRoot");
     if (anchorRoot === ZERO_BYTES32) {
       throw new RegistryValidationError("anchorRoot must be non-zero");
+    }
+    const anchorer = normalizeZhixuRegistryAddress(input.anchorer, "anchorer");
+    if (anchorer === ZERO_ADDRESS) {
+      throw new RegistryValidationError("anchorer must be non-zero");
     }
     const anchorTxHash =
       input.anchorTxHash !== undefined
@@ -510,6 +554,7 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
     return {
       chainId,
       anchorRoot,
+      anchorer,
       ...(anchorTxHash !== undefined ? { anchorTxHash } : {}),
       entries,
     };

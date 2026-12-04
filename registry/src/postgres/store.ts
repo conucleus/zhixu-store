@@ -1,16 +1,19 @@
 // Postgres-backed registry: verifies wallet signatures, then appends immutable rows per key.
 
-import type { Pool, QueryResult, QueryResultRow } from "pg";
+import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
+import type { Hex } from "viem";
 import {
   normalizeDisclosureReceiptRecordInput,
   normalizeListDisclosureReceiptsQuery,
   normalizeListLatestSupplierProfilesQuery,
   normalizeListLatestZhixuRecordsQuery,
+  normalizeListStoreSupplierSidsQuery,
   normalizeListSupplierKybAttestationsQuery,
   normalizeListSupplierProfileHistoryQuery,
   normalizeListUnanchoredDisclosureReceiptsQuery,
   normalizeListZhixuAttestationsQuery,
   normalizeMarkDisclosureReceiptsAnchoredInput,
+  normalizeRegisterVisibilityPolicyOptions,
   normalizeSupplierKybAttestationRecordFields,
   normalizeSupplierProfileLookupKey,
   normalizeSupplierProfileRecordFields,
@@ -21,7 +24,12 @@ import {
   normalizeZhixuRecordLookupKey,
   requireSignature
 } from "../canonical.js";
-import { RegistryEntryConflictError, RegistryStorageError } from "../errors.js";
+import {
+  RegistryEntryConflictError,
+  RegistrySignatureError,
+  RegistryStorageError,
+  RegistryValidationError
+} from "../errors.js";
 import type {
   DisclosureReceiptRecord,
   DisclosureReceiptRecordInput,
@@ -31,6 +39,7 @@ import type {
   ListLatestSupplierProfilesQuery,
   ListLatestZhixuAttestationsQuery,
   ListLatestZhixuRecordsQuery,
+  ListStoreSupplierSidsQuery,
   ListSupplierKybAttestationsQuery,
   ListSupplierProfileHistoryQuery,
   ListUnanchoredDisclosureReceiptsQuery,
@@ -169,6 +178,7 @@ const DISCLOSURE_RECEIPT_COLUMNS = [
   "as_of_block",
   "commitment_tx_hash",
   "anchor_root",
+  "anchorer",
   "anchor_tx_hash",
   "merkle_proof_json",
   "created_at"
@@ -276,9 +286,15 @@ interface DisclosureReceiptRow extends QueryResultRow {
   readonly as_of_block: string | null;
   readonly commitment_tx_hash: string | null;
   readonly anchor_root: string | null;
+  readonly anchorer: string | null;
   readonly anchor_tx_hash: string | null;
   readonly merkle_proof_json: string | null;
   readonly created_at: Date;
+}
+
+export interface RegisterVisibilityPolicyOptions {
+  readonly requireMonotonicVersion?: boolean;
+  readonly maxVersionsPerKey?: number;
 }
 
 export interface RecordDisclosureReceiptOptions {
@@ -311,6 +327,45 @@ export class PostgresZhixuRegistryStore {
       return await this.#pool.query<T>(text, values);
     } catch (error) {
       throw wrapPostgresError(operation, error);
+    }
+  }
+
+  async #withTransaction<T>(
+    operation: string,
+    run: (client: PoolClient) => Promise<T>
+  ): Promise<T> {
+    let client: PoolClient;
+    try {
+      client = await this.#pool.connect();
+    } catch (error) {
+      throw wrapPostgresError(operation, error);
+    }
+    try {
+      await client.query("BEGIN");
+    } catch (error) {
+      client.release();
+      throw wrapPostgresError(operation, error);
+    }
+    try {
+      const value = await run(client);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+      }
+      if (
+        error instanceof RegistryEntryConflictError ||
+        error instanceof RegistryValidationError ||
+        error instanceof RegistrySignatureError ||
+        error instanceof RegistryStorageError
+      ) {
+        throw error;
+      }
+      throw wrapPostgresError(operation, error);
+    } finally {
+      client.release();
     }
   }
 
@@ -723,6 +778,25 @@ export class PostgresZhixuRegistryStore {
     return result.rows.map(supplierProfileFromRow);
   }
 
+  async listStoreSupplierSids(
+    query: ListStoreSupplierSidsQuery
+  ): Promise<readonly Hex[]> {
+    const normalized = normalizeListStoreSupplierSidsQuery(query);
+    const result = await this.#query<{ readonly sid: string }>(
+      "listStoreSupplierSids",
+      `SELECT sid
+       FROM (
+         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1
+         UNION
+         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1
+       ) AS sids
+       ORDER BY sid ASC
+       LIMIT $2`,
+      [normalized.chainId, normalized.limit]
+    );
+    return result.rows.map((row) => row.sid as Hex);
+  }
+
   async registerSupplierKybAttestation(
     input: SignedSupplierKybAttestationRecordInput
   ): Promise<SupplierKybAttestationRecord> {
@@ -829,45 +903,121 @@ export class PostgresZhixuRegistryStore {
   }
 
   async registerVisibilityPolicy(
-    input: SignedVisibilityPolicyRecordInput
+    input: SignedVisibilityPolicyRecordInput,
+    options?: RegisterVisibilityPolicyOptions
   ): Promise<VisibilityPolicyRecord> {
     const fields = normalizeVisibilityPolicyRecordFields(input);
     const signature = requireSignature(input.signature);
+    const normalizedOptions = normalizeRegisterVisibilityPolicyOptions(options);
     await assertVisibilityPolicyRecordSignature(fields, signature, {
       eip1271Verifier: this.#eip1271Verifier
     });
 
-    const result = await this.#query<VisibilityPolicyRow>(
-      "registerVisibilityPolicy",
-      `INSERT INTO zhixu_registry_visibility_policies (${VISIBILITY_POLICY_COLUMNS})
+    const insertSql = `INSERT INTO zhixu_registry_visibility_policies (${VISIBILITY_POLICY_COLUMNS})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (chain_id, plan_id, plan_hash, registered_by, version) DO NOTHING
-       RETURNING ${VISIBILITY_POLICY_COLUMNS}`,
-      [
-        fields.chainId,
-        fields.planId,
-        fields.planHash,
-        fields.version,
-        fields.rulesJson,
-        fields.registeredBy,
-        signature,
-        this.#now().toISOString()
-      ]
-    );
-    const row = result.rows[0];
-    if (!row) {
-      throw new RegistryEntryConflictError(
-        "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
-        {
-          chainId: fields.chainId,
-          planId: fields.planId,
-          planHash: fields.planHash,
-          registeredBy: fields.registeredBy,
-          version: fields.version
-        }
+       RETURNING ${VISIBILITY_POLICY_COLUMNS}`;
+    const insertParams = [
+      fields.chainId,
+      fields.planId,
+      fields.planHash,
+      fields.version,
+      fields.rulesJson,
+      fields.registeredBy,
+      signature,
+      this.#now().toISOString()
+    ];
+
+    if (
+      !normalizedOptions.requireMonotonicVersion &&
+      normalizedOptions.maxVersionsPerKey === undefined
+    ) {
+      const result = await this.#query<VisibilityPolicyRow>(
+        "registerVisibilityPolicy",
+        insertSql,
+        insertParams
       );
+      const row = result.rows[0];
+      if (!row) {
+        throw new RegistryEntryConflictError(
+          "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
+          {
+            chainId: fields.chainId,
+            planId: fields.planId,
+            planHash: fields.planHash,
+            registeredBy: fields.registeredBy,
+            version: fields.version
+          }
+        );
+      }
+      return visibilityPolicyFromRow(row);
     }
-    return visibilityPolicyFromRow(row);
+
+    return this.#withTransaction("registerVisibilityPolicy", async (client) => {
+      const lockKey = `visibility_policy:${fields.chainId}:${fields.planId}:${fields.planHash}:${fields.registeredBy}`;
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lockKey]);
+      const stats = await client.query<{
+        readonly max_version: string | null;
+        readonly version_count: string;
+      }>(
+        `SELECT MAX(version) AS max_version, COUNT(*)::bigint AS version_count
+         FROM zhixu_registry_visibility_policies
+         WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4`,
+        [fields.chainId, fields.planId, fields.planHash, fields.registeredBy]
+      );
+      const currentMaxVersion =
+        stats.rows[0]?.max_version !== null && stats.rows[0]?.max_version !== undefined
+          ? Number(stats.rows[0].max_version)
+          : 0;
+      const versionCount = Number(stats.rows[0]?.version_count ?? 0);
+
+      if (normalizedOptions.requireMonotonicVersion && fields.version <= currentMaxVersion) {
+        throw new RegistryEntryConflictError(
+          `visibility policy version ${fields.version} must be greater than current latest version ${currentMaxVersion}`,
+          {
+            chainId: fields.chainId,
+            planId: fields.planId,
+            planHash: fields.planHash,
+            registeredBy: fields.registeredBy,
+            version: fields.version,
+            currentMaxVersion
+          }
+        );
+      }
+      if (
+        normalizedOptions.maxVersionsPerKey !== undefined &&
+        versionCount >= normalizedOptions.maxVersionsPerKey
+      ) {
+        throw new RegistryEntryConflictError(
+          `visibility policy version limit (${normalizedOptions.maxVersionsPerKey}) reached for this chainId/planId/planHash/registeredBy`,
+          {
+            chainId: fields.chainId,
+            planId: fields.planId,
+            planHash: fields.planHash,
+            registeredBy: fields.registeredBy,
+            version: fields.version,
+            versionCount,
+            maxVersionsPerKey: normalizedOptions.maxVersionsPerKey
+          }
+        );
+      }
+
+      const result = await client.query<VisibilityPolicyRow>(insertSql, insertParams);
+      const row = result.rows[0];
+      if (!row) {
+        throw new RegistryEntryConflictError(
+          "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
+          {
+            chainId: fields.chainId,
+            planId: fields.planId,
+            planHash: fields.planHash,
+            registeredBy: fields.registeredBy,
+            version: fields.version
+          }
+        );
+      }
+      return visibilityPolicyFromRow(row);
+    });
   }
 
   async getLatestVisibilityPolicy(
@@ -915,7 +1065,7 @@ export class PostgresZhixuRegistryStore {
       result = await this.#query<DisclosureReceiptRow>(
         "recordDisclosureReceipt",
         `INSERT INTO zhixu_registry_disclosure_receipts (${DISCLOSURE_RECEIPT_COLUMNS})
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, $20)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, NULL, NULL, $20)
          ON CONFLICT (chain_id, viewer_account, nonce) DO NOTHING
          RETURNING ${DISCLOSURE_RECEIPT_COLUMNS}`,
         [
@@ -1004,11 +1154,12 @@ export class PostgresZhixuRegistryStore {
     const result = await this.#query(
       "markReceiptsAnchored",
       `UPDATE zhixu_registry_disclosure_receipts AS r
-       SET anchor_root = $1, anchor_tx_hash = $2, merkle_proof_json = v.merkle_proof_json
-       FROM unnest($3::text[], $4::text[]) AS v(receipt_id, merkle_proof_json)
-       WHERE r.chain_id = $5 AND r.receipt_id = v.receipt_id AND r.anchor_root IS NULL`,
+       SET anchor_root = $1, anchorer = $2, anchor_tx_hash = $3, merkle_proof_json = v.merkle_proof_json
+       FROM unnest($4::text[], $5::text[]) AS v(receipt_id, merkle_proof_json)
+       WHERE r.chain_id = $6 AND r.receipt_id = v.receipt_id AND r.anchor_root IS NULL`,
       [
         normalized.anchorRoot,
+        normalized.anchorer,
         normalized.anchorTxHash ?? null,
         receiptIds,
         merkleProofJsons,
@@ -1154,6 +1305,7 @@ function disclosureReceiptFromRow(row: DisclosureReceiptRow): DisclosureReceiptR
     ...(row.as_of_block !== null ? { asOfBlock: row.as_of_block } : {}),
     ...(row.commitment_tx_hash !== null ? { commitmentTxHash: row.commitment_tx_hash } : {}),
     ...(row.anchor_root !== null ? { anchorRoot: row.anchor_root } : {}),
+    ...(row.anchorer !== null ? { anchorer: row.anchorer } : {}),
     ...(row.anchor_tx_hash !== null ? { anchorTxHash: row.anchor_tx_hash } : {}),
     ...(row.merkle_proof_json !== null
       ? { merkleProof: JSON.parse(row.merkle_proof_json) as readonly string[] }

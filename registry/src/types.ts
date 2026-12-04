@@ -6,7 +6,6 @@ import type {
   SupplierKybAttestationStatus,
   SupplierProfileEntityType,
   SupplierProfileVisibility,
-  VisibilityDockDirection,
   VisibilityPolicyRule,
   VisibilityPolicyRuleInput,
   ZhixuAttestationStatus
@@ -18,7 +17,6 @@ export type {
   SupplierKybAttestationStatus,
   SupplierProfileEntityType,
   SupplierProfileVisibility,
-  VisibilityDockDirection,
   VisibilityPolicyRule,
   VisibilityPolicyRuleInput,
   ZhixuAttestationStatus
@@ -202,6 +200,11 @@ export interface ListLatestSupplierProfilesQuery {
   readonly limit?: number;
 }
 
+export interface ListStoreSupplierSidsQuery {
+  readonly chainId: number;
+  readonly limit?: number;
+}
+
 export interface SupplierKybAttestationRecordKey {
   readonly chainId: number;
   readonly sid: string;
@@ -330,6 +333,7 @@ export interface DisclosureReceiptRecord {
   readonly asOfBlock?: string;
   readonly commitmentTxHash?: string;
   readonly anchorRoot?: string;
+  readonly anchorer?: string;
   readonly anchorTxHash?: string;
   readonly merkleProof?: readonly string[];
   readonly createdAt: string;
@@ -354,6 +358,7 @@ export interface AnchoredDisclosureReceiptProof {
 export interface MarkDisclosureReceiptsAnchoredInput {
   readonly chainId: number;
   readonly anchorRoot: string;
+  readonly anchorer: string;
   readonly anchorTxHash?: string;
   readonly entries: readonly AnchoredDisclosureReceiptProof[];
 }

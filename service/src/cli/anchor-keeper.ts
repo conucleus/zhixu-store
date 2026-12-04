@@ -251,6 +251,7 @@ export async function runAnchorKeeperCli(
     for (;;) {
       const batchResult = await runDisclosureAnchorBatch({
         chainId: anchorClient.chainId,
+        anchorer: anchorClient.anchorerAddress,
         store,
         anchorRootOnChain: anchorClient.anchorRootOnChain,
         findAnchoredRootOnChain: anchorClient.findAnchoredRootOnChain,
@@ -264,6 +265,7 @@ export async function runAnchorKeeperCli(
       if (batchResult.anchoredCount > 0) {
         logger.info("anchored disclosure receipt batch", {
           chainId: anchorClient.chainId,
+          anchorer: batchResult.anchorer,
           anchoredCount: batchResult.anchoredCount,
           anchorRoot: batchResult.anchorRoot,
           ...(batchResult.anchorTxHash ? { anchorTxHash: batchResult.anchorTxHash } : {}),

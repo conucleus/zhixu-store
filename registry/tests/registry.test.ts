@@ -29,6 +29,7 @@ import {
   type ZhixuRecordFields
 } from "@zhixu-store/registry";
 import {
+  ZERO_ADDRESS,
   buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
@@ -877,6 +878,46 @@ describe("supplier profiles", () => {
         error instanceof RegistryValidationError && error.code === "registry_input_invalid"
     );
   });
+
+  it("lists deduplicated sorted supplier SIDs across profiles and KYB attestations isolated by chainId", async () => {
+    const isolatedChainId = 84532;
+    const otherChainId = 845320;
+    const sidProfileOnly = randomPlanId();
+    const sidKybOnly = randomPlanId();
+    const sidBoth = randomPlanId();
+    const sidOtherChain = randomPlanId();
+
+    const p1 = supplierProfileFields({ chainId: isolatedChainId, sid: sidProfileOnly, version: 1 });
+    const p2 = supplierProfileFields({ chainId: isolatedChainId, sid: sidProfileOnly, version: 2 });
+    const pBoth = supplierProfileFields({ chainId: isolatedChainId, sid: sidBoth, version: 1 });
+    const pOther = supplierProfileFields({ chainId: otherChainId, sid: sidOtherChain, version: 1 });
+    const k1 = supplierKybFields({ chainId: isolatedChainId, sid: sidKybOnly, version: 1 });
+    const k2 = supplierKybFields({ chainId: isolatedChainId, sid: sidKybOnly, version: 2 });
+    const kBoth = supplierKybFields({ chainId: isolatedChainId, sid: sidBoth, version: 1 });
+
+    await store.registerSupplierProfile({ ...p1, signature: await signSupplierProfile(p1) });
+    await store.registerSupplierProfile({ ...p2, signature: await signSupplierProfile(p2) });
+    await store.registerSupplierProfile({ ...pBoth, signature: await signSupplierProfile(pBoth) });
+    await store.registerSupplierProfile({ ...pOther, signature: await signSupplierProfile(pOther) });
+    await store.registerSupplierKybAttestation({ ...k1, signature: await signSupplierKyb(k1) });
+    await store.registerSupplierKybAttestation({ ...k2, signature: await signSupplierKyb(k2) });
+    await store.registerSupplierKybAttestation({ ...kBoth, signature: await signSupplierKyb(kBoth) });
+
+    const expected = [sidProfileOnly, sidKybOnly, sidBoth].sort();
+    assert.deepEqual(
+      await store.listStoreSupplierSids({ chainId: isolatedChainId }),
+      expected
+    );
+    assert.deepEqual(
+      await store.listStoreSupplierSids({ chainId: isolatedChainId, limit: 2 }),
+      expected.slice(0, 2)
+    );
+    await assert.rejects(
+      store.listStoreSupplierSids({ chainId: isolatedChainId, limit: 0 }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError && error.code === "registry_input_invalid"
+    );
+  });
 });
 
 describe("supplier kyb attestations", () => {
@@ -1187,7 +1228,6 @@ describe("visibility policies", () => {
     const viewerStageId = randomPlanId();
     const targetStageA = randomPlanId();
     const targetStageB = randomPlanId();
-    const dockId = randomPlanId();
 
     const v1Fields = visibilityPolicyFields({
       planId,
@@ -1210,8 +1250,7 @@ describe("visibility policies", () => {
           viewerStageId,
           targetStageIds: [targetStageA, targetStageB],
           includeHistory: true,
-          viaDockId: dockId,
-          dockDirection: "incoming"
+          requireOnChainCommitment: true
         }
       ]
     });
@@ -1270,6 +1309,99 @@ describe("visibility policies", () => {
       (error: unknown) =>
         error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
     );
+  });
+
+  it("enforces monotonic version and maxVersionsPerKey atomically under concurrent writes", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const guardrails = { requireMonotonicVersion: true, maxVersionsPerKey: 2 };
+
+    const v2Fields = visibilityPolicyFields({ planId, planHash, version: 2 });
+    const v1Fields = visibilityPolicyFields({ planId, planHash, version: 1 });
+    const v3Fields = visibilityPolicyFields({ planId, planHash, version: 3 });
+    const v4Fields = visibilityPolicyFields({ planId, planHash, version: 4 });
+    const v5Fields = visibilityPolicyFields({ planId, planHash, version: 5 });
+    const bobV1Fields = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 1,
+      registeredBy: bob.address.toLowerCase()
+    });
+
+    await assert.rejects(
+      store.registerVisibilityPolicy(
+        { ...v2Fields, signature: await signVisibilityPolicy(v2Fields) },
+        { maxVersionsPerKey: 0 }
+      ),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("maxVersionsPerKey")
+    );
+
+    const v2 = await store.registerVisibilityPolicy(
+      { ...v2Fields, signature: await signVisibilityPolicy(v2Fields) },
+      guardrails
+    );
+    assert.equal(v2.version, 2);
+
+    await assert.rejects(
+      store.registerVisibilityPolicy(
+        { ...v1Fields, signature: await signVisibilityPolicy(v1Fields) },
+        guardrails
+      ),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["currentMaxVersion"] === 2
+    );
+    await assert.rejects(
+      store.registerVisibilityPolicy(
+        { ...v2Fields, signature: await signVisibilityPolicy(v2Fields) },
+        guardrails
+      ),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["currentMaxVersion"] === 2
+    );
+
+    const [v3Sig, v4Sig] = await Promise.all([
+      signVisibilityPolicy(v3Fields),
+      signVisibilityPolicy(v4Fields)
+    ]);
+    const settled = await Promise.allSettled([
+      store.registerVisibilityPolicy({ ...v3Fields, signature: v3Sig }, guardrails),
+      store.registerVisibilityPolicy({ ...v4Fields, signature: v4Sig }, guardrails)
+    ]);
+    const fulfilled = settled.filter((result) => result.status === "fulfilled");
+    const rejected = settled.filter((result) => result.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    const rejectedReason = rejected[0]?.reason;
+    assert.ok(
+      rejectedReason instanceof RegistryEntryConflictError &&
+        rejectedReason.code === "registry_entry_conflict"
+    );
+
+    await assert.rejects(
+      store.registerVisibilityPolicy(
+        { ...v5Fields, signature: await signVisibilityPolicy(v5Fields) },
+        guardrails
+      ),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["versionCount"] === 2 &&
+        error.key["maxVersionsPerKey"] === 2
+    );
+
+    const bobV1 = await store.registerVisibilityPolicy(
+      { ...bobV1Fields, signature: await signVisibilityPolicy(bobV1Fields, bob) },
+      guardrails
+    );
+    assert.equal(bobV1.registeredBy, bob.address.toLowerCase());
+    assert.equal(bobV1.version, 1);
   });
 });
 
@@ -1461,9 +1593,35 @@ describe("disclosure receipts", () => {
     );
     await assert.rejects(
       () =>
+        store.recordDisclosureReceipt({
+          ...receiptInput,
+          scope: "proof_pack" as unknown as "profile",
+          nonce: randomPlanId()
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("scope")
+    );
+    await assert.rejects(
+      () =>
         store.markReceiptsAnchored({
           chainId,
           anchorRoot: randomPlanId(),
+          anchorer: ZERO_ADDRESS,
+          entries: [{ receiptId: recorded.receiptId, merkleProof: [] }]
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("anchorer")
+    );
+    await assert.rejects(
+      () =>
+        store.markReceiptsAnchored({
+          chainId,
+          anchorRoot: randomPlanId(),
+          anchorer: carol.address,
           anchorTxHash: zeroBytes32,
           entries: [{ receiptId: recorded.receiptId, merkleProof: [] }]
         }),
@@ -1477,6 +1635,7 @@ describe("disclosure receipts", () => {
         store.markReceiptsAnchored({
           chainId,
           anchorRoot: randomPlanId(),
+          anchorer: carol.address,
           entries: [
             {
               receiptId: recorded.receiptId,
@@ -1493,11 +1652,13 @@ describe("disclosure receipts", () => {
     const anchoredWithoutTxHash = await store.markReceiptsAnchored({
       chainId,
       anchorRoot: randomPlanId(),
+      anchorer: carol.address,
       entries: [{ receiptId: recorded.receiptId, merkleProof: [randomPlanId()] }]
     });
     assert.equal(anchoredWithoutTxHash, 1);
     const fetchedAnchored = await store.listDisclosureReceiptsByTarget({ chainId, targetSid });
     assert.equal(fetchedAnchored[0]?.anchorTxHash, undefined);
+    assert.equal(fetchedAnchored[0]?.anchorer, carol.address.toLowerCase());
     assert.ok(fetchedAnchored[0]?.anchorRoot !== undefined);
   });
 });
