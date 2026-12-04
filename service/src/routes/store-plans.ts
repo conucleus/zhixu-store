@@ -23,12 +23,16 @@ import {
 } from "@zhixu-store/contract";
 import {
   REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+  REGISTRY_MAX_QUERY_LIMIT,
+  validateVisibilityPolicyRecordInput,
   type SignedVisibilityPolicyRecordInput,
+  type ValidatedVisibilityPolicyRecordInput,
   type VisibilityPolicyRecord,
   type ZhixuAttestationRecord,
   type ZhixuRecord,
 } from "@zhixu-store/registry";
 import {
+  DEFAULT_BATCH_CONCURRENCY,
   MAX_QUERY_LIST_ITEMS,
   attestationRevocationKey,
   chunkArray,
@@ -36,12 +40,13 @@ import {
   invalidQuery,
   lookupAttestationRevocations,
   mapRegistryWriteError,
+  mapWithConcurrency,
   normalizeOptionalNonZeroBytes32,
-  parseAddress,
   parseBytes32,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
+  queryBatchesWithBisect,
   readMetaHeaders,
   trimmedOptional,
   type AttestationRevocationLookupTarget,
@@ -56,7 +61,6 @@ const PLAN_VISIBILITY_POLICY_PATH = /^\/store\/plans\/([^/]+)\/visibility-policy
 const PLAN_PATH = /^\/store\/plans\/([^/]+)$/;
 const VISIBILITY_POLICIES_PATH = "/store/visibility-policies";
 
-const MAX_REGISTRY_BATCH_ROWS = 1_000;
 const MAX_UNFILTERED_ATTESTATION_PLAN_BATCH = 100;
 const ISO_8601_TIMESTAMP_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
@@ -399,56 +403,16 @@ async function registerPublicVisibilityPolicyWrite(
     };
   }
 
-  const body = request.body as Record<string, unknown>;
-  const rawChainId = body["chainId"];
-  if (typeof rawChainId !== "number" || !Number.isSafeInteger(rawChainId) || rawChainId <= 0) {
-    return {
-      status: 400,
-      body: {
-        error: "registry_input_invalid",
-        message: "chainId must be a positive safe integer",
-      },
-    };
-  }
-  const rawPlanId = body["planId"];
-  const planId = typeof rawPlanId === "string" ? parseBytes32(rawPlanId, "planId") : undefined;
-  if (!planId) {
-    return {
-      status: 400,
-      body: {
-        error: "registry_input_invalid",
-        message: "planId must be a 32-byte hex value",
-      },
-    };
-  }
-  const rawPlanHash = body["planHash"];
-  const planHash =
-    typeof rawPlanHash === "string" ? parseBytes32(rawPlanHash, "planHash") : undefined;
-  if (!planHash) {
-    return {
-      status: 400,
-      body: {
-        error: "registry_input_invalid",
-        message: "planHash must be a 32-byte hex value",
-      },
-    };
-  }
-  const rawRegisteredBy = body["registeredBy"];
-  const registeredBy =
-    typeof rawRegisteredBy === "string"
-      ? parseAddress(rawRegisteredBy, "registeredBy")
-      : undefined;
-  if (!registeredBy) {
-    return {
-      status: 400,
-      body: {
-        error: "registry_input_invalid",
-        message: "registeredBy must be an EVM address",
-      },
-    };
+  let validated: ValidatedVisibilityPolicyRecordInput;
+  try {
+    validated = validateVisibilityPolicyRecordInput(
+      request.body as SignedVisibilityPolicyRecordInput,
+    );
+  } catch (error) {
+    return mapRegistryWriteError(error);
   }
 
-  const onChainPlan = await context.chainReadClient.getPlan(planId, freshness);
+  const onChainPlan = await context.chainReadClient.getPlan(validated.planId, freshness);
   if (!onChainPlan || !onChainPlan.finalizedAt) {
     return {
       status: 404,
@@ -460,7 +424,7 @@ async function registerPublicVisibilityPolicyWrite(
       },
     };
   }
-  if (onChainPlan.chainId !== rawChainId) {
+  if (onChainPlan.chainId !== validated.chainId) {
     return {
       status: 400,
       body: {
@@ -469,7 +433,7 @@ async function registerPublicVisibilityPolicyWrite(
       },
     };
   }
-  if (onChainPlan.planHash.toLowerCase() !== planHash) {
+  if (onChainPlan.planHash.toLowerCase() !== validated.planHash) {
     return {
       status: 409,
       body: {
@@ -478,7 +442,7 @@ async function registerPublicVisibilityPolicyWrite(
       },
     };
   }
-  if (!onChainPlan.publisher || onChainPlan.publisher.toLowerCase() !== registeredBy) {
+  if (!onChainPlan.publisher || onChainPlan.publisher.toLowerCase() !== validated.registeredBy) {
     return {
       status: 403,
       body: {
@@ -489,13 +453,10 @@ async function registerPublicVisibilityPolicyWrite(
   }
 
   try {
-    const record = await context.registry.registerVisibilityPolicy(
-      request.body as SignedVisibilityPolicyRecordInput,
-      {
-        requireMonotonicVersion: true,
-        maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
-      },
-    );
+    const record = await context.registry.registerVisibilityPolicy(validated, {
+      requireMonotonicVersion: true,
+      maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+    });
     const response: StoreVisibilityPolicyWriteResponse = {
       record: mapVisibilityPolicyRecord(record),
     };
@@ -514,14 +475,23 @@ async function loadSinglePlanAttestations(
   queryAttesters: readonly Address[] | undefined,
   asOf: ParsedIsoTimestamp | undefined,
 ): Promise<readonly ZhixuAttestationRecord[]> {
+  const attestationBatchRowLimit =
+    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
   if (queryAttesters === undefined) {
-    const records = await context.registry.listZhixuAttestations({
-      chainId: plan.chainId,
-      planId: plan.planId,
-      planHash: plan.planHash,
-      ...(asOf !== undefined ? { asOf: asOf.isoUtc } : {}),
-      latestPerPair: true,
-      limit: MAX_REGISTRY_BATCH_ROWS,
+    const records = await queryBatchesWithBisect({
+      entityKind: "plan",
+      ids: [plan.planId.toLowerCase() as Hex],
+      initialBatchSize: 1,
+      rowLimit: attestationBatchRowLimit,
+      fetchBatch: (_batchPlanIds, limit) =>
+        context.registry.listZhixuAttestations({
+          chainId: plan.chainId,
+          planId: plan.planId,
+          planHash: plan.planHash,
+          ...(asOf !== undefined ? { asOf: asOf.isoUtc } : {}),
+          latestPerPair: true,
+          limit,
+        }),
     });
     return collectLatestAttestationsForPlan(
       records,
@@ -537,8 +507,10 @@ async function loadSinglePlanAttestations(
   }
   const attesterSet = new Set(queryAttesters.map((account) => account.toLowerCase()));
   const attesterBatches = chunkArray(queryAttesters, MAX_QUERY_LIST_ITEMS);
-  const batches = await Promise.all(
-    attesterBatches.map((attesterBatch) =>
+  const batches = await mapWithConcurrency(
+    attesterBatches,
+    DEFAULT_BATCH_CONCURRENCY,
+    (attesterBatch) =>
       context.registry.listZhixuAttestations({
         chainId: plan.chainId,
         planId: plan.planId,
@@ -546,9 +518,8 @@ async function loadSinglePlanAttestations(
         attesterAccounts: attesterBatch,
         ...(asOf !== undefined ? { asOf: asOf.isoUtc } : {}),
         latestPerPair: true,
-        limit: MAX_REGISTRY_BATCH_ROWS,
+        limit: REGISTRY_MAX_QUERY_LIMIT,
       }),
-    ),
   );
   return collectLatestAttestationsForPlan(
     batches.flat(),
@@ -577,6 +548,8 @@ async function loadPlanRegistryEnrichment(
     return [descriptorsByKey, attestationsByKey];
   }
 
+  const attestationBatchRowLimit =
+    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
   const plansByChainId = new Map<number, ChainOnChainPlan[]>();
   for (const plan of plans) {
     const bucket = plansByChainId.get(plan.chainId);
@@ -596,23 +569,34 @@ async function loadPlanRegistryEnrichment(
       ? chunkArray(queryAttesters, MAX_QUERY_LIST_ITEMS)
       : undefined;
 
-  const descriptorPromises: Array<Promise<readonly ZhixuRecord[]>> = [];
-  const attestationPromises: Array<Promise<readonly ZhixuAttestationRecord[]>> = [];
+  const descriptorTasks: Array<() => Promise<readonly ZhixuRecord[]>> = [];
+  const unfilteredChainAttestationTasks: Array<() => Promise<readonly ZhixuAttestationRecord[]>> =
+    [];
+  const filteredAttestationTasks: Array<() => Promise<readonly ZhixuAttestationRecord[]>> = [];
 
   for (const [chainId, chainPlans] of plansByChainId.entries()) {
     const descriptorTargets = new Map<
       string,
       { readonly planId: Hex; readonly planHash: Hex; readonly publisher: Address }
     >();
+    const planHashesByPlanId = new Map<Hex, Set<Hex>>();
     for (const plan of chainPlans) {
+      const normalizedPlanId = plan.planId.toLowerCase() as Hex;
+      const normalizedPlanHash = plan.planHash.toLowerCase() as Hex;
+      const hashes = planHashesByPlanId.get(normalizedPlanId);
+      if (hashes) {
+        hashes.add(normalizedPlanHash);
+      } else {
+        planHashesByPlanId.set(normalizedPlanId, new Set([normalizedPlanHash]));
+      }
       if (!plan.publisher) {
         continue;
       }
-      const planKey = `${plan.planId.toLowerCase()}:${plan.planHash.toLowerCase()}`;
+      const planKey = `${normalizedPlanId}:${normalizedPlanHash}`;
       if (!descriptorTargets.has(planKey)) {
         descriptorTargets.set(planKey, {
-          planId: plan.planId,
-          planHash: plan.planHash,
+          planId: normalizedPlanId,
+          planHash: normalizedPlanHash,
           publisher: plan.publisher.toLowerCase() as Address,
         });
       }
@@ -622,7 +606,7 @@ async function loadPlanRegistryEnrichment(
       const batchRegisteredByByPlanKey = new Map<string, string>(
         batch.map(([planKey, target]) => [planKey, target.publisher]),
       );
-      descriptorPromises.push(
+      descriptorTasks.push(() =>
         context.registry.listLatestZhixuRecords({
           chainId,
           planIds: batchPlanIds,
@@ -630,42 +614,59 @@ async function loadPlanRegistryEnrichment(
           ...(query.region !== undefined ? { region: query.region } : {}),
           ...(query.category !== undefined ? { category: query.category } : {}),
           ...(query.capability !== undefined ? { capability: query.capability } : {}),
-          limit: MAX_REGISTRY_BATCH_ROWS,
+          limit: REGISTRY_MAX_QUERY_LIMIT,
         }),
       );
     }
 
-    const uniquePlanIds = [...new Set(chainPlans.map((plan) => plan.planId))];
+    const uniquePlanIds = [...planHashesByPlanId.keys()];
     if (queryAttesters === undefined) {
-      for (const batchPlanIds of chunkArray(
-        uniquePlanIds,
-        MAX_UNFILTERED_ATTESTATION_PLAN_BATCH,
-      )) {
-        attestationPromises.push(
-          context.registry.listZhixuAttestations({
-            chainId,
-            planIds: batchPlanIds,
-            ...(query.asOf !== undefined ? { asOf: query.asOf.isoUtc } : {}),
-            latestPerPair: true,
-            limit: MAX_REGISTRY_BATCH_ROWS,
-          }),
-        );
-      }
+      unfilteredChainAttestationTasks.push(() =>
+        queryBatchesWithBisect({
+          entityKind: "plan",
+          ids: uniquePlanIds,
+          initialBatchSize: MAX_UNFILTERED_ATTESTATION_PLAN_BATCH,
+          rowLimit: attestationBatchRowLimit,
+          concurrency: DEFAULT_BATCH_CONCURRENCY,
+          fetchBatch: (batchPlanIds, limit) => {
+            if (batchPlanIds.length === 1) {
+              const onlyPlanId = batchPlanIds[0]!;
+              const hashes = planHashesByPlanId.get(onlyPlanId);
+              const onlyPlanHash = hashes && hashes.size === 1 ? [...hashes][0] : undefined;
+              return context.registry.listZhixuAttestations({
+                chainId,
+                planId: onlyPlanId,
+                ...(onlyPlanHash !== undefined ? { planHash: onlyPlanHash } : {}),
+                ...(query.asOf !== undefined ? { asOf: query.asOf.isoUtc } : {}),
+                latestPerPair: true,
+                limit,
+              });
+            }
+            return context.registry.listZhixuAttestations({
+              chainId,
+              planIds: batchPlanIds,
+              ...(query.asOf !== undefined ? { asOf: query.asOf.isoUtc } : {}),
+              latestPerPair: true,
+              limit,
+            });
+          },
+        }),
+      );
     } else if (attesterBatches !== undefined) {
       for (const attesterBatch of attesterBatches) {
         const planIdBatchSize = Math.min(
           MAX_QUERY_LIST_ITEMS,
-          Math.max(1, Math.floor(MAX_REGISTRY_BATCH_ROWS / Math.max(1, attesterBatch.length))),
+          Math.max(1, Math.floor(REGISTRY_MAX_QUERY_LIMIT / Math.max(1, attesterBatch.length))),
         );
         for (const batchPlanIds of chunkArray(uniquePlanIds, planIdBatchSize)) {
-          attestationPromises.push(
+          filteredAttestationTasks.push(() =>
             context.registry.listZhixuAttestations({
               chainId,
               planIds: batchPlanIds,
               attesterAccounts: attesterBatch,
               ...(query.asOf !== undefined ? { asOf: query.asOf.isoUtc } : {}),
               latestPerPair: true,
-              limit: MAX_REGISTRY_BATCH_ROWS,
+              limit: REGISTRY_MAX_QUERY_LIMIT,
             }),
           );
         }
@@ -674,8 +675,10 @@ async function loadPlanRegistryEnrichment(
   }
 
   const [descriptorBatches, attestationBatches] = await Promise.all([
-    Promise.all(descriptorPromises),
-    Promise.all(attestationPromises),
+    mapWithConcurrency(descriptorTasks, DEFAULT_BATCH_CONCURRENCY, (task) => task()),
+    queryAttesters === undefined
+      ? mapWithConcurrency(unfilteredChainAttestationTasks, 1, (task) => task())
+      : mapWithConcurrency(filteredAttestationTasks, DEFAULT_BATCH_CONCURRENCY, (task) => task()),
   ]);
 
   for (const records of descriptorBatches) {

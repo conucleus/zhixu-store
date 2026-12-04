@@ -118,12 +118,16 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_disclosure_receipts (
   as_of_block BIGINT CHECK (as_of_block IS NULL OR as_of_block >= 0),
   commitment_tx_hash TEXT CHECK (commitment_tx_hash IS NULL OR octet_length(commitment_tx_hash) = 66),
   anchor_root TEXT CHECK (anchor_root IS NULL OR octet_length(anchor_root) = 66),
-  anchorer TEXT CHECK (anchorer IS NULL OR octet_length(anchorer) = 42),
+  anchorer TEXT CHECK (anchorer IS NULL OR (octet_length(anchorer) = 42 AND anchorer <> '0x0000000000000000000000000000000000000000')),
   anchor_tx_hash TEXT CHECK (anchor_tx_hash IS NULL OR octet_length(anchor_tx_hash) = 66),
   merkle_proof_json TEXT CHECK (merkle_proof_json IS NULL OR octet_length(merkle_proof_json) <= 65536),
   created_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (chain_id, viewer_account, nonce),
-  UNIQUE (chain_id, receipt_id)
+  UNIQUE (chain_id, receipt_id),
+  CHECK (
+    (anchor_root IS NULL AND anchorer IS NULL AND anchor_tx_hash IS NULL AND merkle_proof_json IS NULL)
+    OR (anchor_root IS NOT NULL AND anchorer IS NOT NULL AND merkle_proof_json IS NOT NULL)
+  )
 );
 
 CREATE INDEX IF NOT EXISTS zhixu_registry_disclosure_receipts_target_idx

@@ -6,18 +6,18 @@
 
 - **承载职责**：供应商档案 / KYB 富集与单单可见性裁剪、秩序自述 / KYZ 目录读取、发布方签名的 `VisibilityPolicyRecord` 公开读取与自助镜像写入、私密披露审计回执读写，以及未锚定披露回执的批量 Merkle 锚定（持久化 `anchorer`）。
 - **独占资源**：`ZHIXU_REGISTRY_DATABASE_URL` 对应的 `@zhixu-store/registry` 数据库读写访问权。
-- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 窄查询接口（`/chain/suppliers`、`/chain/plans`、`/chain/orders`、`/chain/compliance-anchor/*`、`/chain/sync-state`）经 HTTP 读取（列表参数按 ≤ 100 分片，`/chain/compliance-anchor/revocations` 完整消费 `nextCursor` 游标分页）；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；Store wire DTO 单源在 `@zhixu-store/contract`。
+- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 窄查询接口（`/chain/suppliers`、`/chain/plans`、`/chain/orders`、`/chain/compliance-anchor/*`、`/chain/sync-state`）经 HTTP 读取（单列表参数按 ≤ 100 分片、有界并发度 4；`/chain/compliance-anchor/revocations` 双列表查询按 ≤ 50 对分片以兼容默认 8 KB Nginx 反代请求行上限，并循环消费 `nextCursor` 游标分页）；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；Store wire DTO 单源在 `@zhixu-store/contract`。未过滤的批量 KYB/KYZ 查询触及 `LIMIT 1000` 时自动按实体二分递归重查，单个实体自身超限时 fail-closed 返回 `503 registry_attestation_limit_exceeded`。
 
 ## HTTP 路由
 
 - `GET /healthz`
-- `GET /store/suppliers`（未传 `?sids=` 时以本店已登记 Profile/KYB 的 SID 列表为目录基准；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项）
+- `GET /store/suppliers`（未传 `?sids=` 时目录读取锚定本店本地已登记 Profile/KYB 的 SID 列表，按字典序最多返回 500 个本地 SID，本店空目录时返回空列表；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项）
 - `GET /store/suppliers/:sid`（支持 `?registrars=`（上限 100 项）、`?planId=&orderId=`、`?minBlock=`；`public` Profile 免签名返回，私密主体或缺 Profile 时 fail-closed 并落库披露回执）
 - `GET /store/suppliers/:sid/disclosure-receipts`（需主体本人签名 `DisclosureRequest`）
 - `GET /store/plans`（支持 `?planIds=`、`?publishers=`、`?attesters=`、`?attestedOnly=`、`?asOf=`、`?region=`、`?category=`、`?capability=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；未传 `?attesters=` 时返回库内全部合法签名 KYZ）
 - `GET /store/plans/:planId`（支持 `?attesters=`（上限 100 项）、`?asOf=`、`?minBlock=`）
-- `GET /store/plans/:planId/visibility-policy`（公开读取链上计划当前发布方的最新 `VisibilityPolicyRecord`）
-- `POST /store/visibility-policies`（免 admin token 自助跨店镜像写入，强制 `Content-Type: application/json`；前置校验链上存在已 finalize 计划及 `chainId`/`planHash`/`publisher` 匹配，再验 EIP-712/EIP-1271 签名并强制版本严格递增与单键版本上限）
+- `GET /store/plans/:planId/visibility-policy`（公开读取链上计划当前发布方的最新 `VisibilityPolicyRecord`，仅匹配 `plan.publisher` 签名记录）
+- `POST /store/visibility-policies`（免 admin token 自助跨店镜像写入，强制 `Content-Type: application/json`；前置校验顺序：① `@zhixu-store/registry` 单源同步字段/规则/签名格式校验（未通过直接 400，不触发链读）→ ② 链读确认已 finalize 计划及 `chainId`/`planHash`/`publisher` 匹配 → ③ 版本严格单调递增与单键 64 版本上限只读预检（不通过直接 409，不触发 EIP-1271）→ ④ EIP-712/EIP-1271 验签与事务锁内原子复检落库）
 - `POST /admin/store/zhixu-records`
 - `POST /admin/store/zhixu-attestations`
 - `POST /admin/store/visibility-policies`

@@ -18,11 +18,11 @@ import {
   normalizeSupplierProfileLookupKey,
   normalizeSupplierProfileRecordFields,
   normalizeVisibilityPolicyLookupKey,
-  normalizeVisibilityPolicyRecordFields,
   normalizeZhixuAttestationRecordFields,
   normalizeZhixuRecordFields,
   normalizeZhixuRecordLookupKey,
-  requireSignature
+  requireSignature,
+  validateVisibilityPolicyRecordInput
 } from "../canonical.js";
 import {
   RegistryEntryConflictError,
@@ -156,6 +156,10 @@ const VISIBILITY_POLICY_COLUMNS = [
   "signature",
   "created_at"
 ].join(", ");
+
+const VISIBILITY_POLICY_STATS_SQL = `SELECT MAX(version) AS max_version, COUNT(*)::bigint AS version_count
+ FROM zhixu_registry_visibility_policies
+ WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4`;
 
 const DISCLOSURE_RECEIPT_COLUMNS = [
   "receipt_id",
@@ -340,32 +344,37 @@ export class PostgresZhixuRegistryStore {
     } catch (error) {
       throw wrapPostgresError(operation, error);
     }
+    let destroy = false;
     try {
-      await client.query("BEGIN");
-    } catch (error) {
-      client.release();
-      throw wrapPostgresError(operation, error);
-    }
-    try {
-      const value = await run(client);
-      await client.query("COMMIT");
-      return value;
-    } catch (error) {
+      let begun = false;
       try {
-        await client.query("ROLLBACK");
-      } catch {
+        await client.query("BEGIN");
+        begun = true;
+        const value = await run(client);
+        await client.query("COMMIT");
+        return value;
+      } catch (error) {
+        if (!begun) {
+          destroy = true;
+        } else {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            destroy = true;
+          }
+        }
+        if (
+          error instanceof RegistryEntryConflictError ||
+          error instanceof RegistryValidationError ||
+          error instanceof RegistrySignatureError ||
+          error instanceof RegistryStorageError
+        ) {
+          throw error;
+        }
+        throw wrapPostgresError(operation, error);
       }
-      if (
-        error instanceof RegistryEntryConflictError ||
-        error instanceof RegistryValidationError ||
-        error instanceof RegistrySignatureError ||
-        error instanceof RegistryStorageError
-      ) {
-        throw error;
-      }
-      throw wrapPostgresError(operation, error);
     } finally {
-      client.release();
+      client.release(destroy);
     }
   }
 
@@ -906,10 +915,26 @@ export class PostgresZhixuRegistryStore {
     input: SignedVisibilityPolicyRecordInput,
     options?: RegisterVisibilityPolicyOptions
   ): Promise<VisibilityPolicyRecord> {
-    const fields = normalizeVisibilityPolicyRecordFields(input);
-    const signature = requireSignature(input.signature);
+    const validated = validateVisibilityPolicyRecordInput(input);
     const normalizedOptions = normalizeRegisterVisibilityPolicyOptions(options);
-    await assertVisibilityPolicyRecordSignature(fields, signature, {
+    const hasVersionGuardrails =
+      normalizedOptions.requireMonotonicVersion ||
+      normalizedOptions.maxVersionsPerKey !== undefined;
+
+    if (hasVersionGuardrails) {
+      const precheckStats = await this.#query<{
+        readonly max_version: string | null;
+        readonly version_count: string;
+      }>("registerVisibilityPolicy", VISIBILITY_POLICY_STATS_SQL, [
+        validated.chainId,
+        validated.planId,
+        validated.planHash,
+        validated.registeredBy
+      ]);
+      assertVisibilityPolicyVersionGuardrails(validated, normalizedOptions, precheckStats.rows[0]);
+    }
+
+    await assertVisibilityPolicyRecordSignature(validated, validated.signature, {
       eip1271Verifier: this.#eip1271Verifier
     });
 
@@ -918,88 +943,30 @@ export class PostgresZhixuRegistryStore {
        ON CONFLICT (chain_id, plan_id, plan_hash, registered_by, version) DO NOTHING
        RETURNING ${VISIBILITY_POLICY_COLUMNS}`;
     const insertParams = [
-      fields.chainId,
-      fields.planId,
-      fields.planHash,
-      fields.version,
-      fields.rulesJson,
-      fields.registeredBy,
-      signature,
+      validated.chainId,
+      validated.planId,
+      validated.planHash,
+      validated.version,
+      validated.rulesJson,
+      validated.registeredBy,
+      validated.signature,
       this.#now().toISOString()
     ];
 
-    if (
-      !normalizedOptions.requireMonotonicVersion &&
-      normalizedOptions.maxVersionsPerKey === undefined
-    ) {
-      const result = await this.#query<VisibilityPolicyRow>(
-        "registerVisibilityPolicy",
-        insertSql,
-        insertParams
-      );
-      const row = result.rows[0];
-      if (!row) {
-        throw new RegistryEntryConflictError(
-          "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
-          {
-            chainId: fields.chainId,
-            planId: fields.planId,
-            planHash: fields.planHash,
-            registeredBy: fields.registeredBy,
-            version: fields.version
-          }
-        );
-      }
-      return visibilityPolicyFromRow(row);
-    }
-
     return this.#withTransaction("registerVisibilityPolicy", async (client) => {
-      const lockKey = `visibility_policy:${fields.chainId}:${fields.planId}:${fields.planHash}:${fields.registeredBy}`;
+      const lockKey = `visibility_policy:${validated.chainId}:${validated.planId}:${validated.planHash}:${validated.registeredBy}`;
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lockKey]);
-      const stats = await client.query<{
-        readonly max_version: string | null;
-        readonly version_count: string;
-      }>(
-        `SELECT MAX(version) AS max_version, COUNT(*)::bigint AS version_count
-         FROM zhixu_registry_visibility_policies
-         WHERE chain_id = $1 AND plan_id = $2 AND plan_hash = $3 AND registered_by = $4`,
-        [fields.chainId, fields.planId, fields.planHash, fields.registeredBy]
-      );
-      const currentMaxVersion =
-        stats.rows[0]?.max_version !== null && stats.rows[0]?.max_version !== undefined
-          ? Number(stats.rows[0].max_version)
-          : 0;
-      const versionCount = Number(stats.rows[0]?.version_count ?? 0);
-
-      if (normalizedOptions.requireMonotonicVersion && fields.version <= currentMaxVersion) {
-        throw new RegistryEntryConflictError(
-          `visibility policy version ${fields.version} must be greater than current latest version ${currentMaxVersion}`,
-          {
-            chainId: fields.chainId,
-            planId: fields.planId,
-            planHash: fields.planHash,
-            registeredBy: fields.registeredBy,
-            version: fields.version,
-            currentMaxVersion
-          }
-        );
-      }
-      if (
-        normalizedOptions.maxVersionsPerKey !== undefined &&
-        versionCount >= normalizedOptions.maxVersionsPerKey
-      ) {
-        throw new RegistryEntryConflictError(
-          `visibility policy version limit (${normalizedOptions.maxVersionsPerKey}) reached for this chainId/planId/planHash/registeredBy`,
-          {
-            chainId: fields.chainId,
-            planId: fields.planId,
-            planHash: fields.planHash,
-            registeredBy: fields.registeredBy,
-            version: fields.version,
-            versionCount,
-            maxVersionsPerKey: normalizedOptions.maxVersionsPerKey
-          }
-        );
+      if (hasVersionGuardrails) {
+        const stats = await client.query<{
+          readonly max_version: string | null;
+          readonly version_count: string;
+        }>(VISIBILITY_POLICY_STATS_SQL, [
+          validated.chainId,
+          validated.planId,
+          validated.planHash,
+          validated.registeredBy
+        ]);
+        assertVisibilityPolicyVersionGuardrails(validated, normalizedOptions, stats.rows[0]);
       }
 
       const result = await client.query<VisibilityPolicyRow>(insertSql, insertParams);
@@ -1008,11 +975,11 @@ export class PostgresZhixuRegistryStore {
         throw new RegistryEntryConflictError(
           "visibility policy record already exists for this chainId/planId/planHash/registeredBy/version",
           {
-            chainId: fields.chainId,
-            planId: fields.planId,
-            planHash: fields.planHash,
-            registeredBy: fields.registeredBy,
-            version: fields.version
+            chainId: validated.chainId,
+            planId: validated.planId,
+            planHash: validated.planHash,
+            registeredBy: validated.registeredBy,
+            version: validated.version
           }
         );
       }
@@ -1167,6 +1134,55 @@ export class PostgresZhixuRegistryStore {
       ]
     );
     return result.rowCount ?? 0;
+  }
+}
+
+function assertVisibilityPolicyVersionGuardrails(
+  fields: {
+    readonly chainId: number;
+    readonly planId: Hex;
+    readonly planHash: Hex;
+    readonly registeredBy: string;
+    readonly version: number;
+  },
+  options: {
+    readonly requireMonotonicVersion: boolean;
+    readonly maxVersionsPerKey?: number;
+  },
+  statsRow: { readonly max_version: string | null; readonly version_count: string } | undefined
+): void {
+  const currentMaxVersion =
+    statsRow?.max_version !== null && statsRow?.max_version !== undefined
+      ? Number(statsRow.max_version)
+      : 0;
+  const versionCount = Number(statsRow?.version_count ?? 0);
+
+  if (options.requireMonotonicVersion && fields.version <= currentMaxVersion) {
+    throw new RegistryEntryConflictError(
+      `visibility policy version ${fields.version} must be greater than current latest version ${currentMaxVersion}`,
+      {
+        chainId: fields.chainId,
+        planId: fields.planId,
+        planHash: fields.planHash,
+        registeredBy: fields.registeredBy,
+        version: fields.version,
+        currentMaxVersion
+      }
+    );
+  }
+  if (options.maxVersionsPerKey !== undefined && versionCount >= options.maxVersionsPerKey) {
+    throw new RegistryEntryConflictError(
+      `visibility policy version limit (${options.maxVersionsPerKey}) reached for this chainId/planId/planHash/registeredBy`,
+      {
+        chainId: fields.chainId,
+        planId: fields.planId,
+        planHash: fields.planHash,
+        registeredBy: fields.registeredBy,
+        version: fields.version,
+        versionCount,
+        maxVersionsPerKey: options.maxVersionsPerKey
+      }
+    );
   }
 }
 

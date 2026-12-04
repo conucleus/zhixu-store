@@ -31,12 +31,14 @@ import {
   type StoreSupplierResponse,
   type StoreSuppliersResponse,
 } from "@zhixu-store/contract";
-import type {
-  DisclosureReceiptRecord,
-  SupplierKybAttestationRecord,
-  SupplierProfileRecord,
+import {
+  REGISTRY_MAX_QUERY_LIMIT,
+  type DisclosureReceiptRecord,
+  type SupplierKybAttestationRecord,
+  type SupplierProfileRecord,
 } from "@zhixu-store/registry";
 import {
+  DEFAULT_BATCH_CONCURRENCY,
   MAX_QUERY_LIST_ITEMS,
   attestationRevocationKey,
   chunkArray,
@@ -46,11 +48,13 @@ import {
   lookupDisclosureCommitments,
   lookupOptionalOrderResponse,
   lookupSuppliersBySids,
+  mapWithConcurrency,
   normalizeOptionalNonZeroBytes32,
   parseBytes32,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
+  queryBatchesWithBisect,
   readApiHeader,
   readMetaHeaders,
   resolveRouteChainId,
@@ -80,7 +84,6 @@ const SUPPLIERS_PATH = "/store/suppliers";
 const SUPPLIER_DISCLOSURE_RECEIPTS_PATH = /^\/store\/suppliers\/([^/]+)\/disclosure-receipts$/;
 const SUPPLIER_PATH = /^\/store\/suppliers\/([^/]+)$/;
 
-const MAX_KYB_BATCH_ROWS = 1_000;
 const MAX_UNFILTERED_KYB_SID_BATCH = 100;
 
 interface PreparedKybAttestation {
@@ -440,6 +443,8 @@ async function getSupplierRead(
     return disclosureAuth.response;
   }
 
+  const kybBatchRowLimit =
+    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
   const [contextOrderResp, rawProfile, rawKyb] = await Promise.all([
     orderContextQuery.planId && orderContextQuery.orderId
       ? lookupOptionalOrderResponse(
@@ -454,15 +459,27 @@ async function getSupplierRead(
       sid,
       registeredBy: onChain.account.toLowerCase(),
     }),
-    context.registry.listSupplierKybAttestations({
-      chainId,
-      sid,
-      ...(registrarsQuery.value !== undefined
-        ? { registrarAccounts: registrarsQuery.value }
-        : {}),
-      latestPerPair: true,
-      limit: MAX_KYB_BATCH_ROWS,
-    }),
+    registrarsQuery.value !== undefined
+      ? context.registry.listSupplierKybAttestations({
+          chainId,
+          sid,
+          registrarAccounts: registrarsQuery.value,
+          latestPerPair: true,
+          limit: REGISTRY_MAX_QUERY_LIMIT,
+        })
+      : queryBatchesWithBisect({
+          entityKind: "supplier",
+          ids: [sid],
+          initialBatchSize: 1,
+          rowLimit: kybBatchRowLimit,
+          fetchBatch: (batchSids, limit) =>
+            context.registry.listSupplierKybAttestations({
+              chainId,
+              sid: batchSids[0]!,
+              latestPerPair: true,
+              limit,
+            }),
+        }),
   ]);
   const contextOrder = contextOrderResp?.order;
 
@@ -674,54 +691,69 @@ async function loadSupplierRegistryEnrichment(
     return [profilesBySid, kybBySid];
   }
 
-  const profileQuerySids = sids.filter((sid) => registeredByBySid.has(sid.toLowerCase()));
+  const kybBatchRowLimit =
+    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
+  const uniqueSids = [...new Set(sids.map((sid) => sid.toLowerCase() as Hex))];
+  const profileQuerySids = uniqueSids.filter((sid) => registeredByBySid.has(sid));
   const profileSidBatches = chunkArray(profileQuerySids, MAX_QUERY_LIST_ITEMS);
 
-  const kybPromises: Array<Promise<readonly SupplierKybAttestationRecord[]>> =
-    registrars !== undefined
-      ? chunkArray(registrars, MAX_QUERY_LIST_ITEMS).flatMap((registrarBatch) => {
-          const kybSidBatchSize = Math.min(
-            MAX_QUERY_LIST_ITEMS,
-            Math.max(1, Math.floor(MAX_KYB_BATCH_ROWS / Math.max(1, registrarBatch.length))),
-          );
-          return chunkArray(sids, kybSidBatchSize).map((batchSids) =>
-            context.registry.listSupplierKybAttestations({
-              chainId,
-              sids: batchSids,
-              registrarAccounts: registrarBatch,
-              latestPerPair: true,
-              limit: MAX_KYB_BATCH_ROWS,
-            }),
-          );
-        })
-      : chunkArray(sids, MAX_UNFILTERED_KYB_SID_BATCH).map((batchSids) =>
+  const loadKyb = async (): Promise<readonly SupplierKybAttestationRecord[]> => {
+    if (registrars !== undefined) {
+      const kybTasks = chunkArray(registrars, MAX_QUERY_LIST_ITEMS).flatMap((registrarBatch) => {
+        const kybSidBatchSize = Math.min(
+          MAX_QUERY_LIST_ITEMS,
+          Math.max(1, Math.floor(REGISTRY_MAX_QUERY_LIMIT / Math.max(1, registrarBatch.length))),
+        );
+        return chunkArray(uniqueSids, kybSidBatchSize).map((batchSids) => () =>
           context.registry.listSupplierKybAttestations({
             chainId,
             sids: batchSids,
+            registrarAccounts: registrarBatch,
             latestPerPair: true,
-            limit: MAX_KYB_BATCH_ROWS,
+            limit: REGISTRY_MAX_QUERY_LIMIT,
           }),
         );
+      });
+      const batches = await mapWithConcurrency(
+        kybTasks,
+        DEFAULT_BATCH_CONCURRENCY,
+        (task) => task(),
+      );
+      return batches.flat();
+    }
 
-  const [profileBatchResults, kybBatchResults] = await Promise.all([
-    Promise.all(
-      profileSidBatches.map((batchSids) => {
-        const batchRegisteredByBySid = new Map<string, Address>();
-        for (const sid of batchSids) {
-          const sidKey = sid.toLowerCase();
-          const account = registeredByBySid.get(sidKey);
-          if (account) {
-            batchRegisteredByBySid.set(sidKey, account);
-          }
-        }
-        return context.registry.listLatestSupplierProfiles({
+    return queryBatchesWithBisect({
+      entityKind: "supplier",
+      ids: uniqueSids,
+      initialBatchSize: MAX_UNFILTERED_KYB_SID_BATCH,
+      rowLimit: kybBatchRowLimit,
+      concurrency: DEFAULT_BATCH_CONCURRENCY,
+      fetchBatch: (batchSids, limit) =>
+        context.registry.listSupplierKybAttestations({
           chainId,
           sids: batchSids,
-          registeredByBySid: batchRegisteredByBySid,
-        });
-      }),
-    ),
-    Promise.all(kybPromises),
+          latestPerPair: true,
+          limit,
+        }),
+    });
+  };
+
+  const [profileBatchResults, kybAttestations] = await Promise.all([
+    mapWithConcurrency(profileSidBatches, DEFAULT_BATCH_CONCURRENCY, (batchSids) => {
+      const batchRegisteredByBySid = new Map<string, Address>();
+      for (const sid of batchSids) {
+        const account = registeredByBySid.get(sid);
+        if (account) {
+          batchRegisteredByBySid.set(sid, account);
+        }
+      }
+      return context.registry.listLatestSupplierProfiles({
+        chainId,
+        sids: batchSids,
+        registeredByBySid: batchRegisteredByBySid,
+      });
+    }),
+    loadKyb(),
   ]);
 
   for (const profiles of profileBatchResults) {
@@ -729,15 +761,13 @@ async function loadSupplierRegistryEnrichment(
       profilesBySid.set(profile.sid.toLowerCase(), profile);
     }
   }
-  for (const attestations of kybBatchResults) {
-    for (const attestation of attestations) {
-      const key = attestation.sid.toLowerCase();
-      const list = kybBySid.get(key);
-      if (list) {
-        list.push(attestation);
-      } else {
-        kybBySid.set(key, [attestation]);
-      }
+  for (const attestation of kybAttestations) {
+    const key = attestation.sid.toLowerCase();
+    const list = kybBySid.get(key);
+    if (list) {
+      list.push(attestation);
+    } else {
+      kybBySid.set(key, [attestation]);
     }
   }
   return [profilesBySid, kybBySid];

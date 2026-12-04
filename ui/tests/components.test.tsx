@@ -22,14 +22,191 @@ import {
   type StoreComplianceProofPack,
   type StoreDisclosureReceipt,
 } from "@zhixu-store/contract";
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+interface HookRunner {
+  states: unknown[];
+  refs: Array<{ current: unknown }>;
+  effects: Array<{ deps?: readonly unknown[]; cleanup?: () => void }>;
+  pendingEffects: Array<{
+    index: number;
+    create: () => void | (() => void);
+    deps?: readonly unknown[];
+  }>;
+  stateCursor: number;
+  refCursor: number;
+  effectCursor: number;
+  dirty: boolean;
+}
+
+const hookRunnerHolder = vi.hoisted(() => ({
+  current: null as HookRunner | null,
+}));
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  return {
+    ...actual,
+    useState: (initial?: unknown) => {
+      const runner = hookRunnerHolder.current;
+      if (runner === null) {
+        return actual.useState(initial);
+      }
+      const index = runner.stateCursor;
+      runner.stateCursor += 1;
+      if (index >= runner.states.length) {
+        runner.states.push(
+          typeof initial === "function" ? (initial as () => unknown)() : initial,
+        );
+      }
+      const setState = (next: unknown): void => {
+        const previous = runner.states[index];
+        const resolved =
+          typeof next === "function" ? (next as (prev: unknown) => unknown)(previous) : next;
+        if (!Object.is(previous, resolved)) {
+          runner.states[index] = resolved;
+          runner.dirty = true;
+        }
+      };
+      return [runner.states[index], setState];
+    },
+    useRef: (initial?: unknown) => {
+      const runner = hookRunnerHolder.current;
+      if (runner === null) {
+        return actual.useRef(initial);
+      }
+      const index = runner.refCursor;
+      runner.refCursor += 1;
+      if (index >= runner.refs.length) {
+        runner.refs.push({ current: initial });
+      }
+      return runner.refs[index];
+    },
+    useEffect: (create: () => void | (() => void), deps?: readonly unknown[]) => {
+      const runner = hookRunnerHolder.current;
+      if (runner === null) {
+        return actual.useEffect(create, deps);
+      }
+      const index = runner.effectCursor;
+      runner.effectCursor += 1;
+      const prev = runner.effects[index];
+      const depsUnchanged =
+        prev !== undefined &&
+        prev.deps !== undefined &&
+        deps !== undefined &&
+        prev.deps.length === deps.length &&
+        prev.deps.every((value, i) => Object.is(value, deps[i]));
+      if (!depsUnchanged) {
+        runner.pendingEffects.push({
+          index,
+          create,
+          ...(deps !== undefined ? { deps } : {}),
+        });
+      }
+    },
+  };
+});
+
 import {
   CompliancePackViewer,
   DisclosureConsentModal,
   DisclosureReceiptsTable,
   SupplierStatusGate,
 } from "../src/index.js";
+
+function mountStatefulComponent<P>(
+  component: (props: P) => ReactNode,
+  initialProps: P,
+): {
+  readonly getTree: () => ReactNode;
+  readonly rerender: (nextProps: P) => ReactNode;
+  readonly act: (fn: () => void) => ReactNode;
+  readonly unmount: () => void;
+} {
+  const runner: HookRunner = {
+    states: [],
+    refs: [],
+    effects: [],
+    pendingEffects: [],
+    stateCursor: 0,
+    refCursor: 0,
+    effectCursor: 0,
+    dirty: false,
+  };
+  let currentProps = initialProps;
+  let currentTree: ReactNode = null;
+
+  const renderAndFlush = (props: P): ReactNode => {
+    currentProps = props;
+    for (let pass = 0; pass < 8; pass += 1) {
+      runner.stateCursor = 0;
+      runner.refCursor = 0;
+      runner.effectCursor = 0;
+      runner.pendingEffects = [];
+      runner.dirty = false;
+      hookRunnerHolder.current = runner;
+      try {
+        currentTree = component(props);
+      } finally {
+        hookRunnerHolder.current = null;
+      }
+      const pending = runner.pendingEffects;
+      runner.pendingEffects = [];
+      for (const effect of pending) {
+        runner.effects[effect.index]?.cleanup?.();
+        const cleanup = effect.create();
+        runner.effects[effect.index] = {
+          ...(effect.deps !== undefined ? { deps: effect.deps } : {}),
+          ...(typeof cleanup === "function" ? { cleanup } : {}),
+        };
+      }
+      if (!runner.dirty) {
+        break;
+      }
+    }
+    return currentTree;
+  };
+
+  renderAndFlush(initialProps);
+
+  return {
+    getTree: () => currentTree,
+    rerender: (nextProps) => renderAndFlush(nextProps),
+    act: (fn) => {
+      fn();
+      return runner.dirty ? renderAndFlush(currentProps) : currentTree;
+    },
+    unmount: () => {
+      for (const effect of runner.effects) {
+        effect?.cleanup?.();
+      }
+    },
+  };
+}
+
+function findElementByField(
+  node: ReactNode,
+  field: string,
+): ReactElement<Record<string, unknown>> | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElementByField(child, field);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (!isValidElement<Record<string, unknown>>(node)) {
+    return undefined;
+  }
+  if (node.props["data-uvp-field"] === field) {
+    return node;
+  }
+  return findElementByField(node.props["children"] as ReactNode, field);
+}
 
 const ACCOUNT = "0x1111111111111111111111111111111111111111" as const;
 const ACCOUNT_B = "0x2222222222222222222222222222222222222222" as const;
@@ -58,6 +235,10 @@ const KYZ_UID_A = "0x91000000000000000000000000000000000000000000000000000000000
 const KYZ_UID_B = "0x9100000000000000000000000000000000000000000000000000000000000002" as const;
 const RECEIPT_ID_1 = "0xa100000000000000000000000000000000000000000000000000000000000001" as const;
 const RECEIPT_ID_2 = "0xa200000000000000000000000000000000000000000000000000000000000002" as const;
+
+function uppercaseHexBody<T extends `0x${string}`>(value: T): T {
+  return `0x${value.slice(2).toUpperCase()}` as T;
+}
 
 function makeReceipt(overrides: Partial<StoreDisclosureReceipt> = {}): StoreDisclosureReceipt {
   return {
@@ -422,6 +603,123 @@ describe("SupplierStatusGate", () => {
       }
     }
   });
+
+  it("fails closed as unknown when requireTrustedKyb is true and kybTrustState is missing or stale", () => {
+    const missingStrictHtml = renderToStaticMarkup(
+      <SupplierStatusGate
+        state={{ account: ACCOUNT, sid: SID_A, status: "registered" }}
+        requireTrustedKyb={true}
+        storeOrigin="https://store.example.com"
+        chainId={84532}
+      >
+        <div>Strict Workspace</div>
+      </SupplierStatusGate>,
+    );
+
+    expect(missingStrictHtml).not.toContain("Strict Workspace");
+    expect(missingStrictHtml).toContain('data-uvp-kyb-status="unknown"');
+    expect(missingStrictHtml).toContain('data-uvp-blocked="true"');
+    expect(missingStrictHtml).toContain("Unable to verify status");
+
+    const staleProfile = {
+      version: 1,
+      entityType: "organization" as const,
+      visibility: "public" as const,
+      displayName: "Stale Trusted Supplier",
+      regions: [],
+      categories: [],
+      capabilities: [],
+      registeredBy: ACCOUNT,
+      signature: "0x1234" as const,
+      createdAt: "2026-11-20T00:00:00.000Z",
+    };
+
+    const staleProfileTrust = makeKybTrustState("trusted", {
+      profile: staleProfile,
+    });
+
+    const mismatchCases = [
+      {
+        label: "wrong chainId",
+        state: { account: ACCOUNT, sid: SID_A, status: "registered" as const },
+        chainId: 8453,
+        kybTrustState: staleProfileTrust,
+      },
+      {
+        label: "wrong sid",
+        state: { account: ACCOUNT_B, sid: SID_B, status: "registered" as const },
+        chainId: 84532,
+        kybTrustState: staleProfileTrust,
+      },
+      {
+        label: "wrong account",
+        state: { account: ACCOUNT_B, sid: SID_A, status: "registered" as const },
+        chainId: 84532,
+        kybTrustState: staleProfileTrust,
+      },
+    ];
+
+    for (const item of mismatchCases) {
+      const strictStaleHtml = renderToStaticMarkup(
+        <SupplierStatusGate
+          state={item.state}
+          kybTrustState={item.kybTrustState}
+          requireTrustedKyb={true}
+          storeOrigin="https://store.example.com"
+          chainId={item.chainId}
+        >
+          <div>Strict Workspace</div>
+        </SupplierStatusGate>,
+      );
+
+      expect(strictStaleHtml, item.label).not.toContain("Strict Workspace");
+      expect(strictStaleHtml, item.label).not.toContain("Stale Trusted Supplier");
+      expect(strictStaleHtml, item.label).not.toContain('data-uvp-badge="trusted"');
+      expect(strictStaleHtml, item.label).toContain('data-uvp-kyb-status="unknown"');
+      expect(strictStaleHtml, item.label).toContain('data-uvp-blocked="true"');
+
+      const nonBlockingStaleHtml = renderToStaticMarkup(
+        <SupplierStatusGate
+          state={item.state}
+          kybTrustState={item.kybTrustState}
+          requireTrustedKyb={false}
+          storeOrigin="https://store.example.com"
+          chainId={item.chainId}
+        >
+          <div>Main Workspace</div>
+        </SupplierStatusGate>,
+      );
+
+      expect(nonBlockingStaleHtml, item.label).toContain("Main Workspace");
+      expect(nonBlockingStaleHtml, item.label).not.toContain("Stale Trusted Supplier");
+      expect(nonBlockingStaleHtml, item.label).not.toContain('data-uvp-badge="trusted"');
+    }
+
+    const mixedCaseAccount = "0x111111111111111111111111111111111111abCd" as const;
+    const mixedCaseTrust = makeKybTrustState("trusted", {
+      account: mixedCaseAccount.toLowerCase() as typeof mixedCaseAccount,
+      profile: staleProfile,
+    });
+    const mixedCaseMatchHtml = renderToStaticMarkup(
+      <SupplierStatusGate
+        state={{
+          account: mixedCaseAccount,
+          sid: uppercaseHexBody(SID_A),
+          status: "registered",
+        }}
+        kybTrustState={mixedCaseTrust}
+        requireTrustedKyb={true}
+        storeOrigin="https://store.example.com"
+        chainId={84532}
+      >
+        <div>Strict Workspace</div>
+      </SupplierStatusGate>,
+    );
+
+    expect(mixedCaseMatchHtml).toContain("Strict Workspace");
+    expect(mixedCaseMatchHtml).toContain("Stale Trusted Supplier");
+    expect(mixedCaseMatchHtml).toContain('data-uvp-blocked="false"');
+  });
 });
 
 describe("DisclosureConsentModal", () => {
@@ -473,10 +771,90 @@ describe("DisclosureConsentModal", () => {
     expect(receiptsHtml).toContain('data-uvp-scope="disclosure_receipts"');
     expect(receiptsHtml).toContain("Disclosure history");
   });
+
+  it("preserves selected purpose across parent re-renders with fresh purposeOptions array references and resets on reopen or invalid option change", () => {
+    const mounted = mountStatefulComponent(DisclosureConsentModal, {
+      open: true,
+      scope: "profile",
+      purposeOptions: ["Counterparty due diligence", "Compliance audit"],
+      onConfirm: () => undefined,
+      onCancel: () => undefined,
+    });
+
+    const initialSelect = findElementByField(mounted.getTree(), "purpose-select");
+    expect(initialSelect?.props["value"]).toBe("Counterparty due diligence");
+
+    mounted.act(() => {
+      const onChange = initialSelect?.props["onChange"] as (event: {
+        target: { value: string };
+      }) => void;
+      onChange({ target: { value: "Compliance audit" } });
+    });
+
+    expect(findElementByField(mounted.getTree(), "purpose-select")?.props["value"]).toBe(
+      "Compliance audit",
+    );
+
+    mounted.rerender({
+      open: true,
+      scope: "profile",
+      purposeOptions: ["Counterparty due diligence", "Compliance audit"],
+      errorMessage: "Please retry signature",
+      onConfirm: () => undefined,
+      onCancel: () => undefined,
+    });
+
+    expect(findElementByField(mounted.getTree(), "purpose-select")?.props["value"]).toBe(
+      "Compliance audit",
+    );
+
+    mounted.rerender({
+      open: true,
+      scope: "profile",
+      purposeOptions: ["Dispute investigation", "Regulatory review"],
+      onConfirm: () => undefined,
+      onCancel: () => undefined,
+    });
+
+    expect(findElementByField(mounted.getTree(), "purpose-select")?.props["value"]).toBe(
+      "Dispute investigation",
+    );
+
+    mounted.act(() => {
+      const select = findElementByField(mounted.getTree(), "purpose-select");
+      const onChange = select?.props["onChange"] as (event: {
+        target: { value: string };
+      }) => void;
+      onChange({ target: { value: "Regulatory review" } });
+    });
+
+    mounted.rerender({
+      open: false,
+      scope: "profile",
+      purposeOptions: ["Dispute investigation", "Regulatory review"],
+      onConfirm: () => undefined,
+      onCancel: () => undefined,
+    });
+    expect(mounted.getTree()).toBeNull();
+
+    mounted.rerender({
+      open: true,
+      scope: "profile",
+      purposeOptions: ["Dispute investigation", "Regulatory review"],
+      onConfirm: () => undefined,
+      onCancel: () => undefined,
+    });
+
+    expect(findElementByField(mounted.getTree(), "purpose-select")?.props["value"]).toBe(
+      "Dispute investigation",
+    );
+
+    mounted.unmount();
+  });
 });
 
 describe("CompliancePackViewer", () => {
-  it("renders plans KYZ trust, participants without registrarAuthorized, disclosureReceipts, chainFactsVerified toggle, and 3-state document verification", () => {
+  it("renders positive trusted sets, disclosure receipt verifications, chainFactsVerified toggle, and 3-state document verification", () => {
     const proofPack = makeProofPack();
     const matchedKey = complianceDocumentContentKey(proofPack.documentFingerprints[0]!);
     const mismatchedKey = complianceDocumentContentKey(proofPack.documentFingerprints[1]!);
@@ -491,10 +869,16 @@ describe("CompliancePackViewer", () => {
       computedPackHash: PACK_HASH,
       onChainRevokedUids: [],
       chainFactsVerified: true,
+      trustedCaChecked: true,
+      trustedPlanIds: [PLAN_ID_A],
+      trustedParticipantSids: [SID_A],
       untrustedParticipantSids: [SID_B],
       untrustedPlanIds: [PLAN_ID_B],
       disclosureReceiptAnchoredAtById: {
         [RECEIPT_ID_1]: 1732616000,
+      },
+      disclosureReceiptVerificationsById: {
+        [RECEIPT_ID_1]: { valid: true, errors: [], anchoredAt: 1732616000 },
       },
     };
 
@@ -621,6 +1005,7 @@ describe("CompliancePackViewer", () => {
     expect(onChainHtml).toContain("Not verified by a trusted authority");
     expect(onChainHtml).not.toContain("registrar-authorized");
     expect(onChainHtml).not.toContain("authorized-at-event");
+    expect(onChainHtml).not.toContain(">Active<");
 
     expect(onChainHtml).toContain('data-uvp-document-status="matched"');
     expect(onChainHtml).toContain("File matches record");
@@ -634,6 +1019,7 @@ describe("CompliancePackViewer", () => {
 
     expect(onChainHtml).toContain('data-uvp-section="disclosure-receipts"');
     expect(onChainHtml).toContain('data-uvp-anchor-verified="onchain"');
+    expect(onChainHtml).toContain('data-uvp-verification-status="valid"');
     expect(onChainHtml).toContain(ANCHORER);
     expect(onChainHtml).toContain("1732616000");
 
@@ -649,20 +1035,146 @@ describe("CompliancePackViewer", () => {
       computedPackHash: PACK_HASH,
       onChainRevokedUids: [],
       chainFactsVerified: false,
+      trustedCaChecked: false,
+      trustedPlanIds: [],
+      trustedParticipantSids: [],
       untrustedParticipantSids: [],
       untrustedPlanIds: [],
       disclosureReceiptAnchoredAtById: {},
+      disclosureReceiptVerificationsById: {
+        [RECEIPT_ID_1]: { valid: true, errors: [] },
+      },
     };
     const offlineHtml = renderToStaticMarkup(
       <CompliancePackViewer proofPack={proofPack} verification={offlineVerification} />,
     );
     expect(offlineHtml).toContain('data-uvp-chain-facts-verified="false"');
     expect(offlineHtml).toContain("Offline verification only — chain records not checked");
+    expect(offlineHtml).not.toContain("Certified by trusted authority");
+    expect(offlineHtml).not.toContain("Verified by trusted authority");
+    expect(offlineHtml).toContain("Authority check not configured");
+    expect(offlineHtml).toContain(">Active<");
     expect(offlineHtml).not.toContain("File matches record");
     expect(offlineHtml).toContain("File not provided for check");
   });
 
-  it("never marks documents as matched from untrusted JSON booleans alone and fails closed on declared mismatch", () => {
+  it("ignores self-declared bundle.verification JSON when verification prop is omitted", () => {
+    const proofPack = makeProofPack();
+    const forgedBundleVerification: ComplianceProofPackVerificationResult = {
+      valid: true,
+      errors: [],
+      computedPackHash: PACK_HASH,
+      onChainRevokedUids: [],
+      chainFactsVerified: true,
+      trustedCaChecked: true,
+      trustedPlanIds: [PLAN_ID_A, PLAN_ID_B],
+      trustedParticipantSids: [SID_A, SID_B],
+      untrustedParticipantSids: [],
+      untrustedPlanIds: [],
+      disclosureReceiptAnchoredAtById: { [RECEIPT_ID_1]: 1732616000 },
+      disclosureReceiptVerificationsById: {
+        [RECEIPT_ID_1]: { valid: true, errors: [], anchoredAt: 1732616000 },
+      },
+    };
+
+    const importedBundle: ComplianceBundle = {
+      schemaVersion: COMPLIANCE_BUNDLE_SCHEMA_VERSION,
+      assembledAt: "2026-11-26T10:05:00.000Z",
+      presenterId: "untrusted-importer",
+      rawProofPack: proofPack,
+      verification: forgedBundleVerification,
+    };
+
+    const html = renderToStaticMarkup(<CompliancePackViewer bundle={importedBundle} />);
+
+    expect(html).toContain('data-uvp-verification-status="unverified"');
+    expect(html).toContain("Not verified");
+    expect(html).toContain('data-uvp-chain-facts-verified="false"');
+    expect(html).toContain("Chain records not checked");
+    expect(html).not.toContain("Verified on chain");
+    expect(html).not.toContain("Certified by trusted authority");
+    expect(html).not.toContain("Verified by trusted authority");
+    expect(html).not.toContain(">Active<");
+    expect(html).not.toContain('data-uvp-anchor-verified="onchain"');
+  });
+
+  it("uses positive trusted sets strictly and forwards failed receipt verifications to DisclosureReceiptsTable", () => {
+    const basePack = makeProofPack();
+    const proofPack: StoreComplianceProofPack = {
+      ...basePack,
+      disclosureReceipts: [
+        makeReceipt({
+          receiptId: RECEIPT_ID_1,
+          anchorRoot: ANCHOR_ROOT,
+          anchorer: ANCHORER,
+          anchorTxHash: TX_HASH,
+          merkleProof: [PAYLOAD_HASH_1],
+        }),
+        makeReceipt({
+          receiptId: RECEIPT_ID_2,
+          anchorRoot: ANCHOR_ROOT,
+          anchorer: ANCHORER,
+          anchorTxHash: TX_HASH,
+          merkleProof: [PAYLOAD_HASH_2],
+        }),
+      ],
+    };
+
+    const verification: ComplianceProofPackVerificationResult = {
+      valid: false,
+      errors: ["disclosure_receipt_root_not_anchored_onchain"],
+      computedPackHash: PACK_HASH,
+      onChainRevokedUids: [],
+      chainFactsVerified: false,
+      trustedCaChecked: true,
+      trustedPlanIds: [uppercaseHexBody(PLAN_ID_A)],
+      trustedParticipantSids: [uppercaseHexBody(SID_A)],
+      untrustedParticipantSids: [],
+      untrustedPlanIds: [],
+      disclosureReceiptAnchoredAtById: {
+        [RECEIPT_ID_1]: 1732616000,
+      },
+      disclosureReceiptVerificationsById: {
+        [RECEIPT_ID_1]: { valid: true, errors: [], anchoredAt: 1732616000 },
+        [RECEIPT_ID_2]: {
+          valid: false,
+          errors: ["disclosure_receipt_root_not_anchored_onchain"],
+        },
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <CompliancePackViewer proofPack={proofPack} verification={verification} />,
+    );
+
+    expect(html).toContain("Certified by trusted authority");
+    expect(html).toContain("Not certified by a trusted authority");
+    expect(html).toContain("Verified by trusted authority");
+    expect(html).toContain("Not verified by a trusted authority");
+    expect(html).not.toContain(">Active<");
+    expect(html).toContain('data-uvp-attestation-status="unverified"');
+    expect(html).toContain('data-uvp-kyb-status="unverified"');
+    expect(html).toContain('data-uvp-anchored="true" data-uvp-anchor-verified="onchain"');
+    expect(html).toContain('data-uvp-anchored="false" data-uvp-anchor-verified="none"');
+    expect(html).toContain('data-uvp-verification-status="valid"');
+    expect(html).toContain('data-uvp-verification-status="invalid"');
+    expect(html).toContain('data-uvp-error-code="disclosure_receipt_root_not_anchored_onchain"');
+
+    const revokedHtml = renderToStaticMarkup(
+      <CompliancePackViewer
+        proofPack={proofPack}
+        verification={{
+          ...verification,
+          onChainRevokedUids: [KYZ_UID_A, ATTESTATION_UID],
+        }}
+      />,
+    );
+    expect(revokedHtml).toContain('data-uvp-attestation-status="revoked"');
+    expect(revokedHtml).toContain('data-uvp-kyb-status="revoked"');
+    expect(revokedHtml).toContain(">Revoked<");
+  });
+
+  it("never masks fallback document mismatches with bundleVerification counts and forces invalid header on verification errors", () => {
     const proofPack = makeProofPack();
     const passingProofPackVerification: ComplianceProofPackVerificationResult = {
       valid: true,
@@ -670,12 +1182,27 @@ describe("CompliancePackViewer", () => {
       computedPackHash: PACK_HASH,
       onChainRevokedUids: [],
       chainFactsVerified: false,
+      trustedCaChecked: false,
+      trustedPlanIds: [],
+      trustedParticipantSids: [],
       untrustedParticipantSids: [],
       untrustedPlanIds: [],
       disclosureReceiptAnchoredAtById: {},
+      disclosureReceiptVerificationsById: {},
     };
 
-    const unverifiedJsonBooleanBundle: ComplianceBundle = {
+    const staleCountBundleVerification: ComplianceBundleVerificationResult = {
+      valid: true,
+      errors: [],
+      proofPackResult: passingProofPackVerification,
+      documentVerifications: [],
+      matchedDocumentCount: 0,
+      unverifiedDocumentCount: 3,
+      mismatchedDocumentCount: 0,
+      payloadVerificationScheme: "raw-keccak256",
+    };
+
+    const bundleWithFallbackMismatch: ComplianceBundle = {
       schemaVersion: COMPLIANCE_BUNDLE_SCHEMA_VERSION,
       assembledAt: "2026-11-26T10:05:00.000Z",
       presenterId: "example-app",
@@ -709,16 +1236,33 @@ describe("CompliancePackViewer", () => {
 
     const html = renderToStaticMarkup(
       <CompliancePackViewer
-        bundle={unverifiedJsonBooleanBundle}
-        verification={passingProofPackVerification}
+        bundle={bundleWithFallbackMismatch}
+        verification={staleCountBundleVerification}
       />,
     );
 
     expect(html).not.toContain("File matches record");
     expect(html).toContain('data-uvp-document-status="unverified_no_content"');
     expect(html).toContain('data-uvp-document-status="mismatch"');
+    expect(html).toContain('data-uvp-field="matched-document-count" data-uvp-count="0"');
+    expect(html).toContain('data-uvp-field="unverified-document-count" data-uvp-count="2"');
+    expect(html).toContain('data-uvp-field="mismatched-document-count" data-uvp-count="1"');
     expect(html).toContain('data-uvp-verification-status="invalid"');
     expect(html).toContain('data-uvp-badge="invalid"');
+    expect(html).not.toContain(">Active<");
+
+    const inconsistentErrorsHtml = renderToStaticMarkup(
+      <CompliancePackViewer
+        proofPack={proofPack}
+        verification={{
+          ...passingProofPackVerification,
+          valid: true,
+          errors: ["proof_pack_hash_mismatch"],
+        }}
+      />,
+    );
+    expect(inconsistentErrorsHtml).toContain('data-uvp-verification-status="invalid"');
+    expect(inconsistentErrorsHtml).toContain('data-uvp-error-code="proof_pack_hash_mismatch"');
   });
 });
 
@@ -812,6 +1356,61 @@ describe("DisclosureReceiptsTable", () => {
       expect(failedHtml).not.toContain(TX_HASH);
       expect(failedHtml).not.toContain(ANCHORER);
       expect(failedHtml).toContain(`data-uvp-error-code="${anchorError}"`);
+    }
+  });
+
+  it("matches lookup maps case-insensitively and rejects non-positive or non-safe-integer anchoredAt timestamps", () => {
+    const anchoredReceipt = makeReceipt({
+      receiptId: RECEIPT_ID_1,
+      anchorRoot: ANCHOR_ROOT,
+      anchorer: ANCHORER,
+      anchorTxHash: TX_HASH,
+      merkleProof: [PAYLOAD_HASH_1],
+    });
+    const upperReceiptId = uppercaseHexBody(RECEIPT_ID_1);
+
+    const mixedCaseFailHtml = renderToStaticMarkup(
+      <DisclosureReceiptsTable
+        receipts={[anchoredReceipt]}
+        verifications={{
+          [upperReceiptId]: {
+            valid: false,
+            errors: ["disclosure_receipt_root_not_anchored_onchain"],
+          },
+        }}
+        participantLabels={{
+          [uppercaseHexBody(VIEWER_SID)]: "Auditor Org",
+          [uppercaseHexBody(SID_A)]: "Alpha Supplier",
+          [uppercaseHexBody(SID_B)]: "Beta Supplier",
+        }}
+      />,
+    );
+
+    expect(mixedCaseFailHtml).toContain('data-uvp-anchored="false"');
+    expect(mixedCaseFailHtml).toContain('data-uvp-verification-status="invalid"');
+    expect(mixedCaseFailHtml).toContain(
+      'data-uvp-error-code="disclosure_receipt_root_not_anchored_onchain"',
+    );
+    expect(mixedCaseFailHtml).toContain("Auditor Org");
+    expect(mixedCaseFailHtml).toContain("Alpha Supplier, Beta Supplier");
+
+    for (const badAnchoredAt of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1732616000.5]) {
+      const badTimestampHtml = renderToStaticMarkup(
+        <DisclosureReceiptsTable
+          receipts={[anchoredReceipt]}
+          anchoredAtByReceiptId={{ [upperReceiptId]: badAnchoredAt }}
+          verifications={{
+            [upperReceiptId]: { valid: true, errors: [], anchoredAt: badAnchoredAt },
+          }}
+        />,
+      );
+
+      expect(badTimestampHtml).toContain('data-uvp-anchored="true"');
+      expect(badTimestampHtml).toContain('data-uvp-anchor-verified="proof-only"');
+      expect(badTimestampHtml).toContain("Anchor proof present");
+      expect(badTimestampHtml).not.toContain("Anchored on chain");
+      expect(badTimestampHtml).not.toContain("1970-01-01");
+      expect(badTimestampHtml).not.toContain('data-uvp-field="anchored-at"');
     }
   });
 });

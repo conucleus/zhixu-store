@@ -403,6 +403,41 @@ describe("pluggable FilePayloadVerifier and strict fail-closed verifyComplianceB
     });
     expect(duplicateResource.valid).toBe(false);
     expect(duplicateResource.errors).toContain("bundle_file_resource_duplicate:report.pdf");
+
+    const truthyNonBooleanVerifier: FilePayloadVerifier = {
+      schemeId: "buggy-truthy",
+      verify: () => "ok" as unknown as boolean,
+    };
+    const truthyRejected = await verifyComplianceBundle(serializedRoundTrip, {
+      fileContents: new Map([[docKey, authentic]]),
+      filePayloadVerifier: truthyNonBooleanVerifier,
+    });
+    expect(truthyRejected.valid).toBe(false);
+    expect(truthyRejected.mismatchedDocumentCount).toBe(1);
+    expect(truthyRejected.documentVerifications[0]?.status).toBe("mismatch");
+    expect(truthyRejected.errors).toContain(`document_content_mismatch:${docKey}`);
+
+    const duplicateFingerprintPackBody = {
+      ...pack,
+      documentFingerprints: [
+        pack.documentFingerprints[0]!,
+        {
+          ...pack.documentFingerprints[0]!,
+          planId: planId.toUpperCase() as Hex,
+        },
+      ],
+    };
+    const { packHash: _oldHash, disclosureReceipts: _oldReceipts, ...dupBody } =
+      duplicateFingerprintPackBody;
+    const dupFpPack: StoreComplianceProofPack = {
+      ...dupBody,
+      packHash: computeCanonicalPayloadHash(dupBody),
+      disclosureReceipts: [],
+    };
+    const dupFpBundle = await assembleComplianceBundle(dupFpPack);
+    const dupFpVerified = await verifyComplianceBundle(dupFpBundle);
+    expect(dupFpVerified.valid).toBe(false);
+    expect(dupFpVerified.errors).toContain(`bundle_document_fingerprint_duplicate:${docKey}`);
   });
 });
 
@@ -997,31 +1032,34 @@ describe("client-side federated multi-store assembly (assembleMultiStoreComplian
       ],
     ]);
 
-    const { bundle, storeErrors } = await assembleMultiStoreComplianceBundle({
-      chainReadClient,
-      rootPlanId: planCn,
-      rootOrderId: 1n,
-      stores: [cnStore, kzStore, downStore],
-      disclosureRequest: async ({ storeIndex, planId, orderId }) => {
-        if (storeIndex !== 1 || planId.toLowerCase() !== planKz) {
-          return undefined;
-        }
-        const signed = await signDisclosureRequest({
-          signTypedData: (typedData) => viewerAcct.signTypedData(typedData),
-          chainId: CHAIN_ID,
-          viewer: viewerAcct.address,
-          planId,
-          orderId,
-          scope: "profile",
-          purpose: "cross_border_compliance_audit",
-          nonce: b32("95"),
-          nowSec: ORDER_TS_SEC,
-        });
-        return signed.token;
-      },
-      fileContents,
-    });
+    const { bundle, storeErrors, truncated, truncationReasons } =
+      await assembleMultiStoreComplianceBundle({
+        chainReadClient,
+        rootPlanId: planCn,
+        rootOrderId: 1n,
+        stores: [cnStore, kzStore, downStore],
+        disclosureRequest: async ({ storeIndex, planId, orderId }) => {
+          if (storeIndex !== 1 || planId.toLowerCase() !== planKz) {
+            return undefined;
+          }
+          const signed = await signDisclosureRequest({
+            signTypedData: (typedData) => viewerAcct.signTypedData(typedData),
+            chainId: CHAIN_ID,
+            viewer: viewerAcct.address,
+            planId,
+            orderId,
+            scope: "profile",
+            purpose: "cross_border_compliance_audit",
+            nonce: b32("95"),
+            nowSec: ORDER_TS_SEC,
+          });
+          return signed.token;
+        },
+        fileContents,
+      });
 
+    expect(truncated).toBe(false);
+    expect(truncationReasons).toEqual([]);
     expect(storeErrors).toHaveLength(3);
     expect(storeErrors.every((err) => err.storeIndex === 2 && err.code === "timeout")).toBe(true);
     expect(storeErrors.map((err) => err.operation)).toEqual([
@@ -1061,10 +1099,22 @@ describe("client-side federated multi-store assembly (assembleMultiStoreComplian
     expect(verified.valid).toBe(true);
     expect(verified.errors).toEqual([]);
     expect(verified.proofPackResult.valid).toBe(true);
+    expect(verified.proofPackResult.trustedCaChecked).toBe(true);
+    expect(verified.proofPackResult.trustedPlanIds).toEqual([planCn, planKz]);
+    expect(verified.proofPackResult.trustedParticipantSids).toEqual([sidDealer, sidBroker]);
     expect(verified.proofPackResult.untrustedParticipantSids).toEqual([]);
     expect(verified.proofPackResult.untrustedPlanIds).toEqual([]);
     expect(verified.proofPackResult.disclosureReceiptAnchoredAtById).toEqual({
       [issuedKzReceipt!.receiptId]: anchoredAt,
+    });
+    expect(
+      verified.proofPackResult.disclosureReceiptVerificationsById[
+        issuedKzReceipt!.receiptId.toLowerCase()
+      ],
+    ).toEqual({
+      valid: true,
+      errors: [],
+      anchoredAt,
     });
     expect(verified.matchedDocumentCount).toBe(2);
     expect(verified.unverifiedDocumentCount).toBe(0);
@@ -1079,6 +1129,8 @@ describe("client-side federated multi-store assembly (assembleMultiStoreComplian
     });
     expect(depthZero.bundle.rawProofPack.orders).toHaveLength(1);
     expect(depthZero.bundle.rawProofPack.dockLinks).toEqual([]);
+    expect(depthZero.truncated).toBe(true);
+    expect(depthZero.truncationReasons).toEqual(["max_depth_reached:0"]);
 
     const maxOrdersOne = await assembleMultiStoreComplianceBundle({
       chainReadClient,
@@ -1088,6 +1140,8 @@ describe("client-side federated multi-store assembly (assembleMultiStoreComplian
       maxOrders: 1,
     });
     expect(maxOrdersOne.bundle.rawProofPack.orders).toHaveLength(1);
+    expect(maxOrdersOne.truncated).toBe(true);
+    expect(maxOrdersOne.truncationReasons).toEqual(["max_orders_reached:1"]);
 
     await expect(
       assembleMultiStoreComplianceBundle({
@@ -1108,6 +1162,742 @@ describe("client-side federated multi-store assembly (assembleMultiStoreComplian
         maxOrders: 129,
       }),
     ).rejects.toThrow("invalid_max_orders");
+  });
+
+  it("discards forged store records and fake onChainRevokedAt before merge, blocks unverified EIP-1271 descriptor/profile fallbacks, and supports publicClient EIP-1271 descriptors", async () => {
+    const publisher = privateKeyToAccount(generatePrivateKey());
+    const ca = privateKeyToAccount(generatePrivateKey());
+    const supplier = privateKeyToAccount(generatePrivateKey());
+    const viewer = privateKeyToAccount(generatePrivateKey());
+
+    const planId = b32("3001");
+    const planHash = b32("300a");
+    const orderId = b32("03");
+    const stageId = b32("3101");
+    const sid = b32("3201");
+
+    const orderProj: ChainOrderProjection = {
+      orderId,
+      chainId: CHAIN_ID,
+      contractAddress: STATE_MACHINE,
+      planId,
+      planHash,
+      status: "registered",
+      signals: {
+        s1: {
+          orderId,
+          sourceId: b32("51"),
+          signalId: b32("61"),
+          payloadHash: b32("71"),
+          idempotencyKey: b32("81"),
+          submitter: supplier.address.toLowerCase() as Address,
+          factStageId: stageId,
+          submittedAt: provenanceAt(301),
+          proof: proofAt(301, "SignalSubmitted"),
+        },
+      },
+      stageMaterializations: {},
+      stageSupplierAssignments: {
+        [stageId]: {
+          orderId,
+          targetStageId: stageId,
+          supplierId: sid,
+          patchNonce: "0",
+          supplierAccount: supplier.address.toLowerCase() as Address,
+          updatedAt: provenanceAt(300),
+          proof: proofAt(300, "StageSupplierAssigned"),
+        },
+      },
+      stageFiles: {},
+      hooks: {},
+      timeline: [],
+      proof: [],
+      registeredAt: provenanceAt(300),
+      updatedAt: provenanceAt(301),
+    };
+
+    const onChainPlan: ChainOnChainPlan = {
+      chainId: CHAIN_ID,
+      planId,
+      stateMachineAddress: STATE_MACHINE,
+      planHash,
+      hookCount: "1",
+      publisher: publisher.address.toLowerCase() as Address,
+      selectorBindings: [],
+      signalCapabilities: [],
+      supplierBindings: [],
+      registeredAt: provenanceAt(290),
+      updatedAt: provenanceAt(290),
+      proof: proofAt(290, "PlanFinalized"),
+    };
+
+    const onChainSupplier: ChainOnChainSupplier = {
+      chainId: CHAIN_ID,
+      registryAddress: IDENTITY_REGISTRY,
+      sid,
+      account: supplier.address.toLowerCase() as Address,
+      onChainStatus: "active",
+      registeredAt: provenanceAt(280),
+      updatedAt: provenanceAt(280),
+    };
+
+    const chainReadClient: ComplianceChainReadClient = {
+      async getOrderByPlan() {
+        return { order: orderProj, meta: { syncStatus: "current", scannedThroughBlock: "302" } };
+      },
+      async listPlans() {
+        return [onChainPlan];
+      },
+      async listSuppliers() {
+        return [onChainSupplier];
+      },
+    };
+
+    const descriptorHash = b32("3301");
+    const honestDescriptor: StoreZhixuDescriptor = {
+      version: 1,
+      displayName: "Honest Plan v1",
+      regions: ["CN"],
+      categories: ["trade"],
+      capabilities: ["ship"],
+      descriptorUri: "ipfs://honest-v1",
+      descriptorHash,
+      registeredBy: publisher.address.toLowerCase() as Address,
+      signature: await publisher.signTypedData(
+        buildZhixuRecordTypedData({
+          chainId: CHAIN_ID,
+          planId,
+          planHash,
+          version: 1,
+          displayName: "Honest Plan v1",
+          regions: ["CN"],
+          categories: ["trade"],
+          capabilities: ["ship"],
+          descriptorUri: "ipfs://honest-v1",
+          descriptorHash,
+          registeredBy: publisher.address,
+        }),
+      ),
+      createdAt: ATTESTED_AT_ISO,
+    };
+    const unverifiedContractDescriptor: StoreZhixuDescriptor = {
+      ...honestDescriptor,
+      version: 99,
+      displayName: "Unverified Contract Sig v99",
+      signature: ("0x" + "ab".repeat(96)) as Hex,
+    };
+
+    const honestProfile: StoreSupplierProfile = {
+      version: 1,
+      entityType: "organization",
+      visibility: "public",
+      displayName: "Honest Supplier v1",
+      regions: ["CN"],
+      categories: ["trade"],
+      capabilities: ["ship"],
+      registeredBy: supplier.address.toLowerCase() as Address,
+      signature: await supplier.signTypedData(
+        buildSupplierProfileRecordTypedData({
+          chainId: CHAIN_ID,
+          sid,
+          version: 1,
+          entityType: "organization",
+          displayName: "Honest Supplier v1",
+          regions: ["CN"],
+          categories: ["trade"],
+          capabilities: ["ship"],
+          visibility: "public",
+          registeredBy: supplier.address,
+        }),
+      ),
+      createdAt: ATTESTED_AT_ISO,
+    };
+    const unverifiedContractProfile: StoreSupplierProfile = {
+      ...honestProfile,
+      version: 99,
+      displayName: "Unverified Contract Profile v99",
+      signature: ("0x" + "cd".repeat(96)) as Hex,
+    };
+
+    const kyzProofHash = b32("3401");
+    const honestKyz: StoreZhixuAttestation = {
+      attestationUid: computeZhixuAttestationUid({
+        chainId: CHAIN_ID,
+        planId,
+        planHash,
+        descriptorHash,
+        attesterAccount: ca.address,
+        version: 1,
+        proofHash: kyzProofHash,
+      }),
+      version: 1,
+      descriptorHash,
+      attesterAccount: ca.address.toLowerCase() as Address,
+      attesterName: "Trusted CA",
+      level: "tier-1",
+      status: "attested",
+      attestedAt: ATTESTED_AT_ISO,
+      expiresAt: EXPIRES_AT_ISO,
+      proofHash: kyzProofHash,
+      signature: await ca.signTypedData(
+        buildZhixuAttestationRecordTypedData({
+          chainId: CHAIN_ID,
+          planId,
+          planHash,
+          descriptorHash,
+          version: 1,
+          attesterName: "Trusted CA",
+          level: "tier-1",
+          status: "attested",
+          attestedAt: ATTESTED_AT_ISO,
+          expiresAt: EXPIRES_AT_ISO,
+          proofHash: kyzProofHash,
+          attesterAccount: ca.address,
+        }),
+      ),
+      createdAt: ATTESTED_AT_ISO,
+    };
+    const forgedKyz: StoreZhixuAttestation = {
+      ...honestKyz,
+      version: 2,
+      attestationUid: b32("bad1"),
+      signature: `0x${"11".repeat(65)}` as Hex,
+    };
+
+    const kybProofHash = b32("3501");
+    const honestKyb: StoreSupplierKybAttestation = {
+      attestationUid: computeKybAttestationUid({
+        chainId: CHAIN_ID,
+        sid,
+        registrarAccount: ca.address,
+        version: 1,
+        proofHash: kybProofHash,
+      }),
+      version: 1,
+      registrarAccount: ca.address.toLowerCase() as Address,
+      registrarName: "Trusted CA",
+      level: "tier-1",
+      status: "attested",
+      attestedAt: ATTESTED_AT_ISO,
+      expiresAt: EXPIRES_AT_ISO,
+      proofHash: kybProofHash,
+      signature: await ca.signTypedData(
+        buildSupplierKybAttestationRecordTypedData({
+          chainId: CHAIN_ID,
+          sid,
+          version: 1,
+          registrarName: "Trusted CA",
+          level: "tier-1",
+          status: "attested",
+          attestedAt: ATTESTED_AT_ISO,
+          expiresAt: EXPIRES_AT_ISO,
+          proofHash: kybProofHash,
+          registrarAccount: ca.address,
+        }),
+      ),
+      createdAt: ATTESTED_AT_ISO,
+    };
+    const fakeRevokedKyb: StoreSupplierKybAttestation = {
+      ...honestKyb,
+      status: "revoked",
+      onChainRevokedAt: String(ORDER_TS_SEC - 10),
+    };
+    const forgedKyb: StoreSupplierKybAttestation = {
+      ...honestKyb,
+      version: 2,
+      attestationUid: b32("bad2"),
+      signature: `0x${"22".repeat(65)}` as Hex,
+    };
+    const forgedReceipt: StoreDisclosureReceipt = {
+      receiptId: b32("bad3"),
+      chainId: CHAIN_ID,
+      viewerAccount: viewer.address.toLowerCase() as Address,
+      viewerSid: b32("3601"),
+      targetSid: sid,
+      planId,
+      orderId,
+      scope: "profile",
+      purpose: "forged_audit",
+      disclosedSids: [sid],
+      disclosedHash: b32("3602"),
+      salt: b32("3603"),
+      nonce: b32("3604"),
+      issuedAt: ORDER_TS_SEC,
+      expiresAt: ORDER_TS_SEC + 60,
+      viewerSignature: `0x${"33".repeat(65)}` as Hex,
+      createdAt: ATTESTED_AT_ISO,
+    };
+
+    const unused = async (): Promise<never> => {
+      throw new Error("unexpected_store_call");
+    };
+    const honestStore: StoreReadClient = {
+      listSuppliers: unused,
+      getSupplier: unused,
+      getSupplierWithReceipt: unused,
+      listDisclosureReceipts: unused,
+      getPlan: unused,
+      getVisibilityPolicy: unused,
+      mirrorVisibilityPolicy: unused,
+      async listPlans() {
+        return [{ ...onChainPlan, descriptor: honestDescriptor, attestations: [honestKyz] }];
+      },
+      async listSuppliersWithReceipt() {
+        return {
+          suppliers: [
+            {
+              chainId: CHAIN_ID,
+              sid,
+              account: supplier.address.toLowerCase() as Address,
+              onChainStatus: "active",
+              profile: honestProfile,
+              kybAttestations: [honestKyb],
+            },
+          ],
+        };
+      },
+    };
+    const evilStore: StoreReadClient = {
+      listSuppliers: unused,
+      getSupplier: unused,
+      getSupplierWithReceipt: unused,
+      listDisclosureReceipts: unused,
+      getPlan: unused,
+      getVisibilityPolicy: unused,
+      mirrorVisibilityPolicy: unused,
+      async listPlans() {
+        return [
+          {
+            ...onChainPlan,
+            descriptor: unverifiedContractDescriptor,
+            attestations: [forgedKyz],
+          },
+        ];
+      },
+      async listSuppliersWithReceipt() {
+        return {
+          suppliers: [
+            {
+              chainId: CHAIN_ID,
+              sid,
+              account: supplier.address.toLowerCase() as Address,
+              onChainStatus: "active",
+              profile: unverifiedContractProfile,
+              kybAttestations: [forgedKyb, fakeRevokedKyb],
+            },
+          ],
+          disclosureReceipt: forgedReceipt,
+        };
+      },
+    };
+
+    for (const orderedStores of [
+      [honestStore, evilStore],
+      [evilStore, honestStore],
+    ]) {
+      const assembled = await assembleMultiStoreComplianceBundle({
+        chainReadClient,
+        rootPlanId: planId,
+        rootOrderId: orderId,
+        stores: orderedStores,
+      });
+
+      expect(assembled.bundle.rawProofPack.plans[0]?.descriptor?.displayName).toBe(
+        "Honest Plan v1",
+      );
+      expect(assembled.bundle.rawProofPack.participants[0]?.profile?.displayName).toBe(
+        "Honest Supplier v1",
+      );
+      expect(assembled.bundle.rawProofPack.plans[0]?.attestations).toHaveLength(1);
+      expect(assembled.bundle.rawProofPack.participants[0]?.kybAttestations).toHaveLength(1);
+      expect(assembled.bundle.rawProofPack.participants[0]?.kybAttestations[0]?.status).toBe(
+        "attested",
+      );
+      expect(
+        assembled.bundle.rawProofPack.participants[0]?.kybAttestations[0]?.onChainRevokedAt,
+      ).toBeUndefined();
+      expect(assembled.bundle.rawProofPack.disclosureReceipts).toEqual([]);
+      expect(assembled.storeErrors.length).toBeGreaterThanOrEqual(4);
+
+      const lightVerified = await verifyComplianceBundle(assembled.bundle, {
+        trustedCaAddresses: [ca.address],
+        anchorAddress: ANCHOR_ADDRESS,
+        publicClient: { readContract: async () => 0n },
+      });
+      expect(lightVerified.valid).toBe(true);
+    }
+
+    const eip1271Assembled = await assembleMultiStoreComplianceBundle({
+      chainReadClient,
+      rootPlanId: planId,
+      rootOrderId: orderId,
+      stores: [
+        {
+          ...honestStore,
+          async listPlans() {
+            return [
+              {
+                ...onChainPlan,
+                descriptor: unverifiedContractDescriptor,
+                attestations: [honestKyz],
+              },
+            ];
+          },
+        },
+      ],
+      verifyOptions: {
+        anchorAddress: ANCHOR_ADDRESS,
+        publicClient: {
+          getCode: async () => "0x6001" as Hex,
+          readContract: async ({ functionName }) =>
+            functionName === "isValidSignature" ? "0x1626ba7e" : 0n,
+        },
+      },
+    });
+    expect(eip1271Assembled.bundle.rawProofPack.plans[0]?.descriptor?.displayName).toBe(
+      "Unverified Contract Sig v99",
+    );
+  });
+
+  it("merges static default stage suppliers from onChainPlan.supplierBindings, chunks >100 queries, enforces per-chunk disclosureRequest callbacks, and reports BFS 404/mismatch", async () => {
+    const publisher = privateKeyToAccount(generatePrivateKey());
+    const triggerAcct = privateKeyToAccount(generatePrivateKey());
+    const patchedExecAcct = privateKeyToAccount(generatePrivateKey());
+    const viewer = privateKeyToAccount(generatePrivateKey());
+
+    const planId = b32("4001");
+    const planHash = b32("400a");
+    const orderId = b32("04");
+    const triggerStageId = b32("4101");
+    const execStageId = b32("4102");
+    const sidTrigger = b32("4201");
+    const sidDefaultExec = b32("4202");
+    const sidPatchedExec = b32("4203");
+    const sidCandidate = b32("4204");
+
+    const missingNeighborPlanId = b32("4999");
+    const missingNeighborOrderId = b32("99");
+    const danglingLink: ChainOrderDockLink = {
+      linkId: b32("4d01"),
+      dkid: b32("4d02"),
+      fromPlanId: planId,
+      fromOrderId: orderId,
+      toPlanId: missingNeighborPlanId,
+      toOrderId: missingNeighborOrderId,
+      toStageId: b32("4d03"),
+      toConsent: publisher.address.toLowerCase() as Address,
+      boundAt: String(ORDER_TS_SEC),
+      linkedAt: provenanceAt(405),
+      proof: proofAt(405, "LinkBound"),
+    };
+
+    const rootOrder: ChainOrderProjection = {
+      orderId,
+      chainId: CHAIN_ID,
+      contractAddress: STATE_MACHINE,
+      planId,
+      planHash,
+      status: "registered",
+      signals: {
+        birth: {
+          orderId,
+          sourceId: triggerStageId,
+          signalId: b32("61"),
+          payloadHash: b32("71"),
+          idempotencyKey: b32("81"),
+          submitter: triggerAcct.address.toLowerCase() as Address,
+          factStageId: triggerStageId,
+          submittedAt: provenanceAt(400),
+          proof: proofAt(400, "SignalSubmitted"),
+        },
+      },
+      stageMaterializations: {},
+      stageSupplierAssignments: {
+        [execStageId]: {
+          orderId,
+          targetStageId: execStageId,
+          supplierId: sidPatchedExec,
+          patchNonce: "1",
+          supplierAccount: patchedExecAcct.address.toLowerCase() as Address,
+          updatedAt: provenanceAt(401),
+          proof: proofAt(401, "StageSupplierAssigned"),
+        },
+      },
+      stageFiles: {},
+      hooks: {},
+      dockLinks: { incoming: [], outgoing: [danglingLink] },
+      timeline: [],
+      proof: [],
+      registeredAt: provenanceAt(400),
+      updatedAt: provenanceAt(405),
+    };
+
+    const onChainPlan: ChainOnChainPlan = {
+      chainId: CHAIN_ID,
+      planId,
+      stateMachineAddress: STATE_MACHINE,
+      planHash,
+      hookCount: "2",
+      publisher: publisher.address.toLowerCase() as Address,
+      selectorBindings: [],
+      signalCapabilities: [],
+      supplierBindings: [
+        { stageId: triggerStageId, supplierId: sidTrigger, kind: "default" },
+        { stageId: execStageId, supplierId: sidDefaultExec, kind: "default" },
+        { stageId: execStageId, supplierId: sidCandidate, kind: "candidate" },
+      ],
+      registeredAt: provenanceAt(390),
+      updatedAt: provenanceAt(390),
+      proof: proofAt(390, "PlanFinalized"),
+    };
+
+    const fetchedChainSupplierSids: string[] = [];
+    const fetchedStoreSupplierSids: string[] = [];
+    const baseChainClient: ComplianceChainReadClient = {
+      async getOrderByPlan(pId, oId) {
+        if (pId.toLowerCase() === planId && oId.toLowerCase() === orderId) {
+          return { order: rootOrder, meta: { syncStatus: "current", scannedThroughBlock: "406" } };
+        }
+        throw Object.assign(new Error("not found"), { code: "not_found", status: 404 });
+      },
+      async listPlans() {
+        return [onChainPlan];
+      },
+      async listSuppliers(query) {
+        fetchedChainSupplierSids.push(...(query?.sids ?? []));
+        return [
+          {
+            chainId: CHAIN_ID,
+            registryAddress: IDENTITY_REGISTRY,
+            sid: sidTrigger,
+            account: triggerAcct.address.toLowerCase() as Address,
+            onChainStatus: "active",
+            registeredAt: provenanceAt(380),
+            updatedAt: provenanceAt(380),
+          },
+          {
+            chainId: CHAIN_ID,
+            registryAddress: IDENTITY_REGISTRY,
+            sid: sidPatchedExec,
+            account: patchedExecAcct.address.toLowerCase() as Address,
+            onChainStatus: "active",
+            registeredAt: provenanceAt(381),
+            updatedAt: provenanceAt(381),
+          },
+        ];
+      },
+    };
+
+    const unused = async (): Promise<never> => {
+      throw new Error("unexpected_store_call");
+    };
+    const trackingStore: StoreReadClient = {
+      listSuppliers: unused,
+      getSupplier: unused,
+      getSupplierWithReceipt: unused,
+      listDisclosureReceipts: unused,
+      getPlan: unused,
+      getVisibilityPolicy: unused,
+      mirrorVisibilityPolicy: unused,
+      async listPlans() {
+        return [{ ...onChainPlan, attestations: [] }];
+      },
+      async listSuppliersWithReceipt(query) {
+        fetchedStoreSupplierSids.push(...(query?.sids ?? []));
+        return { suppliers: [] };
+      },
+    };
+
+    const mergedDefaults = await assembleMultiStoreComplianceBundle({
+      chainReadClient: baseChainClient,
+      rootPlanId: planId,
+      rootOrderId: orderId,
+      stores: [trackingStore],
+    });
+
+    expect(mergedDefaults.truncated).toBe(true);
+    expect(mergedDefaults.truncationReasons).toContain(
+      `linked_order_not_found:${missingNeighborPlanId}:${missingNeighborOrderId}`,
+    );
+    const participantSids = mergedDefaults.bundle.rawProofPack.participants.map((p) => p.sid);
+    expect(participantSids).toEqual([sidTrigger, sidPatchedExec]);
+    expect(participantSids).not.toContain(sidDefaultExec);
+    expect(participantSids).not.toContain(sidCandidate);
+    expect(fetchedChainSupplierSids).toEqual([sidTrigger, sidPatchedExec]);
+    expect(fetchedStoreSupplierSids).toEqual([sidTrigger, sidPatchedExec]);
+    expect(mergedDefaults.bundle.verification.valid).toBe(true);
+
+    const wrongChainNeighborClient: ComplianceChainReadClient = {
+      ...baseChainClient,
+      async getOrderByPlan(pId, oId) {
+        if (pId.toLowerCase() === planId && oId.toLowerCase() === orderId) {
+          return { order: rootOrder };
+        }
+        return {
+          order: {
+            ...rootOrder,
+            chainId: CHAIN_ID + 1,
+            planId: missingNeighborPlanId,
+            orderId: missingNeighborOrderId,
+          },
+        };
+      },
+    };
+    await expect(
+      assembleMultiStoreComplianceBundle({
+        chainReadClient: wrongChainNeighborClient,
+        rootPlanId: planId,
+        rootOrderId: orderId,
+        stores: [],
+      }),
+    ).rejects.toThrow(
+      `chain_neighbor_chain_id_mismatch:${missingNeighborPlanId}:${missingNeighborOrderId}`,
+    );
+
+    const wrongTargetNeighborClient: ComplianceChainReadClient = {
+      ...baseChainClient,
+      async getOrderByPlan(pId, oId) {
+        if (pId.toLowerCase() === planId && oId.toLowerCase() === orderId) {
+          return { order: rootOrder };
+        }
+        return {
+          order: {
+            ...rootOrder,
+            planId: missingNeighborPlanId,
+            orderId: b32("ffff"),
+          },
+        };
+      },
+    };
+    await expect(
+      assembleMultiStoreComplianceBundle({
+        chainReadClient: wrongTargetNeighborClient,
+        rootPlanId: planId,
+        rootOrderId: orderId,
+        stores: [],
+      }),
+    ).rejects.toThrow(
+      `chain_neighbor_order_mismatch:${missingNeighborPlanId}:${missingNeighborOrderId}`,
+    );
+
+    const manyBindings = Array.from({ length: 105 }, (_, i) => ({
+      stageId: b32(`50${(i + 1).toString(16).padStart(4, "0")}`),
+      supplierId: b32(`60${(i + 1).toString(16).padStart(4, "0")}`),
+      kind: "default" as const,
+    }));
+    const manyPlan: ChainOnChainPlan = {
+      ...onChainPlan,
+      supplierBindings: manyBindings,
+    };
+    const manyRootOrder: ChainOrderProjection = {
+      ...rootOrder,
+      signals: {},
+      stageSupplierAssignments: {},
+      dockLinks: { incoming: [], outgoing: [] },
+    };
+    const chainSupplierBatchSizes: number[] = [];
+    const storePlanAttesterBatchSizes: number[] = [];
+    const storeSupplierSidBatchSizes: number[] = [];
+    const storeSupplierRegistrarBatchSizes: number[] = [];
+    const seenDisclosureNonces: Hex[] = [];
+
+    const chunkChainClient: ComplianceChainReadClient = {
+      async getOrderByPlan() {
+        return { order: manyRootOrder };
+      },
+      async listPlans() {
+        return [manyPlan];
+      },
+      async listSuppliers(query) {
+        chainSupplierBatchSizes.push(query?.sids?.length ?? 0);
+        return (query?.sids ?? []).map((s, idx) => ({
+          chainId: CHAIN_ID,
+          registryAddress: IDENTITY_REGISTRY,
+          sid: s as Hex,
+          account: `0x${(idx + 1).toString(16).padStart(40, "0")}` as Address,
+          onChainStatus: "active" as const,
+          registeredAt: provenanceAt(380),
+          updatedAt: provenanceAt(380),
+        }));
+      },
+    };
+    const chunkStore: StoreReadClient = {
+      listSuppliers: unused,
+      getSupplier: unused,
+      getSupplierWithReceipt: unused,
+      listDisclosureReceipts: unused,
+      getPlan: unused,
+      getVisibilityPolicy: unused,
+      mirrorVisibilityPolicy: unused,
+      async listPlans(query) {
+        storePlanAttesterBatchSizes.push(query?.attesters?.length ?? 0);
+        return [{ ...manyPlan, attestations: [] }];
+      },
+      async listSuppliersWithReceipt(query) {
+        storeSupplierSidBatchSizes.push(query?.sids?.length ?? 0);
+        storeSupplierRegistrarBatchSizes.push(query?.registrars?.length ?? 0);
+        if (typeof query?.disclosureRequest === "object" && query.disclosureRequest !== null) {
+          seenDisclosureNonces.push(query.disclosureRequest.nonce);
+        }
+        return { suppliers: [] };
+      },
+    };
+
+    const manyFilters = Array.from(
+      { length: 105 },
+      (_, i) => `0x${(i + 1000).toString(16).padStart(40, "0")}` as Address,
+    );
+    let nonceCounter = 1;
+    const chunkedRes = await assembleMultiStoreComplianceBundle({
+      chainReadClient: chunkChainClient,
+      rootPlanId: planId,
+      rootOrderId: orderId,
+      stores: [chunkStore],
+      attesters: manyFilters,
+      registrars: manyFilters,
+      disclosureRequest: async ({ planId: pId, orderId: oId }) => {
+        const nonce = b32((nonceCounter++).toString(16));
+        const signed = await signDisclosureRequest({
+          signTypedData: (typedData) => viewer.signTypedData(typedData),
+          chainId: CHAIN_ID,
+          viewer: viewer.address,
+          planId: pId,
+          orderId: oId,
+          scope: "profile",
+          purpose: "chunked_audit",
+          nonce,
+          nowSec: ORDER_TS_SEC,
+        });
+        return signed.token;
+      },
+    });
+    expect(chunkedRes.bundle.rawProofPack.participants).toHaveLength(105);
+    expect(chainSupplierBatchSizes).toEqual([100, 5]);
+    expect(storePlanAttesterBatchSizes).toEqual([100, 5]);
+    expect(storeSupplierSidBatchSizes).toEqual([100, 100, 5, 5]);
+    expect(storeSupplierRegistrarBatchSizes).toEqual([100, 5, 100, 5]);
+    expect(new Set(seenDisclosureNonces).size).toBe(4);
+
+    const staticToken = await signDisclosureRequest({
+      signTypedData: (typedData) => viewer.signTypedData(typedData),
+      chainId: CHAIN_ID,
+      viewer: viewer.address,
+      planId,
+      orderId,
+      scope: "profile",
+      purpose: "static_audit",
+      nonce: b32("999"),
+      nowSec: ORDER_TS_SEC,
+    });
+    await expect(
+      assembleMultiStoreComplianceBundle({
+        chainReadClient: chunkChainClient,
+        rootPlanId: planId,
+        rootOrderId: orderId,
+        stores: [chunkStore],
+        disclosureRequest: staticToken.token,
+      }),
+    ).rejects.toThrow("static_disclosure_request_cannot_be_reused_across_chunks");
   });
 });
 

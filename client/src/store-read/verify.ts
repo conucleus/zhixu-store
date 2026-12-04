@@ -147,6 +147,7 @@ export interface SupplierKybAttestationVerificationResult {
   readonly expectedUid?: Hex;
   readonly onChainRevokedAt?: number;
   readonly trusted?: boolean;
+  readonly signedStatus?: "attested" | "revoked";
 }
 
 export interface VerifyZhixuAttestationInput {
@@ -163,6 +164,7 @@ export interface ZhixuAttestationVerificationResult {
   readonly expectedUid?: Hex;
   readonly onChainRevokedAt?: number;
   readonly trusted?: boolean;
+  readonly signedStatus?: "attested" | "revoked";
 }
 
 export interface ComplianceProofPackVerificationResult {
@@ -171,16 +173,53 @@ export interface ComplianceProofPackVerificationResult {
   readonly computedPackHash: Hex;
   readonly onChainRevokedUids: readonly Hex[];
   readonly chainFactsVerified: boolean;
+  readonly trustedCaChecked: boolean;
+  readonly trustedPlanIds: readonly Hex[];
+  readonly trustedParticipantSids: readonly Hex[];
   readonly untrustedParticipantSids: readonly Hex[];
   readonly untrustedPlanIds: readonly Hex[];
   readonly disclosureReceiptAnchoredAtById: Readonly<Record<string, number>>;
+  readonly disclosureReceiptVerificationsById: Readonly<
+    Record<string, DisclosureReceiptVerificationResult>
+  >;
+}
+
+export type SignatureVerdict = "valid" | "invalid" | "eip1271_rpc_required";
+
+export interface TypedDataSignatureVerifyOptions {
+  readonly publicClient?: ComplianceAnchorReader;
+  readonly eip1271Verifier?: VerifyComplianceOptions["eip1271Verifier"];
+}
+
+export interface AttestationCryptoVerificationResult {
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+  readonly expectedUid?: Hex;
+  readonly uidValid: boolean;
+  readonly signatureValid: boolean;
+  readonly signedStatus?: "attested" | "revoked";
+}
+
+export interface DisclosureReceiptCryptoVerificationResult {
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+  readonly expectedLeaf?: Hex;
+}
+
+export interface SignedRevocationCandidate {
+  readonly caAddress: Address;
+  readonly version: number;
+  readonly attestedAt: string;
+  readonly signatureValid: boolean;
+  readonly uidValid: boolean;
+  readonly signedStatus: "attested" | "revoked" | undefined;
 }
 
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/u;
 const EVEN_HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/u;
 const DECIMAL_RE = /^[0-9]+$/u;
 const ISO_TIMESTAMP_RE =
-  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/u;
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|([+-])(\d{2}):?(\d{2})))?$/u;
 
 interface ParsedTimestamp {
   readonly seconds: number;
@@ -191,8 +230,6 @@ type AddressWhitelistParse =
   | { readonly kind: "omitted" }
   | { readonly kind: "invalid" }
   | { readonly kind: "present"; readonly set: ReadonlySet<string> };
-
-type SignatureVerdict = "valid" | "invalid" | "eip1271_rpc_required";
 
 interface ChainBatchCall {
   readonly address: Address;
@@ -209,8 +246,17 @@ interface ChainBatchCallResult {
 
 interface DetailedAttestationResult<TResult> {
   readonly result: TResult;
+  readonly signatureValid: boolean;
+  readonly uidValid: boolean;
   readonly signedStatus: "attested" | "revoked" | undefined;
   readonly effectiveAsOf: ParsedTimestamp | undefined;
+}
+
+interface ChainFactsVerificationOutput {
+  readonly errors: readonly string[];
+  readonly latestSubmittedAtByOrderKey: ReadonlyMap<string, number>;
+  readonly latestSubmittedAtByPlanId: ReadonlyMap<string, number>;
+  readonly latestSubmittedAtBySubmitter: ReadonlyMap<string, number>;
 }
 
 function isBytes32(value: unknown): value is Hex {
@@ -234,7 +280,19 @@ function isEvenHexBytes(value: unknown): value is Hex {
 }
 
 function hasPartialAnchorOptions(options?: VerifyComplianceOptions): boolean {
-  return Boolean(options?.publicClient) !== Boolean(options?.anchorAddress);
+  const hasClient = Boolean(options?.publicClient);
+  const hasAnchor = options?.anchorAddress !== undefined;
+  if (hasClient !== hasAnchor) {
+    return true;
+  }
+  if (hasAnchor && !isNonZeroAddress(options.anchorAddress)) {
+    return true;
+  }
+  return false;
+}
+
+function hasValidAnchorOptions(options?: VerifyComplianceOptions): boolean {
+  return Boolean(options?.publicClient) && isNonZeroAddress(options?.anchorAddress);
 }
 
 function parseNonNegativeBigInt(raw: unknown): bigint | undefined {
@@ -272,8 +330,38 @@ function parseTimestamp(raw: number | string): ParsedTimestamp | undefined {
     const seconds = Number(asBigInt);
     return { seconds, ms: seconds * 1000 };
   }
-  if (!ISO_TIMESTAMP_RE.test(trimmed)) {
+  const match = ISO_TIMESTAMP_RE.exec(trimmed);
+  if (match === null) {
     return undefined;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return undefined;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) {
+      return undefined;
+    }
+  }
+  if (match[7] !== undefined) {
+    const tzHour = Number(match[8]);
+    const tzMin = Number(match[9]);
+    if (tzHour > 23 || tzMin > 59) {
+      return undefined;
+    }
   }
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms) || ms < 0) {
@@ -288,7 +376,7 @@ function parseAddressWhitelist(addresses: readonly Address[] | undefined): Addre
   }
   const normalized = new Set<string>();
   for (const addr of addresses) {
-    if (typeof addr !== "string" || !isAddress(addr, { strict: false })) {
+    if (!isNonZeroAddress(addr)) {
       return { kind: "invalid" };
     }
     normalized.add(addr.toLowerCase());
@@ -318,7 +406,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
-async function verifyTypedDataSignature(
+export async function verifyTypedDataSignature(
   params: {
     readonly address: Address;
     readonly domain: Parameters<typeof verifyTypedData>[0]["domain"];
@@ -327,7 +415,7 @@ async function verifyTypedDataSignature(
     readonly message: Record<string, unknown>;
     readonly signature: Hex;
   },
-  options?: VerifyComplianceOptions,
+  options?: TypedDataSignatureVerifyOptions,
 ): Promise<SignatureVerdict> {
   if (!isValidHexSignature(params.signature)) {
     return "invalid";
@@ -475,35 +563,15 @@ function checkValidityWindow(
   }
 }
 
-async function verifySupplierKybAttestationDetailed(
+export async function verifySupplierKybAttestationCrypto(
   input: VerifySupplierKybAttestationInput,
-  options?: VerifyComplianceOptions,
-): Promise<DetailedAttestationResult<SupplierKybAttestationVerificationResult>> {
+  options?: TypedDataSignatureVerifyOptions,
+): Promise<AttestationCryptoVerificationResult> {
   const errors: string[] = [];
   const { chainId, sid, attestation } = input;
 
-  if (hasPartialAnchorOptions(options)) {
-    errors.push("invalid_anchor_verification_options");
-  }
-
-  let effectiveAsOf: ParsedTimestamp | undefined;
-  if (options?.asOf !== undefined) {
-    effectiveAsOf = parseTimestamp(options.asOf);
-    if (effectiveAsOf === undefined) {
-      errors.push("invalid_as_of_option");
-    }
-  }
-
-  const trustedCaWhitelist = parseAddressWhitelist(options?.trustedCaAddresses);
-  if (trustedCaWhitelist.kind === "invalid") {
-    errors.push("invalid_trusted_ca_addresses");
-  }
-  const trusted =
-    trustedCaWhitelist.kind === "present"
-      ? trustedCaWhitelist.set.has(attestation.registrarAccount.toLowerCase())
-      : undefined;
-
   let expectedUid: Hex | undefined;
+  let uidValid = false;
   try {
     expectedUid = computeKybAttestationUid({
       chainId,
@@ -517,6 +585,8 @@ async function verifySupplierKybAttestationDetailed(
       expectedUid !== attestation.attestationUid.toLowerCase()
     ) {
       errors.push("kyb_uid_mismatch");
+    } else {
+      uidValid = true;
     }
   } catch {
     errors.push("kyb_uid_invalid");
@@ -535,6 +605,7 @@ async function verifySupplierKybAttestationDetailed(
   }
 
   let signedStatus: "attested" | "revoked" | undefined;
+  let signatureValid = false;
   try {
     const candidateStatuses: readonly ("attested" | "revoked")[] = hasValidOnChainRevokedAt
       ? ["attested", "revoked"]
@@ -568,6 +639,7 @@ async function verifySupplierKybAttestationDetailed(
       );
       if (verdict === "valid") {
         sigVerdict = "valid";
+        signatureValid = true;
         signedStatus = candidateStatus;
         break;
       }
@@ -584,6 +656,50 @@ async function verifySupplierKybAttestationDetailed(
     errors.push("kyb_signature_error");
   }
 
+  return {
+    valid: errors.length === 0,
+    errors,
+    ...(expectedUid !== undefined ? { expectedUid } : {}),
+    uidValid,
+    signatureValid,
+    ...(signedStatus !== undefined ? { signedStatus } : {}),
+  };
+}
+
+async function verifySupplierKybAttestationDetailed(
+  input: VerifySupplierKybAttestationInput,
+  options?: VerifyComplianceOptions,
+  internalOptions?: { readonly requireAsOfForExpiring?: boolean },
+): Promise<DetailedAttestationResult<SupplierKybAttestationVerificationResult>> {
+  const errors: string[] = [];
+  const { attestation } = input;
+
+  if (hasPartialAnchorOptions(options)) {
+    errors.push("invalid_anchor_verification_options");
+  }
+
+  let effectiveAsOf: ParsedTimestamp | undefined;
+  if (options?.asOf !== undefined) {
+    effectiveAsOf = parseTimestamp(options.asOf);
+    if (effectiveAsOf === undefined) {
+      errors.push("invalid_as_of_option");
+    }
+  }
+
+  const trustedCaWhitelist = parseAddressWhitelist(options?.trustedCaAddresses);
+  if (trustedCaWhitelist.kind === "invalid") {
+    errors.push("invalid_trusted_ca_addresses");
+  }
+  const trusted =
+    trustedCaWhitelist.kind === "present"
+      ? trustedCaWhitelist.set.has(attestation.registrarAccount.toLowerCase())
+      : undefined;
+
+  const crypto = await verifySupplierKybAttestationCrypto(input, options);
+  errors.push(...crypto.errors);
+
+  const hasExpiresAt =
+    attestation.expiresAt !== undefined && attestation.expiresAt.trim().length > 0;
   if (effectiveAsOf !== undefined) {
     checkValidityWindow(
       {
@@ -594,15 +710,27 @@ async function verifySupplierKybAttestationDetailed(
       },
       errors,
     );
+  } else if (
+    options?.asOf === undefined &&
+    hasExpiresAt &&
+    crypto.signedStatus !== "revoked" &&
+    (trustedCaWhitelist.kind === "present" || internalOptions?.requireAsOfForExpiring === true)
+  ) {
+    errors.push("as_of_required_for_expiring_attestation");
   }
 
   let onChainRevokedAt: number | undefined;
-  if (expectedUid !== undefined && options?.publicClient && options.anchorAddress) {
+  if (
+    crypto.expectedUid !== undefined &&
+    hasValidAnchorOptions(options) &&
+    options?.publicClient &&
+    options.anchorAddress
+  ) {
     const rawRevoked = await options.publicClient.readContract({
       address: options.anchorAddress,
       abi: COMPLIANCE_ANCHOR_ABI,
       functionName: "attestationRevokedAt",
-      args: [attestation.registrarAccount, expectedUid],
+      args: [attestation.registrarAccount, crypto.expectedUid],
     });
     const parsedRevokedAt = parseNonNegativeBigInt(rawRevoked);
     if (parsedRevokedAt === undefined) {
@@ -632,11 +760,14 @@ async function verifySupplierKybAttestationDetailed(
     result: {
       valid: errors.length === 0,
       errors,
-      ...(expectedUid !== undefined ? { expectedUid } : {}),
+      ...(crypto.expectedUid !== undefined ? { expectedUid: crypto.expectedUid } : {}),
       ...(onChainRevokedAt !== undefined ? { onChainRevokedAt } : {}),
       ...(trusted !== undefined ? { trusted } : {}),
+      ...(crypto.signedStatus !== undefined ? { signedStatus: crypto.signedStatus } : {}),
     },
-    signedStatus,
+    signatureValid: crypto.signatureValid,
+    uidValid: crypto.uidValid,
+    signedStatus: crypto.signedStatus,
     effectiveAsOf,
   };
 }
@@ -648,35 +779,15 @@ export async function verifySupplierKybAttestation(
   return (await verifySupplierKybAttestationDetailed(input, options)).result;
 }
 
-async function verifyZhixuAttestationDetailed(
-  input: VerifyZhixuAttestationInput,
-  options?: VerifyComplianceOptions,
-): Promise<DetailedAttestationResult<ZhixuAttestationVerificationResult>> {
+export async function verifyZhixuAttestationCrypto(
+  input: Omit<VerifyZhixuAttestationInput, "currentDescriptorHash">,
+  options?: TypedDataSignatureVerifyOptions,
+): Promise<AttestationCryptoVerificationResult> {
   const errors: string[] = [];
-  const { chainId, planId, planHash, attestation, currentDescriptorHash } = input;
-
-  if (hasPartialAnchorOptions(options)) {
-    errors.push("invalid_anchor_verification_options");
-  }
-
-  let effectiveAsOf: ParsedTimestamp | undefined;
-  if (options?.asOf !== undefined) {
-    effectiveAsOf = parseTimestamp(options.asOf);
-    if (effectiveAsOf === undefined) {
-      errors.push("invalid_as_of_option");
-    }
-  }
-
-  const trustedCaWhitelist = parseAddressWhitelist(options?.trustedCaAddresses);
-  if (trustedCaWhitelist.kind === "invalid") {
-    errors.push("invalid_trusted_ca_addresses");
-  }
-  const trusted =
-    trustedCaWhitelist.kind === "present"
-      ? trustedCaWhitelist.set.has(attestation.attesterAccount.toLowerCase())
-      : undefined;
+  const { chainId, planId, planHash, attestation } = input;
 
   let expectedUid: Hex | undefined;
+  let uidValid = false;
   try {
     expectedUid = computeZhixuAttestationUid({
       chainId,
@@ -694,17 +805,11 @@ async function verifyZhixuAttestationDetailed(
       expectedUid !== attestation.attestationUid.toLowerCase()
     ) {
       errors.push("zhixu_attestation_uid_mismatch");
+    } else {
+      uidValid = true;
     }
   } catch {
     errors.push("zhixu_attestation_uid_invalid");
-  }
-
-  if (
-    currentDescriptorHash !== undefined &&
-    attestation.descriptorHash !== undefined &&
-    attestation.descriptorHash.toLowerCase() !== currentDescriptorHash.toLowerCase()
-  ) {
-    errors.push("zhixu_attestation_descriptor_hash_mismatch");
   }
 
   const hasValidOnChainRevokedAt =
@@ -720,6 +825,7 @@ async function verifyZhixuAttestationDetailed(
   }
 
   let signedStatus: "attested" | "revoked" | undefined;
+  let signatureValid = false;
   try {
     const candidateStatuses: readonly ("attested" | "revoked")[] = hasValidOnChainRevokedAt
       ? ["attested", "revoked"]
@@ -757,6 +863,7 @@ async function verifyZhixuAttestationDetailed(
       );
       if (verdict === "valid") {
         sigVerdict = "valid";
+        signatureValid = true;
         signedStatus = candidateStatus;
         break;
       }
@@ -773,6 +880,58 @@ async function verifyZhixuAttestationDetailed(
     errors.push("zhixu_attestation_signature_error");
   }
 
+  return {
+    valid: errors.length === 0,
+    errors,
+    ...(expectedUid !== undefined ? { expectedUid } : {}),
+    uidValid,
+    signatureValid,
+    ...(signedStatus !== undefined ? { signedStatus } : {}),
+  };
+}
+
+async function verifyZhixuAttestationDetailed(
+  input: VerifyZhixuAttestationInput,
+  options?: VerifyComplianceOptions,
+  internalOptions?: { readonly requireAsOfForExpiring?: boolean },
+): Promise<DetailedAttestationResult<ZhixuAttestationVerificationResult>> {
+  const errors: string[] = [];
+  const { attestation, currentDescriptorHash } = input;
+
+  if (hasPartialAnchorOptions(options)) {
+    errors.push("invalid_anchor_verification_options");
+  }
+
+  let effectiveAsOf: ParsedTimestamp | undefined;
+  if (options?.asOf !== undefined) {
+    effectiveAsOf = parseTimestamp(options.asOf);
+    if (effectiveAsOf === undefined) {
+      errors.push("invalid_as_of_option");
+    }
+  }
+
+  const trustedCaWhitelist = parseAddressWhitelist(options?.trustedCaAddresses);
+  if (trustedCaWhitelist.kind === "invalid") {
+    errors.push("invalid_trusted_ca_addresses");
+  }
+  const trusted =
+    trustedCaWhitelist.kind === "present"
+      ? trustedCaWhitelist.set.has(attestation.attesterAccount.toLowerCase())
+      : undefined;
+
+  const crypto = await verifyZhixuAttestationCrypto(input, options);
+  errors.push(...crypto.errors);
+
+  if (
+    currentDescriptorHash !== undefined &&
+    attestation.descriptorHash !== undefined &&
+    attestation.descriptorHash.toLowerCase() !== currentDescriptorHash.toLowerCase()
+  ) {
+    errors.push("zhixu_attestation_descriptor_hash_mismatch");
+  }
+
+  const hasExpiresAt =
+    attestation.expiresAt !== undefined && attestation.expiresAt.trim().length > 0;
   if (effectiveAsOf !== undefined) {
     checkValidityWindow(
       {
@@ -783,15 +942,27 @@ async function verifyZhixuAttestationDetailed(
       },
       errors,
     );
+  } else if (
+    options?.asOf === undefined &&
+    hasExpiresAt &&
+    crypto.signedStatus !== "revoked" &&
+    (trustedCaWhitelist.kind === "present" || internalOptions?.requireAsOfForExpiring === true)
+  ) {
+    errors.push("as_of_required_for_expiring_attestation");
   }
 
   let onChainRevokedAt: number | undefined;
-  if (expectedUid !== undefined && options?.publicClient && options.anchorAddress) {
+  if (
+    crypto.expectedUid !== undefined &&
+    hasValidAnchorOptions(options) &&
+    options?.publicClient &&
+    options.anchorAddress
+  ) {
     const rawRevoked = await options.publicClient.readContract({
       address: options.anchorAddress,
       abi: COMPLIANCE_ANCHOR_ABI,
       functionName: "attestationRevokedAt",
-      args: [attestation.attesterAccount, expectedUid],
+      args: [attestation.attesterAccount, crypto.expectedUid],
     });
     const parsedRevokedAt = parseNonNegativeBigInt(rawRevoked);
     if (parsedRevokedAt === undefined) {
@@ -821,11 +992,14 @@ async function verifyZhixuAttestationDetailed(
     result: {
       valid: errors.length === 0,
       errors,
-      ...(expectedUid !== undefined ? { expectedUid } : {}),
+      ...(crypto.expectedUid !== undefined ? { expectedUid: crypto.expectedUid } : {}),
       ...(onChainRevokedAt !== undefined ? { onChainRevokedAt } : {}),
       ...(trusted !== undefined ? { trusted } : {}),
+      ...(crypto.signedStatus !== undefined ? { signedStatus: crypto.signedStatus } : {}),
     },
-    signedStatus,
+    signatureValid: crypto.signatureValid,
+    uidValid: crypto.uidValid,
+    signedStatus: crypto.signedStatus,
     effectiveAsOf,
   };
 }
@@ -837,20 +1011,11 @@ export async function verifyZhixuAttestation(
   return (await verifyZhixuAttestationDetailed(input, options)).result;
 }
 
-export async function verifyDisclosureReceiptInclusion(
+export async function verifyDisclosureReceiptCrypto(
   receipt: StoreDisclosureReceipt,
-  options?: VerifyComplianceOptions,
-): Promise<DisclosureReceiptVerificationResult> {
+  options?: TypedDataSignatureVerifyOptions,
+): Promise<DisclosureReceiptCryptoVerificationResult> {
   const errors: string[] = [];
-
-  if (hasPartialAnchorOptions(options)) {
-    errors.push("invalid_anchor_verification_options");
-  }
-
-  const expectedAnchorers = parseAddressWhitelist(options?.expectedAnchorers);
-  if (expectedAnchorers.kind === "invalid") {
-    pushUnique(errors, "invalid_anchor_verification_options");
-  }
 
   try {
     const typed = buildDisclosureRequestTypedData({
@@ -905,9 +1070,6 @@ export async function verifyDisclosureReceiptInclusion(
     errors.push("disclosure_receipt_leaf_invalid");
   }
 
-  let anchoredAt: number | undefined;
-  const lightRpcEnabled = Boolean(options?.publicClient && options.anchorAddress);
-
   if (receipt.anchorRoot === undefined) {
     if (receipt.merkleProof !== undefined) {
       errors.push("disclosure_receipt_unexpected_merkle_proof");
@@ -917,9 +1079,6 @@ export async function verifyDisclosureReceiptInclusion(
     }
     if (receipt.anchorer !== undefined) {
       errors.push("disclosure_receipt_unexpected_anchorer");
-    }
-    if (lightRpcEnabled && options?.allowUnanchored !== true) {
-      errors.push("disclosure_receipt_unanchored");
     }
   } else {
     const anchorRootValid = isNonZeroBytes32(receipt.anchorRoot);
@@ -941,10 +1100,46 @@ export async function verifyDisclosureReceiptInclusion(
       errors.push("disclosure_receipt_anchor_tx_hash_invalid");
     }
 
-    const anchorerValid = receipt.anchorer !== undefined && isNonZeroAddress(receipt.anchorer);
-    if (receipt.anchorer !== undefined && !anchorerValid) {
+    if (receipt.anchorer !== undefined && !isNonZeroAddress(receipt.anchorer)) {
       errors.push("disclosure_receipt_anchorer_invalid");
     }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    ...(expectedLeaf !== undefined ? { expectedLeaf } : {}),
+  };
+}
+
+export async function verifyDisclosureReceiptInclusion(
+  receipt: StoreDisclosureReceipt,
+  options?: VerifyComplianceOptions,
+): Promise<DisclosureReceiptVerificationResult> {
+  const errors: string[] = [];
+
+  if (hasPartialAnchorOptions(options)) {
+    errors.push("invalid_anchor_verification_options");
+  }
+
+  const expectedAnchorers = parseAddressWhitelist(options?.expectedAnchorers);
+  if (expectedAnchorers.kind === "invalid") {
+    pushUnique(errors, "invalid_anchor_verification_options");
+  }
+
+  const crypto = await verifyDisclosureReceiptCrypto(receipt, options);
+  errors.push(...crypto.errors);
+
+  let anchoredAt: number | undefined;
+  const lightRpcEnabled = hasValidAnchorOptions(options);
+
+  if (receipt.anchorRoot === undefined) {
+    if (lightRpcEnabled && options?.allowUnanchored !== true) {
+      errors.push("disclosure_receipt_unanchored");
+    }
+  } else {
+    const anchorRootValid = isNonZeroBytes32(receipt.anchorRoot);
+    const anchorerValid = receipt.anchorer !== undefined && isNonZeroAddress(receipt.anchorer);
 
     if (lightRpcEnabled || expectedAnchorers.kind === "present") {
       if (receipt.anchorer === undefined) {
@@ -999,17 +1194,71 @@ function isLifecycleError(error: string): boolean {
   );
 }
 
-function isAttestationActiveAtAsOf(params: {
+function isNonFatalUntrustedCaError(error: string): boolean {
+  return (
+    isLifecycleError(error) ||
+    error === "as_of_required_for_expiring_attestation" ||
+    error === "kyb_attested_at_invalid" ||
+    error === "kyb_expires_at_invalid" ||
+    error === "kyb_eip1271_rpc_required" ||
+    error === "zhixu_attestation_descriptor_hash_mismatch" ||
+    error === "zhixu_attestation_attested_at_invalid" ||
+    error === "zhixu_attestation_expires_at_invalid" ||
+    error === "zhixu_attestation_eip1271_rpc_required"
+  );
+}
+
+export function computeLatestSignedRevocationVersionByCa(
+  candidates: readonly SignedRevocationCandidate[],
+  asOf?: number | string,
+): ReadonlyMap<string, number> {
+  const parsedAsOf = asOf !== undefined ? parseTimestamp(asOf) : undefined;
+  const latestByCa = new Map<string, number>();
+
+  for (const candidate of candidates) {
+    if (!candidate.signatureValid || !candidate.uidValid || candidate.signedStatus !== "revoked") {
+      continue;
+    }
+    if (asOf !== undefined) {
+      if (parsedAsOf === undefined) {
+        continue;
+      }
+      const attestedAt = parseTimestamp(candidate.attestedAt);
+      if (attestedAt === undefined || attestedAt.ms > parsedAsOf.ms) {
+        continue;
+      }
+    }
+    const caKey = candidate.caAddress.toLowerCase();
+    const prev = latestByCa.get(caKey);
+    if (prev === undefined || candidate.version > prev) {
+      latestByCa.set(caKey, candidate.version);
+    }
+  }
+
+  return latestByCa;
+}
+
+export function isSupersededBySignedRevocation(
+  caAddress: Address,
+  version: number,
+  latestRevocationVersionByCa: ReadonlyMap<string, number>,
+): boolean {
+  const latestRevokedVersion = latestRevocationVersionByCa.get(caAddress.toLowerCase());
+  return latestRevokedVersion !== undefined && version < latestRevokedVersion;
+}
+
+export function isAttestationActiveAtAsOf(params: {
   readonly valid: boolean;
   readonly signedStatus: "attested" | "revoked" | undefined;
   readonly wireStatus: "attested" | "revoked";
   readonly wireOnChainRevokedAt?: string;
   readonly rpcOnChainRevokedAt?: number;
-  readonly effectiveAsOf?: ParsedTimestamp;
+  readonly asOf?: number | string;
 }): boolean {
   if (!params.valid || params.signedStatus !== "attested") {
     return false;
   }
+  const effectiveAsOf = params.asOf !== undefined ? parseTimestamp(params.asOf) : undefined;
   const wireRevokedAt =
     params.wireOnChainRevokedAt !== undefined &&
     DECIMAL_RE.test(params.wireOnChainRevokedAt) &&
@@ -1018,52 +1267,75 @@ function isAttestationActiveAtAsOf(params: {
       : undefined;
   const revokedAtSec = params.rpcOnChainRevokedAt ?? wireRevokedAt;
   if (revokedAtSec !== undefined) {
-    if (params.effectiveAsOf === undefined) {
+    if (effectiveAsOf === undefined) {
       return false;
     }
-    return revokedAtSec > params.effectiveAsOf.seconds;
+    return revokedAtSec > effectiveAsOf.seconds;
   }
   return params.wireStatus === "attested";
 }
 
-function derivePlanOrderAsOf(pack: StoreComplianceProofPack, planId: Hex): number | undefined {
+function maxTimestamp(current: number | undefined, candidate: number | undefined): number | undefined {
+  if (candidate === undefined) {
+    return current;
+  }
+  if (current === undefined || candidate > current) {
+    return candidate;
+  }
+  return current;
+}
+
+function derivePlanOrderAsOf(
+  pack: StoreComplianceProofPack,
+  planId: Hex,
+  chainFacts?: ChainFactsVerificationOutput,
+): number | undefined {
   const target = planId.toLowerCase();
   let latest: number | undefined;
   for (const order of pack.orders) {
     if (order.planId.toLowerCase() !== target) {
       continue;
     }
-    const raw = order.registeredAt?.blockTimestamp;
-    if (raw === undefined) {
-      continue;
+    if (order.registeredAt?.blockTimestamp !== undefined) {
+      latest = maxTimestamp(latest, parseTimestamp(order.registeredAt.blockTimestamp)?.seconds);
     }
-    const parsed = parseTimestamp(raw);
-    if (parsed !== undefined && (latest === undefined || parsed.seconds > latest)) {
-      latest = parsed.seconds;
+    for (const milestone of order.milestones) {
+      if (milestone.provenance.blockTimestamp !== undefined) {
+        latest = maxTimestamp(latest, parseTimestamp(milestone.provenance.blockTimestamp)?.seconds);
+      }
     }
   }
+  latest = maxTimestamp(latest, chainFacts?.latestSubmittedAtByPlanId.get(target));
   return latest;
 }
 
 function deriveParticipantOrderAsOf(
   pack: StoreComplianceProofPack,
   participant: StoreComplianceProofParticipant,
+  chainFacts?: ChainFactsVerificationOutput,
 ): number | undefined {
   const roleOrderKeys = new Set(
     participant.roles.map((r) => `${r.planId.toLowerCase()}:${r.orderId.toLowerCase()}`),
   );
   let latestRegistered: number | undefined;
   let latestMilestone: number | undefined;
+  let latestOnChainSubmittedAt: number | undefined;
   const participantAccountLower = participant.account?.toLowerCase();
 
   for (const order of pack.orders) {
     const key = `${order.planId.toLowerCase()}:${order.orderId.toLowerCase()}`;
     const inRole = roleOrderKeys.has(key);
-    if (inRole && order.registeredAt?.blockTimestamp !== undefined) {
-      const parsed = parseTimestamp(order.registeredAt.blockTimestamp);
-      if (parsed !== undefined && (latestRegistered === undefined || parsed.seconds > latestRegistered)) {
-        latestRegistered = parsed.seconds;
+    if (inRole) {
+      if (order.registeredAt?.blockTimestamp !== undefined) {
+        latestRegistered = maxTimestamp(
+          latestRegistered,
+          parseTimestamp(order.registeredAt.blockTimestamp)?.seconds,
+        );
       }
+      latestOnChainSubmittedAt = maxTimestamp(
+        latestOnChainSubmittedAt,
+        chainFacts?.latestSubmittedAtByOrderKey.get(key),
+      );
     }
     for (const milestone of order.milestones) {
       if (
@@ -1074,18 +1346,22 @@ function deriveParticipantOrderAsOf(
         continue;
       }
       if (milestone.provenance.blockTimestamp !== undefined) {
-        const parsed = parseTimestamp(milestone.provenance.blockTimestamp);
-        if (
-          parsed !== undefined &&
-          (latestMilestone === undefined || parsed.seconds > latestMilestone)
-        ) {
-          latestMilestone = parsed.seconds;
-        }
+        latestMilestone = maxTimestamp(
+          latestMilestone,
+          parseTimestamp(milestone.provenance.blockTimestamp)?.seconds,
+        );
       }
     }
   }
 
-  return latestRegistered ?? latestMilestone;
+  if (participantAccountLower !== undefined) {
+    latestOnChainSubmittedAt = maxTimestamp(
+      latestOnChainSubmittedAt,
+      chainFacts?.latestSubmittedAtBySubmitter.get(participantAccountLower),
+    );
+  }
+
+  return maxTimestamp(maxTimestamp(latestRegistered, latestMilestone), latestOnChainSubmittedAt);
 }
 
 function formatKybPackError(
@@ -1135,32 +1411,42 @@ function isGlobalOptionError(error: string): boolean {
 }
 
 function parseSignalResult(raw: unknown):
-  | { readonly exists: boolean; readonly payloadHash: Hex; readonly submitter: Address }
+  | {
+      readonly exists: boolean;
+      readonly payloadHash: Hex;
+      readonly submittedAt: bigint;
+      readonly submitter: Address;
+    }
   | undefined {
   let exists: unknown;
   let payloadHash: unknown;
+  let rawSubmittedAt: unknown;
   let submitter: unknown;
   if (Array.isArray(raw) && raw.length >= 5) {
     exists = raw[0];
     payloadHash = raw[1];
+    rawSubmittedAt = raw[3];
     submitter = raw[4];
   } else if (raw !== null && typeof raw === "object") {
     const record = raw as Record<string, unknown>;
     exists = record["exists"];
     payloadHash = record["payloadHash"];
+    rawSubmittedAt = record["submittedAt"];
     submitter = record["submitter"];
   } else {
     return undefined;
   }
+  const submittedAt = parseNonNegativeBigInt(rawSubmittedAt);
   if (
     typeof exists !== "boolean" ||
     !isBytes32(payloadHash) ||
+    submittedAt === undefined ||
     typeof submitter !== "string" ||
     !isAddress(submitter, { strict: false })
   ) {
     return undefined;
   }
-  return { exists, payloadHash, submitter: submitter as Address };
+  return { exists, payloadHash, submittedAt, submitter: submitter as Address };
 }
 
 function parseStageFileResult(
@@ -1192,6 +1478,8 @@ function parseDockLinkResult(raw: unknown):
       readonly toPlanId: Hex;
       readonly toOrderId: Hex;
       readonly toStageId: Hex;
+      readonly toConsent: Address;
+      readonly boundAt: bigint;
       readonly exists: boolean;
     }
   | undefined {
@@ -1201,6 +1489,8 @@ function parseDockLinkResult(raw: unknown):
   let toPlanId: unknown;
   let toOrderId: unknown;
   let toStageId: unknown;
+  let toConsent: unknown;
+  let rawBoundAt: unknown;
   let exists: unknown;
   if (Array.isArray(raw) && raw.length >= 9) {
     dkid = raw[0];
@@ -1209,6 +1499,8 @@ function parseDockLinkResult(raw: unknown):
     toPlanId = raw[3];
     toOrderId = raw[4];
     toStageId = raw[5];
+    toConsent = raw[6];
+    rawBoundAt = raw[7];
     exists = raw[8];
   } else if (raw !== null && typeof raw === "object") {
     const record = raw as Record<string, unknown>;
@@ -1218,10 +1510,13 @@ function parseDockLinkResult(raw: unknown):
     toPlanId = record["toPlanId"];
     toOrderId = record["toOrderId"];
     toStageId = record["toStageId"];
+    toConsent = record["toConsent"];
+    rawBoundAt = record["boundAt"];
     exists = record["exists"];
   } else {
     return undefined;
   }
+  const boundAt = parseNonNegativeBigInt(rawBoundAt);
   if (
     !isBytes32(dkid) ||
     !isBytes32(fromPlanId) ||
@@ -1229,11 +1524,24 @@ function parseDockLinkResult(raw: unknown):
     !isBytes32(toPlanId) ||
     !isBytes32(toOrderId) ||
     !isBytes32(toStageId) ||
+    typeof toConsent !== "string" ||
+    !isAddress(toConsent, { strict: false }) ||
+    boundAt === undefined ||
     typeof exists !== "boolean"
   ) {
     return undefined;
   }
-  return { dkid, fromPlanId, fromOrderId, toPlanId, toOrderId, toStageId, exists };
+  return {
+    dkid,
+    fromPlanId,
+    fromOrderId,
+    toPlanId,
+    toOrderId,
+    toStageId,
+    toConsent: toConsent as Address,
+    boundAt,
+    exists,
+  };
 }
 
 async function executeChainBatch(
@@ -1272,15 +1580,32 @@ async function executeChainBatch(
   return { results };
 }
 
+function updateMaxMap(map: Map<string, number>, key: string, value: number): void {
+  const existing = map.get(key);
+  if (existing === undefined || value > existing) {
+    map.set(key, value);
+  }
+}
+
 async function verifyChainFacts(
   pack: StoreComplianceProofPack,
   config: VerifyChainFactsOptions,
-): Promise<readonly string[]> {
+): Promise<ChainFactsVerificationOutput> {
   const chainErrors: string[] = [];
+  const latestSubmittedAtByOrderKey = new Map<string, number>();
+  const latestSubmittedAtByPlanId = new Map<string, number>();
+  const latestSubmittedAtBySubmitter = new Map<string, number>();
+
+  const output = (): ChainFactsVerificationOutput => ({
+    errors: chainErrors,
+    latestSubmittedAtByOrderKey,
+    latestSubmittedAtByPlanId,
+    latestSubmittedAtBySubmitter,
+  });
 
   if (!isNonZeroAddress(config.stateMachineAddress)) {
     chainErrors.push("chain_verification_invalid_state_machine_address");
-    return chainErrors;
+    return output();
   }
 
   let dockControllerAddress: Address | undefined;
@@ -1323,9 +1648,11 @@ async function verifyChainFacts(
 
   const calls: ChainBatchCall[] = [];
   const validators: Array<(entry: ChainBatchCallResult) => void> = [];
+  const onChainAccountBySid = new Map<string, Address | null>();
 
   if (identityRegistryAddress !== undefined) {
     for (const participant of pack.participants) {
+      const sidKey = participant.sid.toLowerCase();
       calls.push({
         address: identityRegistryAddress,
         abi: IDENTITY_REGISTRY_ABI,
@@ -1338,10 +1665,12 @@ async function verifyChainFacts(
           typeof entry.result !== "string" ||
           !isAddress(entry.result, { strict: false })
         ) {
+          onChainAccountBySid.set(sidKey, null);
           chainErrors.push(`chain_participant_account_read_failed:${participant.sid}`);
           return;
         }
-        const onChainAccount = entry.result.toLowerCase();
+        const onChainAccount = entry.result.toLowerCase() as Address;
+        onChainAccountBySid.set(sidKey, onChainAccount);
         if (participant.account === undefined) {
           if (onChainAccount === ZERO_ADDRESS) {
             chainErrors.push(`chain_participant_not_registered:${participant.sid}`);
@@ -1367,6 +1696,7 @@ async function verifyChainFacts(
       uniquePlanIds.push(planId);
     }
   };
+  registerPlanId(pack.rootOrder.planId);
   for (const plan of pack.plans) {
     registerPlanId(plan.planId);
   }
@@ -1388,6 +1718,20 @@ async function verifyChainFacts(
         chainErrors.push(`chain_plan_hash_read_failed:${planId}`);
       } else {
         planHashByPlanId.set(key, entry.result.toLowerCase() as Hex);
+      }
+    });
+
+    calls.push({
+      address: config.stateMachineAddress,
+      abi: STATE_MACHINE_ABI,
+      functionName: "planFinalized",
+      args: [planId],
+    });
+    validators.push((entry) => {
+      if (entry.status !== "success" || typeof entry.result !== "boolean") {
+        chainErrors.push(`chain_plan_finalized_read_failed:${planId}`);
+      } else if (entry.result !== true) {
+        chainErrors.push(`chain_plan_not_finalized:${planId}`);
       }
     });
   }
@@ -1450,7 +1794,11 @@ async function verifyChainFacts(
     });
   }
 
+  const verifiedMilestoneSubmittersByStage = new Map<string, Set<string>>();
+
   for (const order of pack.orders) {
+    const orderPlanLower = order.planId.toLowerCase();
+    const orderKey = `${orderPlanLower}:${order.orderId.toLowerCase()}`;
     for (const milestone of order.milestones) {
       calls.push({
         address: config.stateMachineAddress,
@@ -1478,15 +1826,69 @@ async function verifyChainFacts(
           );
           return;
         }
-        if (parsed.submitter.toLowerCase() !== milestone.submitter.toLowerCase()) {
+        let signalMatched = true;
+        const onChainSubmitterLower = parsed.submitter.toLowerCase();
+        if (onChainSubmitterLower !== milestone.submitter.toLowerCase()) {
+          signalMatched = false;
           chainErrors.push(
             `chain_signal_submitter_mismatch:${order.orderId}:${milestone.sourceId}:${milestone.signalId}`,
           );
         }
         if (parsed.payloadHash.toLowerCase() !== milestone.payloadHash.toLowerCase()) {
+          signalMatched = false;
           chainErrors.push(
             `chain_signal_payload_hash_mismatch:${order.orderId}:${milestone.sourceId}:${milestone.signalId}`,
           );
+        }
+        if (
+          milestone.provenance.blockTimestamp !== undefined &&
+          milestone.provenance.blockTimestamp !== parsed.submittedAt.toString()
+        ) {
+          signalMatched = false;
+          const stageRef = milestone.stageId ?? milestone.sourceId;
+          chainErrors.push(
+            `chain_signal_timestamp_mismatch:${order.planId}:${order.orderId}:${stageRef}`,
+          );
+        }
+        if (parsed.submittedAt > 0n && parsed.submittedAt <= BigInt(Number.MAX_SAFE_INTEGER)) {
+          const submittedAtSec = Number(parsed.submittedAt);
+          updateMaxMap(latestSubmittedAtByOrderKey, orderKey, submittedAtSec);
+          updateMaxMap(latestSubmittedAtByPlanId, orderPlanLower, submittedAtSec);
+          updateMaxMap(latestSubmittedAtBySubmitter, onChainSubmitterLower, submittedAtSec);
+        }
+        if (signalMatched && milestone.stageId !== undefined) {
+          const stageKey = `${orderKey}:${milestone.stageId.toLowerCase()}`;
+          let submitters = verifiedMilestoneSubmittersByStage.get(stageKey);
+          if (submitters === undefined) {
+            submitters = new Set<string>();
+            verifiedMilestoneSubmittersByStage.set(stageKey, submitters);
+          }
+          submitters.add(onChainSubmitterLower);
+        }
+      });
+    }
+  }
+
+  const effectiveSupplierByRoleKey = new Map<string, Hex | null>();
+  const seenRoleCheckKeys = new Set<string>();
+  for (const participant of pack.participants) {
+    for (const role of participant.roles) {
+      const roleKey = `${role.planId.toLowerCase()}:${role.orderId.toLowerCase()}:${role.stageId.toLowerCase()}`;
+      if (seenRoleCheckKeys.has(roleKey)) {
+        continue;
+      }
+      seenRoleCheckKeys.add(roleKey);
+      calls.push({
+        address: config.stateMachineAddress,
+        abi: STATE_MACHINE_ABI,
+        functionName: "effectiveStageSupplier",
+        args: [role.planId, role.orderId, role.stageId],
+      });
+      validators.push((entry) => {
+        if (entry.status !== "success" || !isBytes32(entry.result)) {
+          effectiveSupplierByRoleKey.set(roleKey, null);
+        } else {
+          effectiveSupplierByRoleKey.set(roleKey, entry.result.toLowerCase() as Hex);
         }
       });
     }
@@ -1549,7 +1951,9 @@ async function verifyChainFacts(
           parsed.fromOrderId.toLowerCase() !== link.fromOrderId.toLowerCase() ||
           parsed.toPlanId.toLowerCase() !== link.toPlanId.toLowerCase() ||
           parsed.toOrderId.toLowerCase() !== link.toOrderId.toLowerCase() ||
-          parsed.toStageId.toLowerCase() !== link.toStageId.toLowerCase()
+          parsed.toStageId.toLowerCase() !== link.toStageId.toLowerCase() ||
+          parsed.toConsent.toLowerCase() !== link.toConsent.toLowerCase() ||
+          (link.boundAt !== undefined && parsed.boundAt.toString() !== link.boundAt)
         ) {
           chainErrors.push(`chain_dock_link_mismatch:${link.linkId}`);
         }
@@ -1560,7 +1964,7 @@ async function verifyChainFacts(
   const batch = await executeChainBatch(config.publicClient, calls, config.multicallAddress);
   if (batch.batchError !== undefined || batch.results === undefined) {
     chainErrors.push(batch.batchError ?? "chain_verification_multicall_failed");
-    return chainErrors;
+    return output();
   }
 
   for (let i = 0; i < validators.length; i += 1) {
@@ -1601,7 +2005,45 @@ async function verifyChainFacts(
     }
   }
 
-  return chainErrors;
+  for (const participant of pack.participants) {
+    const sidLower = participant.sid.toLowerCase();
+    const onChainAccount = onChainAccountBySid.get(sidLower);
+    const verifiedParticipantAccount =
+      onChainAccount !== undefined &&
+      onChainAccount !== null &&
+      onChainAccount !== ZERO_ADDRESS &&
+      participant.account !== undefined &&
+      onChainAccount === participant.account.toLowerCase()
+        ? onChainAccount
+        : undefined;
+
+    for (const role of participant.roles) {
+      const roleKey = `${role.planId.toLowerCase()}:${role.orderId.toLowerCase()}:${role.stageId.toLowerCase()}`;
+      const effectiveSid = effectiveSupplierByRoleKey.get(roleKey);
+      if (effectiveSid === undefined || effectiveSid === null) {
+        chainErrors.push(
+          `chain_participant_role_read_failed:${participant.sid}:${role.planId}:${role.orderId}:${role.stageId}`,
+        );
+        continue;
+      }
+      if (effectiveSid !== ZERO_BYTES32 && effectiveSid === sidLower) {
+        continue;
+      }
+      const stageSubmitters = verifiedMilestoneSubmittersByStage.get(roleKey);
+      if (
+        verifiedParticipantAccount !== undefined &&
+        stageSubmitters !== undefined &&
+        stageSubmitters.has(verifiedParticipantAccount)
+      ) {
+        continue;
+      }
+      chainErrors.push(
+        `chain_participant_role_mismatch:${participant.sid}:${role.planId}:${role.orderId}:${role.stageId}`,
+      );
+    }
+  }
+
+  return output();
 }
 
 function receiptMatchesPackOrderContext(
@@ -1614,7 +2056,12 @@ function receiptMatchesPackOrderContext(
   const hasOrder = receiptOrderLower !== ZERO_BYTES32;
 
   if (!hasPlan && !hasOrder) {
-    return true;
+    const participantSids = new Set(pack.participants.map((p) => p.sid.toLowerCase()));
+    const targetLower = receipt.targetSid.toLowerCase();
+    if (targetLower !== ZERO_BYTES32 && participantSids.has(targetLower)) {
+      return true;
+    }
+    return receipt.disclosedSids.some((sid) => participantSids.has(sid.toLowerCase()));
   }
   if (!hasPlan && hasOrder) {
     return false;
@@ -1648,9 +2095,14 @@ export async function verifyComplianceProofPack(
   const errors: string[] = [];
   const onChainRevokedUids: Hex[] = [];
   const onChainRevokedUidSet = new Set<string>();
+  const trustedPlanIds: Hex[] = [];
+  const trustedPlanIdSet = new Set<string>();
+  const trustedParticipantSids: Hex[] = [];
+  const trustedParticipantSidSet = new Set<string>();
   const untrustedParticipantSids: Hex[] = [];
   const untrustedPlanIds: Hex[] = [];
   const disclosureReceiptAnchoredAtById: Record<string, number> = {};
+  const disclosureReceiptVerificationsById: Record<string, DisclosureReceiptVerificationResult> = {};
 
   const recordRevokedUid = (uid: Hex): void => {
     const key = uid.toLowerCase();
@@ -1670,6 +2122,8 @@ export async function verifyComplianceProofPack(
   if (trustedCaWhitelist.kind === "invalid") {
     pushUnique(errors, "invalid_trusted_ca_addresses");
   }
+  const trustedCaChecked =
+    trustedCaWhitelist.kind === "present" && trustedCaWhitelist.set.size > 0;
   const expectedAnchorers = parseAddressWhitelist(options?.expectedAnchorers);
   if (expectedAnchorers.kind === "invalid") {
     pushUnique(errors, "invalid_anchor_verification_options");
@@ -1679,6 +2133,100 @@ export async function verifyComplianceProofPack(
   const computedPackHash = computeCanonicalPayloadHash(packBody);
   if (computedPackHash !== packHash.toLowerCase()) {
     errors.push("proof_pack_hash_mismatch");
+  }
+
+  const rootPlanLower = pack.rootOrder.planId.toLowerCase();
+  const rootOrderLower = pack.rootOrder.orderId.toLowerCase();
+  const orderKeySet = new Set<string>();
+  let rootOrderCount = 0;
+  let matchingRootOrderFound = false;
+  const milestoneSubmitters = new Set<string>();
+
+  for (const order of pack.orders) {
+    orderKeySet.add(`${order.planId.toLowerCase()}:${order.orderId.toLowerCase()}`);
+    if (order.relationToRoot === "root") {
+      rootOrderCount += 1;
+      if (
+        order.planId.toLowerCase() === rootPlanLower &&
+        order.orderId.toLowerCase() === rootOrderLower
+      ) {
+        matchingRootOrderFound = true;
+      }
+    }
+    for (const milestone of order.milestones) {
+      if (isNonZeroAddress(milestone.submitter)) {
+        milestoneSubmitters.add(milestone.submitter.toLowerCase());
+      }
+    }
+  }
+
+  if (pack.orders.length === 0 || rootOrderCount === 0 || !matchingRootOrderFound) {
+    errors.push("pack_missing_root_order");
+  }
+  if (rootOrderCount > 1) {
+    errors.push("pack_duplicate_root_order");
+  }
+  if (pack.participants.length === 0) {
+    errors.push("pack_missing_participants");
+  }
+
+  const participantAccountSet = new Set<string>();
+  for (const participant of pack.participants) {
+    if (participant.account !== undefined && isNonZeroAddress(participant.account)) {
+      participantAccountSet.add(participant.account.toLowerCase());
+    }
+    if (
+      participant.roles.length === 0 &&
+      (participant.account === undefined ||
+        !milestoneSubmitters.has(participant.account.toLowerCase()))
+    ) {
+      errors.push(`pack_orphan_participant:${participant.sid}`);
+    }
+    for (const role of participant.roles) {
+      const roleOrderKey = `${role.planId.toLowerCase()}:${role.orderId.toLowerCase()}`;
+      if (!orderKeySet.has(roleOrderKey)) {
+        errors.push(`pack_orphan_participant_role:${participant.sid}:${role.planId}:${role.orderId}`);
+      }
+    }
+  }
+
+  for (const fp of pack.documentFingerprints) {
+    const fpOrderKey = `${fp.planId.toLowerCase()}:${fp.orderId.toLowerCase()}`;
+    if (!orderKeySet.has(fpOrderKey)) {
+      errors.push(`pack_orphan_document_fingerprint:${fp.planId}:${fp.orderId}`);
+    }
+  }
+
+  const allowedDockSubmitterLower =
+    options?.chainVerification?.dockControllerAddress !== undefined &&
+    isNonZeroAddress(options.chainVerification.dockControllerAddress)
+      ? options.chainVerification.dockControllerAddress.toLowerCase()
+      : undefined;
+
+  for (const order of pack.orders) {
+    for (const milestone of order.milestones) {
+      if (!isNonZeroAddress(milestone.submitter)) {
+        continue;
+      }
+      const submitterLower = milestone.submitter.toLowerCase();
+      if (
+        !participantAccountSet.has(submitterLower) &&
+        submitterLower !== allowedDockSubmitterLower
+      ) {
+        const stageRef = milestone.stageId ?? milestone.sourceId;
+        errors.push(
+          `milestone_submitter_not_in_participants:${order.planId}:${order.orderId}:${stageRef}`,
+        );
+      }
+    }
+  }
+
+  let chainFacts: ChainFactsVerificationOutput | undefined;
+  let chainFactsVerified = false;
+  if (options?.chainVerification !== undefined) {
+    chainFacts = await verifyChainFacts(pack, options.chainVerification);
+    errors.push(...chainFacts.errors);
+    chainFactsVerified = chainFacts.errors.length === 0;
   }
 
   const planByIdLower = new Map<string, StoreComplianceProofPack["plans"][number]>();
@@ -1731,13 +2279,18 @@ export async function verifyComplianceProofPack(
       }
     }
 
-    const planEffectiveAsOf = options?.asOf ?? derivePlanOrderAsOf(pack, plan.planId);
+    const planEffectiveAsOf =
+      options?.asOf ?? derivePlanOrderAsOf(pack, plan.planId, chainFacts);
     const planAttestationOptions: VerifyComplianceOptions = {
       ...options,
       ...(planEffectiveAsOf !== undefined ? { asOf: planEffectiveAsOf } : {}),
     };
 
-    let hasTrustedValidKyz = false;
+    const evaluatedKyzs: Array<{
+      readonly attestation: StoreZhixuAttestation;
+      readonly detailed: DetailedAttestationResult<ZhixuAttestationVerificationResult>;
+    }> = [];
+
     for (const attestation of plan.attestations) {
       const detailed = await verifyZhixuAttestationDetailed(
         {
@@ -1750,33 +2303,37 @@ export async function verifyComplianceProofPack(
             : {}),
         },
         planAttestationOptions,
+        { requireAsOfForExpiring: true },
       );
+      if (detailed.result.onChainRevokedAt !== undefined && detailed.result.expectedUid !== undefined) {
+        recordRevokedUid(detailed.result.expectedUid);
+      }
+      evaluatedKyzs.push({ attestation, detailed });
+    }
+
+    const latestKyzRevocationByCa = computeLatestSignedRevocationVersionByCa(
+      evaluatedKyzs.map(({ attestation, detailed }) => ({
+        caAddress: attestation.attesterAccount,
+        version: attestation.version,
+        attestedAt: attestation.attestedAt,
+        signatureValid: detailed.signatureValid,
+        uidValid: detailed.uidValid,
+        signedStatus: detailed.signedStatus,
+      })),
+      planEffectiveAsOf,
+    );
+
+    let hasTrustedValidKyz = false;
+    for (const { attestation, detailed } of evaluatedKyzs) {
       const { result } = detailed;
-      if (result.onChainRevokedAt !== undefined && result.expectedUid !== undefined) {
-        recordRevokedUid(result.expectedUid);
-      }
-
-      for (const err of result.errors) {
-        if (isGlobalOptionError(err)) {
-          pushUnique(errors, err);
-          continue;
-        }
-        if (trustedCaWhitelist.kind === "present") {
-          if (isLifecycleError(err)) {
-            if (result.trusted === true && err === "zhixu_attestation_revoked_onchain") {
-              errors.push(
-                formatKyzPackError(err, plan.planId, attestation.version, result.expectedUid),
-              );
-            }
-            continue;
-          }
-        }
-        errors.push(formatKyzPackError(err, plan.planId, attestation.version, result.expectedUid));
-      }
-
       if (
         trustedCaWhitelist.kind === "present" &&
         result.trusted === true &&
+        !isSupersededBySignedRevocation(
+          attestation.attesterAccount,
+          attestation.version,
+          latestKyzRevocationByCa,
+        ) &&
         isAttestationActiveAtAsOf({
           valid: result.valid,
           signedStatus: detailed.signedStatus,
@@ -1787,33 +2344,91 @@ export async function verifyComplianceProofPack(
           ...(result.onChainRevokedAt !== undefined
             ? { rpcOnChainRevokedAt: result.onChainRevokedAt }
             : {}),
-          ...(detailed.effectiveAsOf !== undefined ? { effectiveAsOf: detailed.effectiveAsOf } : {}),
+          ...(detailed.effectiveAsOf !== undefined ? { asOf: detailed.effectiveAsOf.seconds } : {}),
         })
       ) {
         hasTrustedValidKyz = true;
       }
     }
 
-    if (trustedCaWhitelist.kind === "present" && !hasTrustedValidKyz) {
-      untrustedPlanIds.push(plan.planId);
-      errors.push(`plan_no_trusted_kyz:${plan.planId}`);
+    for (const { attestation, detailed } of evaluatedKyzs) {
+      const { result } = detailed;
+      for (const err of result.errors) {
+        if (isGlobalOptionError(err)) {
+          pushUnique(errors, err);
+          continue;
+        }
+        if (trustedCaWhitelist.kind === "present") {
+          if (result.trusted === false) {
+            if (isNonFatalUntrustedCaError(err)) {
+              continue;
+            }
+          } else if (result.trusted === true) {
+            if (isLifecycleError(err)) {
+              if (err === "zhixu_attestation_revoked_onchain") {
+                errors.push(
+                  formatKyzPackError(err, plan.planId, attestation.version, result.expectedUid),
+                );
+              }
+              continue;
+            }
+            if (err === "zhixu_attestation_descriptor_hash_mismatch" && hasTrustedValidKyz) {
+              continue;
+            }
+            if (err === "as_of_required_for_expiring_attestation") {
+              pushUnique(errors, err);
+              continue;
+            }
+          }
+        } else if (err === "as_of_required_for_expiring_attestation") {
+          pushUnique(errors, err);
+          continue;
+        }
+        errors.push(formatKyzPackError(err, plan.planId, attestation.version, result.expectedUid));
+      }
+    }
+
+    if (trustedCaWhitelist.kind === "present") {
+      if (hasTrustedValidKyz) {
+        if (trustedCaChecked) {
+          const planIdLower = plan.planId.toLowerCase() as Hex;
+          if (!trustedPlanIdSet.has(planIdLower)) {
+            trustedPlanIdSet.add(planIdLower);
+            trustedPlanIds.push(planIdLower);
+          }
+        }
+      } else {
+        untrustedPlanIds.push(plan.planId);
+        errors.push(`plan_no_trusted_kyz:${plan.planId}`);
+      }
     }
   }
 
+  const checkedMissingPlanIds = new Set<string>();
+  const ensurePlanPresent = (planId: Hex): void => {
+    const key = planId.toLowerCase();
+    if (planByIdLower.has(key) || checkedMissingPlanIds.has(key)) {
+      return;
+    }
+    checkedMissingPlanIds.add(key);
+    errors.push(`pack_missing_plan:${planId}`);
+    if (trustedCaWhitelist.kind === "present") {
+      if (!untrustedPlanIds.some((id) => id.toLowerCase() === key)) {
+        untrustedPlanIds.push(planId);
+        errors.push(`plan_no_trusted_kyz:${planId}`);
+      }
+    }
+  };
+  ensurePlanPresent(pack.rootOrder.planId);
   for (const order of pack.orders) {
+    ensurePlanPresent(order.planId);
     const plan = planByIdLower.get(order.planId.toLowerCase());
-    if (plan !== undefined) {
-      if (
-        order.planHash !== undefined &&
-        order.planHash.toLowerCase() !== plan.planHash.toLowerCase()
-      ) {
-        errors.push(`order_plan_hash_mismatch:${order.planId}:${order.orderId}`);
-      }
-    } else if (trustedCaWhitelist.kind === "present") {
-      if (!untrustedPlanIds.some((id) => id.toLowerCase() === order.planId.toLowerCase())) {
-        untrustedPlanIds.push(order.planId);
-        errors.push(`plan_no_trusted_kyz:${order.planId}`);
-      }
+    if (
+      plan !== undefined &&
+      order.planHash !== undefined &&
+      order.planHash.toLowerCase() !== plan.planHash.toLowerCase()
+    ) {
+      errors.push(`order_plan_hash_mismatch:${order.planId}:${order.orderId}`);
     }
   }
 
@@ -1833,13 +2448,18 @@ export async function verifyComplianceProofPack(
       }
     }
 
-    const participantEffectiveAsOf = options?.asOf ?? deriveParticipantOrderAsOf(pack, participant);
+    const participantEffectiveAsOf =
+      options?.asOf ?? deriveParticipantOrderAsOf(pack, participant, chainFacts);
     const participantKybOptions: VerifyComplianceOptions = {
       ...options,
       ...(participantEffectiveAsOf !== undefined ? { asOf: participantEffectiveAsOf } : {}),
     };
 
-    let hasTrustedValidKyb = false;
+    const evaluatedKybs: Array<{
+      readonly kyb: StoreSupplierKybAttestation;
+      readonly detailed: DetailedAttestationResult<SupplierKybAttestationVerificationResult>;
+    }> = [];
+
     for (const kyb of participant.kybAttestations) {
       const detailed = await verifySupplierKybAttestationDetailed(
         {
@@ -1848,33 +2468,37 @@ export async function verifyComplianceProofPack(
           attestation: kyb,
         },
         participantKybOptions,
+        { requireAsOfForExpiring: true },
       );
+      if (detailed.result.onChainRevokedAt !== undefined && detailed.result.expectedUid !== undefined) {
+        recordRevokedUid(detailed.result.expectedUid);
+      }
+      evaluatedKybs.push({ kyb, detailed });
+    }
+
+    const latestKybRevocationByCa = computeLatestSignedRevocationVersionByCa(
+      evaluatedKybs.map(({ kyb, detailed }) => ({
+        caAddress: kyb.registrarAccount,
+        version: kyb.version,
+        attestedAt: kyb.attestedAt,
+        signatureValid: detailed.signatureValid,
+        uidValid: detailed.uidValid,
+        signedStatus: detailed.signedStatus,
+      })),
+      participantEffectiveAsOf,
+    );
+
+    let hasTrustedValidKyb = false;
+    for (const { kyb, detailed } of evaluatedKybs) {
       const { result } = detailed;
-      if (result.onChainRevokedAt !== undefined && result.expectedUid !== undefined) {
-        recordRevokedUid(result.expectedUid);
-      }
-
-      for (const err of result.errors) {
-        if (isGlobalOptionError(err)) {
-          pushUnique(errors, err);
-          continue;
-        }
-        if (trustedCaWhitelist.kind === "present") {
-          if (isLifecycleError(err)) {
-            if (result.trusted === true && err === "kyb_revoked_onchain") {
-              errors.push(
-                formatKybPackError(err, participant.sid, kyb.version, result.expectedUid),
-              );
-            }
-            continue;
-          }
-        }
-        errors.push(formatKybPackError(err, participant.sid, kyb.version, result.expectedUid));
-      }
-
       if (
         trustedCaWhitelist.kind === "present" &&
         result.trusted === true &&
+        !isSupersededBySignedRevocation(
+          kyb.registrarAccount,
+          kyb.version,
+          latestKybRevocationByCa,
+        ) &&
         isAttestationActiveAtAsOf({
           valid: result.valid,
           signedStatus: detailed.signedStatus,
@@ -1885,30 +2509,78 @@ export async function verifyComplianceProofPack(
           ...(result.onChainRevokedAt !== undefined
             ? { rpcOnChainRevokedAt: result.onChainRevokedAt }
             : {}),
-          ...(detailed.effectiveAsOf !== undefined ? { effectiveAsOf: detailed.effectiveAsOf } : {}),
+          ...(detailed.effectiveAsOf !== undefined ? { asOf: detailed.effectiveAsOf.seconds } : {}),
         })
       ) {
         hasTrustedValidKyb = true;
       }
     }
 
-    if (trustedCaWhitelist.kind === "present" && !hasTrustedValidKyb) {
-      untrustedParticipantSids.push(participant.sid);
-      errors.push(`participant_no_trusted_kyb:${participant.sid}`);
+    for (const { kyb, detailed } of evaluatedKybs) {
+      const { result } = detailed;
+      for (const err of result.errors) {
+        if (isGlobalOptionError(err)) {
+          pushUnique(errors, err);
+          continue;
+        }
+        if (trustedCaWhitelist.kind === "present") {
+          if (result.trusted === false) {
+            if (isNonFatalUntrustedCaError(err)) {
+              continue;
+            }
+          } else if (result.trusted === true) {
+            if (isLifecycleError(err)) {
+              if (err === "kyb_revoked_onchain") {
+                errors.push(
+                  formatKybPackError(err, participant.sid, kyb.version, result.expectedUid),
+                );
+              }
+              continue;
+            }
+            if (err === "as_of_required_for_expiring_attestation") {
+              pushUnique(errors, err);
+              continue;
+            }
+          }
+        } else if (err === "as_of_required_for_expiring_attestation") {
+          pushUnique(errors, err);
+          continue;
+        }
+        errors.push(formatKybPackError(err, participant.sid, kyb.version, result.expectedUid));
+      }
+    }
+
+    if (trustedCaWhitelist.kind === "present") {
+      if (hasTrustedValidKyb) {
+        if (trustedCaChecked) {
+          const sidLower = participant.sid.toLowerCase() as Hex;
+          if (!trustedParticipantSidSet.has(sidLower)) {
+            trustedParticipantSidSet.add(sidLower);
+            trustedParticipantSids.push(sidLower);
+          }
+        }
+      } else {
+        untrustedParticipantSids.push(participant.sid);
+        errors.push(`participant_no_trusted_kyb:${participant.sid}`);
+      }
     }
   }
 
   for (const receipt of disclosureReceipts) {
+    const contextErrors: string[] = [];
     if (receipt.chainId !== pack.chainId) {
-      errors.push("disclosure_receipt_chain_id_mismatch");
+      contextErrors.push("disclosure_receipt_chain_id_mismatch");
     }
     if (receipt.scope !== "profile") {
-      errors.push("disclosure_receipt_scope_mismatch");
+      contextErrors.push("disclosure_receipt_scope_mismatch");
     }
     if (!receiptMatchesPackOrderContext(pack, receipt)) {
-      errors.push("disclosure_receipt_order_context_mismatch");
+      contextErrors.push("disclosure_receipt_order_context_mismatch");
     }
     const receiptCheck = await verifyDisclosureReceiptInclusion(receipt, options);
+    for (const err of contextErrors) {
+      errors.push(err);
+    }
     if (!receiptCheck.valid) {
       for (const err of receiptCheck.errors) {
         if (err === "invalid_anchor_verification_options") {
@@ -1918,16 +2590,31 @@ export async function verifyComplianceProofPack(
         }
       }
     }
-    if (receiptCheck.anchoredAt !== undefined) {
-      disclosureReceiptAnchoredAtById[receipt.receiptId.toLowerCase()] = receiptCheck.anchoredAt;
-    }
-  }
 
-  let chainFactsVerified = false;
-  if (options?.chainVerification !== undefined) {
-    const chainErrors = await verifyChainFacts(pack, options.chainVerification);
-    errors.push(...chainErrors);
-    chainFactsVerified = chainErrors.length === 0;
+    const receiptIdKey = receipt.receiptId.toLowerCase();
+    const combinedErrors = [...contextErrors, ...receiptCheck.errors];
+    const existingResult = disclosureReceiptVerificationsById[receiptIdKey];
+    if (existingResult === undefined) {
+      disclosureReceiptVerificationsById[receiptIdKey] = {
+        valid: combinedErrors.length === 0,
+        errors: combinedErrors,
+        ...(receiptCheck.anchoredAt !== undefined ? { anchoredAt: receiptCheck.anchoredAt } : {}),
+      };
+    } else {
+      const mergedErrors = [...existingResult.errors];
+      for (const err of combinedErrors) {
+        pushUnique(mergedErrors, err);
+      }
+      const anchoredAt = receiptCheck.anchoredAt ?? existingResult.anchoredAt;
+      disclosureReceiptVerificationsById[receiptIdKey] = {
+        valid: existingResult.valid && combinedErrors.length === 0,
+        errors: mergedErrors,
+        ...(anchoredAt !== undefined ? { anchoredAt } : {}),
+      };
+    }
+    if (receiptCheck.anchoredAt !== undefined) {
+      disclosureReceiptAnchoredAtById[receiptIdKey] = receiptCheck.anchoredAt;
+    }
   }
 
   return {
@@ -1936,9 +2623,13 @@ export async function verifyComplianceProofPack(
     computedPackHash,
     onChainRevokedUids,
     chainFactsVerified,
+    trustedCaChecked,
+    trustedPlanIds,
+    trustedParticipantSids,
     untrustedParticipantSids,
     untrustedPlanIds,
     disclosureReceiptAnchoredAtById,
+    disclosureReceiptVerificationsById,
   };
 }
 

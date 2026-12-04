@@ -12,6 +12,7 @@ import {
   normalizeBytes32,
 } from "@uvp-eth/protocol-bindings";
 import {
+  ZERO_ADDRESS,
   ZERO_BYTES32,
   normalizeZhixuRegistryChainId,
   type StoreSupplierKybAttestation,
@@ -19,7 +20,11 @@ import {
 } from "@zhixu-store/contract";
 import type { Address, Hex } from "viem";
 import {
+  computeLatestSignedRevocationVersionByCa,
+  isAttestationActiveAtAsOf,
+  isSupersededBySignedRevocation,
   verifySupplierKybAttestation,
+  verifySupplierKybAttestationCrypto,
   verifySupplierProfile,
   type SupplierKybAttestationVerificationResult,
   type SupplierProfileVerificationResult,
@@ -176,15 +181,18 @@ function compareProfilesDescending(
   return left.signature.toLowerCase().localeCompare(right.signature.toLowerCase());
 }
 
+const DECIMAL_RE = /^[0-9]+$/u;
+
 function kybDedupeKey(attestation: StoreSupplierKybAttestation): string {
-  return [
-    attestation.attestationUid.toLowerCase(),
-    attestation.registrarAccount.toLowerCase(),
-    String(attestation.version),
-    attestation.status,
-    attestation.onChainRevokedAt ?? "",
-    attestation.signature.toLowerCase(),
-  ].join(":");
+  return attestation.attestationUid.toLowerCase();
+}
+
+function hasPositiveOnChainRevokedAt(attestation: StoreSupplierKybAttestation): boolean {
+  return (
+    attestation.onChainRevokedAt !== undefined &&
+    DECIMAL_RE.test(attestation.onChainRevokedAt) &&
+    BigInt(attestation.onChainRevokedAt) > 0n
+  );
 }
 
 function profileDedupeKey(profile: StoreSupplierProfile): string {
@@ -229,7 +237,7 @@ export async function getSupplierKybTrustState(
   let reachableStoreCount = 0;
   const observedAccounts = new Set<Address>();
   const profilesByKey = new Map<string, StoreSupplierProfile>();
-  const kybsByKey = new Map<string, StoreSupplierKybAttestation>();
+  const kybCopiesByUid = new Map<string, StoreSupplierKybAttestation[]>();
 
   const readOptions =
     params.minBlock !== undefined ? { minBlock: params.minBlock } : undefined;
@@ -302,9 +310,12 @@ export async function getSupplierKybTrustState(
     }
 
     for (const kyb of projection.kybAttestations) {
-      const key = kybDedupeKey(kyb);
-      if (!kybsByKey.has(key)) {
-        kybsByKey.set(key, kyb);
+      const uidKey = kybDedupeKey(kyb);
+      const list = kybCopiesByUid.get(uidKey);
+      if (list === undefined) {
+        kybCopiesByUid.set(uidKey, [kyb]);
+      } else {
+        list.push(kyb);
       }
     }
   }
@@ -337,13 +348,70 @@ export async function getSupplierKybTrustState(
     }
   }
 
+  const hasLightRpcAnchor = Boolean(
+    params.verifyOptions?.publicClient &&
+      params.verifyOptions?.anchorAddress !== undefined &&
+      params.verifyOptions.anchorAddress.toLowerCase() !== ZERO_ADDRESS,
+  );
+
+  const sortedUidEntries = [...kybCopiesByUid.entries()].sort(([leftUid], [rightUid]) =>
+    leftUid.localeCompare(rightUid),
+  );
+
+  const mergedKybs: StoreSupplierKybAttestation[] = await Promise.all(
+    sortedUidEntries.map(async ([, copies]) => {
+      const cryptoEvaluated = await Promise.all(
+        copies.map(async (copy) => ({
+          attestation: copy,
+          crypto: await verifySupplierKybAttestationCrypto(
+            { chainId, sid, attestation: copy },
+            params.verifyOptions,
+          ),
+        })),
+      );
+      const validCopies = cryptoEvaluated.filter(
+        ({ crypto }) => crypto.uidValid && crypto.signatureValid,
+      );
+      if (validCopies.length === 0) {
+        return copies[0]!;
+      }
+
+      const signedRevocation = validCopies.find(
+        ({ crypto }) => crypto.signedStatus === "revoked",
+      );
+      if (signedRevocation !== undefined) {
+        return signedRevocation.attestation;
+      }
+
+      if (hasLightRpcAnchor) {
+        const base = validCopies[0]!.attestation;
+        const { onChainRevokedAt: _ignored, ...rest } = base;
+        return { ...rest, status: "attested" as const };
+      }
+
+      let earliestRevokedCopy: StoreSupplierKybAttestation | undefined;
+      let earliestRevokedAt: bigint | undefined;
+      for (const { attestation } of validCopies) {
+        if (!hasPositiveOnChainRevokedAt(attestation)) {
+          continue;
+        }
+        const ts = BigInt(attestation.onChainRevokedAt!);
+        if (earliestRevokedAt === undefined || ts < earliestRevokedAt) {
+          earliestRevokedAt = ts;
+          earliestRevokedCopy = attestation;
+        }
+      }
+      return earliestRevokedCopy ?? validCopies[0]!.attestation;
+    }),
+  );
+
   const kybVerifyOptions: VerifyComplianceOptions = {
     ...params.verifyOptions,
     trustedCaAddresses,
     ...(params.asOf !== undefined ? { asOf: params.asOf } : {}),
   };
 
-  const sortedKybs = [...kybsByKey.values()].sort((left, right) => {
+  const sortedKybs = mergedKybs.sort((left, right) => {
     const uidCmp = left.attestationUid.toLowerCase().localeCompare(right.attestationUid.toLowerCase());
     if (uidCmp !== 0) {
       return uidCmp;
@@ -368,32 +436,43 @@ export async function getSupplierKybTrustState(
     }),
   );
 
-  const latestSignedRevocationVersionByRegistrar = new Map<string, number>();
-  for (const { attestation, verification } of rawVerified) {
-    if (
-      verification.valid &&
-      attestation.status === "revoked" &&
-      attestation.onChainRevokedAt === undefined
-    ) {
-      const registrarKey = attestation.registrarAccount.toLowerCase();
-      const prev = latestSignedRevocationVersionByRegistrar.get(registrarKey);
-      if (prev === undefined || attestation.version > prev) {
-        latestSignedRevocationVersionByRegistrar.set(registrarKey, attestation.version);
-      }
-    }
-  }
+  const latestSignedRevocationVersionByRegistrar = computeLatestSignedRevocationVersionByCa(
+    rawVerified.map(({ attestation, verification }) => ({
+      caAddress: attestation.registrarAccount,
+      version: attestation.version,
+      attestedAt: attestation.attestedAt,
+      signatureValid: verification.signedStatus !== undefined,
+      uidValid:
+        verification.expectedUid !== undefined &&
+        !verification.errors.includes("kyb_uid_mismatch") &&
+        !verification.errors.includes("kyb_uid_invalid"),
+      signedStatus: verification.signedStatus,
+    })),
+    params.asOf,
+  );
 
   const verifiedAttestations: VerifiedSupplierKybAttestationEntry[] = rawVerified.map(
     ({ attestation, verification }) => {
-      const registrarKey = attestation.registrarAccount.toLowerCase();
-      const revokedVersion = latestSignedRevocationVersionByRegistrar.get(registrarKey);
-      const supersededBySignedRevocation =
-        revokedVersion !== undefined && revokedVersion > attestation.version;
+      const supersededBySignedRevocation = isSupersededBySignedRevocation(
+        attestation.registrarAccount,
+        attestation.version,
+        latestSignedRevocationVersionByRegistrar,
+      );
       const active =
-        verification.valid &&
         verification.trusted === true &&
-        attestation.status === "attested" &&
-        !supersededBySignedRevocation;
+        !supersededBySignedRevocation &&
+        isAttestationActiveAtAsOf({
+          valid: verification.valid,
+          signedStatus: verification.signedStatus,
+          wireStatus: attestation.status,
+          ...(attestation.onChainRevokedAt !== undefined
+            ? { wireOnChainRevokedAt: attestation.onChainRevokedAt }
+            : {}),
+          ...(verification.onChainRevokedAt !== undefined
+            ? { rpcOnChainRevokedAt: verification.onChainRevokedAt }
+            : {}),
+          ...(params.asOf !== undefined ? { asOf: params.asOf } : {}),
+        });
       return { attestation, verification, active };
     },
   );

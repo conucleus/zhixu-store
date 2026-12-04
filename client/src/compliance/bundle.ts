@@ -13,14 +13,14 @@ import type {
   ChainProvenance,
   ChainSupplierOnChainStatus,
 } from "@uvp-eth/chain-read-contract";
-import { normalizeBytes32 } from "@uvp-eth/protocol-bindings";
+import { COMPLIANCE_ANCHOR_ABI, normalizeBytes32 } from "@uvp-eth/protocol-bindings";
 import {
   COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
+  ZERO_ADDRESS,
   ZERO_BYTES32,
   buildZhixuRecordTypedData,
   computeCanonicalPayloadHash,
   decodeStoreComplianceProofPack,
-  isValidHexSignature,
   type StoreComplianceProofDocumentFingerprint,
   type StoreComplianceProofMilestone,
   type StoreComplianceProofOrder,
@@ -36,16 +36,18 @@ import {
   type StoreZhixuDescriptor,
 } from "@zhixu-store/contract";
 import {
-  hashTypedData,
   keccak256,
   toHex,
-  verifyTypedData,
   type Address,
   type Hex,
 } from "viem";
 import {
   verifyComplianceProofPack,
+  verifyDisclosureReceiptCrypto,
+  verifySupplierKybAttestationCrypto,
   verifySupplierProfile,
+  verifyTypedDataSignature,
+  verifyZhixuAttestationCrypto,
   type ComplianceProofPackVerificationResult,
   type VerifyComplianceOptions,
 } from "../store-read/verify.js";
@@ -71,6 +73,7 @@ const DEFAULT_MAX_DEPTH = 8;
 const MAX_ALLOWED_DEPTH = 16;
 const DEFAULT_MAX_ORDERS = 64;
 const MAX_ALLOWED_ORDERS = 128;
+const MAX_QUERY_BATCH_SIZE = 100;
 const MAX_UINT256 = (1n << 256n) - 1n;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/u;
 const SHORT_HEX_RE = /^0x[0-9a-fA-F]{1,63}$/u;
@@ -270,6 +273,8 @@ export interface AssembleMultiStoreComplianceBundleParams extends FederatedStore
 export interface MultiStoreComplianceBundleResult {
   readonly bundle: ComplianceBundle;
   readonly storeErrors: readonly FederatedStoreError[];
+  readonly truncated: boolean;
+  readonly truncationReasons: readonly string[];
 }
 
 export function complianceDocumentContentKey(entry: {
@@ -324,7 +329,7 @@ async function runFilePayloadVerifier(
       stageId: fingerprint.stageId,
       fileKey: fingerprint.fileKey,
     });
-    if (matched) {
+    if (matched === true) {
       return { matched: true };
     }
     return { matched: false, error: `document_content_mismatch:${key}` };
@@ -507,10 +512,12 @@ export async function verifyComplianceBundle(
 
   const fingerprintPayloads = new Map<string, string>();
   for (const fingerprint of bundle.rawProofPack.documentFingerprints) {
-    fingerprintPayloads.set(
-      complianceDocumentContentKey(fingerprint),
-      fingerprint.payload.toLowerCase(),
-    );
+    const key = complianceDocumentContentKey(fingerprint);
+    if (fingerprintPayloads.has(key)) {
+      errors.push(`bundle_document_fingerprint_duplicate:${key}`);
+      continue;
+    }
+    fingerprintPayloads.set(key, fingerprint.payload.toLowerCase());
   }
 
   if (bundle.presentation?.fileResources !== undefined) {
@@ -731,16 +738,11 @@ async function selectBestPlanDescriptor(params: {
   }
   const sorted = [...deduped.values()].sort(compareDescriptorsDescending);
 
-  let contractSigFallback: StoreZhixuDescriptor | undefined;
-
   for (const candidate of sorted) {
     if (
       params.publisher !== undefined &&
       candidate.registeredBy.toLowerCase() !== params.publisher.toLowerCase()
     ) {
-      continue;
-    }
-    if (!isValidHexSignature(candidate.signature)) {
       continue;
     }
     try {
@@ -760,44 +762,26 @@ async function selectBestPlanDescriptor(params: {
         registeredBy: candidate.registeredBy,
       });
 
-      if (candidate.signature.length === 132) {
-        const eoaOk = await verifyTypedData({
+      const verdict = await verifyTypedDataSignature(
+        {
           address: typed.message.registeredBy,
           domain: typed.domain,
           types: typed.types,
           primaryType: typed.primaryType,
           message: typed.message,
           signature: candidate.signature,
-        });
-        if (eoaOk) {
-          return candidate;
-        }
-      }
-
-      if (params.verifyOptions?.eip1271Verifier !== undefined) {
-        const digest = hashTypedData({
-          domain: typed.domain,
-          types: typed.types,
-          primaryType: typed.primaryType,
-          message: typed.message,
-        });
-        const ok = await params.verifyOptions.eip1271Verifier({
-          account: typed.message.registeredBy,
-          digest,
-          signature: candidate.signature,
-        });
-        if (ok) {
-          return candidate;
-        }
-      } else if (candidate.signature.length !== 132 && contractSigFallback === undefined) {
-        contractSigFallback = candidate;
+        },
+        params.verifyOptions,
+      );
+      if (verdict === "valid") {
+        return candidate;
       }
     } catch {
       continue;
     }
   }
 
-  return contractSigFallback;
+  return undefined;
 }
 
 async function selectBestSupplierProfile(params: {
@@ -820,8 +804,6 @@ async function selectBestSupplierProfile(params: {
   }
   const sorted = [...deduped.values()].sort(compareProfilesDescending);
 
-  let eip1271Fallback: StoreSupplierProfile | undefined;
-
   for (const candidate of sorted) {
     const check = await verifySupplierProfile(
       {
@@ -835,31 +817,146 @@ async function selectBestSupplierProfile(params: {
     if (check.valid) {
       return candidate;
     }
-    if (
-      eip1271Fallback === undefined &&
-      check.errors.length === 1 &&
-      check.errors[0] === "profile_eip1271_rpc_required"
-    ) {
-      eip1271Fallback = candidate;
-    }
   }
 
-  return eip1271Fallback;
+  return undefined;
 }
 
-function shouldReplaceAttestation<
+function chunkArray<T>(items: readonly T[], chunkSize: number): readonly (readonly T[])[] {
+  if (items.length === 0) {
+    return [];
+  }
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+function chunkOptionalFilter(
+  items: readonly string[] | undefined,
+  chunkSize: number,
+): readonly (readonly string[] | undefined)[] {
+  if (items === undefined) {
+    return [undefined];
+  }
+  if (items.length === 0) {
+    return [[]];
+  }
+  return chunkArray(items, chunkSize);
+}
+
+function pushUnique(target: string[], item: string): void {
+  if (!target.includes(item)) {
+    target.push(item);
+  }
+}
+
+interface VerifiedAttestationEntry<
   T extends { readonly status: "attested" | "revoked"; readonly onChainRevokedAt?: string },
->(existing: T, incoming: T): boolean {
-  if (existing.onChainRevokedAt === undefined && incoming.onChainRevokedAt !== undefined) {
-    return true;
+> {
+  readonly attestation: T;
+  readonly signedStatus: "attested" | "revoked";
+  readonly chainVerifiedRevocation: boolean;
+}
+
+function parseNonNegativeBigIntValue(raw: unknown): bigint | undefined {
+  if (typeof raw === "bigint") {
+    return raw >= 0n ? raw : undefined;
   }
-  if (existing.onChainRevokedAt !== undefined && incoming.onChainRevokedAt === undefined) {
-    return false;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : undefined;
   }
-  if (existing.status === "attested" && incoming.status === "revoked") {
-    return true;
+  if (typeof raw === "string" && DECIMAL_RE.test(raw)) {
+    return BigInt(raw);
   }
-  return false;
+  return undefined;
+}
+
+async function verifyClaimedOnChainRevocation(params: {
+  readonly caAddress: Address;
+  readonly uid: Hex;
+  readonly claimedRevokedAt: string;
+  readonly verifyOptions?: VerifyComplianceOptions;
+}): Promise<"verified" | "forged" | "unchecked"> {
+  const client = params.verifyOptions?.publicClient;
+  const anchorAddress = params.verifyOptions?.anchorAddress;
+  if (
+    client === undefined ||
+    anchorAddress === undefined ||
+    anchorAddress.toLowerCase() === ZERO_ADDRESS
+  ) {
+    return "unchecked";
+  }
+  if (!DECIMAL_RE.test(params.claimedRevokedAt)) {
+    return "forged";
+  }
+  try {
+    const rawRevoked = await client.readContract({
+      address: anchorAddress,
+      abi: COMPLIANCE_ANCHOR_ABI,
+      functionName: "attestationRevokedAt",
+      args: [params.caAddress, params.uid],
+    });
+    const parsed = parseNonNegativeBigIntValue(rawRevoked);
+    if (parsed === undefined || parsed === 0n || parsed !== BigInt(params.claimedRevokedAt)) {
+      return "forged";
+    }
+    return "verified";
+  } catch {
+    return "unchecked";
+  }
+}
+
+function mergeVerifiedAttestation<
+  T extends {
+    readonly attestationUid: Hex;
+    readonly status: "attested" | "revoked";
+    readonly onChainRevokedAt?: string;
+  },
+>(params: {
+  readonly map: Map<string, VerifiedAttestationEntry<T>>;
+  readonly incoming: VerifiedAttestationEntry<T>;
+}): { readonly conflictMessage?: string } {
+  const uidKey = params.incoming.attestation.attestationUid.toLowerCase();
+  const existing = params.map.get(uidKey);
+  if (existing === undefined) {
+    params.map.set(uidKey, params.incoming);
+    return {};
+  }
+
+  if (existing.signedStatus === "attested" && params.incoming.signedStatus === "revoked") {
+    params.map.set(uidKey, params.incoming);
+    return {};
+  }
+  if (existing.signedStatus === "revoked" && params.incoming.signedStatus === "attested") {
+    return {};
+  }
+
+  if (existing.attestation.onChainRevokedAt === params.incoming.attestation.onChainRevokedAt) {
+    if (!existing.chainVerifiedRevocation && params.incoming.chainVerifiedRevocation) {
+      params.map.set(uidKey, params.incoming);
+    }
+    return {};
+  }
+
+  if (params.incoming.chainVerifiedRevocation && !existing.chainVerifiedRevocation) {
+    params.map.set(uidKey, params.incoming);
+    return {};
+  }
+  if (existing.chainVerifiedRevocation && !params.incoming.chainVerifiedRevocation) {
+    return {};
+  }
+
+  if (
+    existing.attestation.onChainRevokedAt !== undefined &&
+    params.incoming.attestation.onChainRevokedAt === undefined
+  ) {
+    params.map.set(uidKey, params.incoming);
+  }
+  return {
+    conflictMessage: `conflicting unverified onChainRevokedAt for attestation ${uidKey}; verify with Light-RPC anchor`,
+  };
 }
 
 export async function assembleMultiStoreComplianceBundle(
@@ -894,11 +991,15 @@ export async function assembleMultiStoreComplianceBundle(
     freshness,
   );
   const root = rootOrderResp.order;
+  if (root.planId.toLowerCase() !== rootPlanId || root.orderId.toLowerCase() !== rootOrderId) {
+    throw new Error(`chain_order_target_mismatch:${rootPlanId}:${rootOrderId}`);
+  }
   const chainId = root.chainId;
 
   const visited = new Map<string, ChainOrderProjection>();
   const discoveryOrder: ChainOrderProjection[] = [root];
   visited.set(orderLookupKey(root.planId, root.orderId), root);
+  const truncationReasons: string[] = [];
 
   const queue: Array<{
     readonly order: ChainOrderProjection;
@@ -906,11 +1007,8 @@ export async function assembleMultiStoreComplianceBundle(
     readonly depth: number;
   }> = [{ order: root, direction: "root", depth: 0 }];
 
-  while (queue.length > 0 && visited.size < maxOrders) {
+  while (queue.length > 0) {
     const current = queue.shift()!;
-    if (current.depth >= maxDepth) {
-      continue;
-    }
 
     const candidates: Array<{
       readonly planId: Hex;
@@ -953,13 +1051,26 @@ export async function assembleMultiStoreComplianceBundle(
       }
     }
 
-    for (const candidate of candidates) {
-      if (visited.size >= maxOrders) {
-        break;
-      }
+    const unvisitedCandidates = candidates.filter(
+      (candidate) => !visited.has(orderLookupKey(candidate.planId, candidate.orderId)),
+    );
+    if (unvisitedCandidates.length === 0) {
+      continue;
+    }
+
+    if (current.depth >= maxDepth) {
+      pushUnique(truncationReasons, `max_depth_reached:${maxDepth}`);
+      continue;
+    }
+
+    for (const candidate of unvisitedCandidates) {
       const key = orderLookupKey(candidate.planId, candidate.orderId);
       if (visited.has(key)) {
         continue;
+      }
+      if (visited.size >= maxOrders) {
+        pushUnique(truncationReasons, `max_orders_reached:${maxOrders}`);
+        break;
       }
       let neighborResp: ChainOrderResponse;
       try {
@@ -970,11 +1081,28 @@ export async function assembleMultiStoreComplianceBundle(
         );
       } catch (error) {
         if (isChainNotFoundError(error)) {
+          pushUnique(
+            truncationReasons,
+            `linked_order_not_found:${candidate.planId.toLowerCase()}:${candidate.orderId.toLowerCase()}`,
+          );
           continue;
         }
         throw error;
       }
       const neighbor = neighborResp.order;
+      if (neighbor.chainId !== chainId) {
+        throw new Error(
+          `chain_neighbor_chain_id_mismatch:${candidate.planId.toLowerCase()}:${candidate.orderId.toLowerCase()}`,
+        );
+      }
+      if (
+        neighbor.planId.toLowerCase() !== candidate.planId.toLowerCase() ||
+        neighbor.orderId.toLowerCase() !== candidate.orderId.toLowerCase()
+      ) {
+        throw new Error(
+          `chain_neighbor_order_mismatch:${candidate.planId.toLowerCase()}:${candidate.orderId.toLowerCase()}`,
+        );
+      }
       const neighborKey = orderLookupKey(neighbor.planId, neighbor.orderId);
       if (visited.has(neighborKey)) {
         continue;
@@ -1018,16 +1146,6 @@ export async function assembleMultiStoreComplianceBundle(
 
   const uniquePlanIdsByLower = new Map<string, Hex>();
   const orderPlanHashByPlanIdLower = new Map<string, Hex>();
-  const rolesBySid = new Map<
-    string,
-    {
-      readonly sid: Hex;
-      assignmentAccount?: Address;
-      readonly roles: StoreComplianceProofParticipantRole[];
-      readonly roleKeys: Set<string>;
-    }
-  >();
-  const orderSidsByOrderKey = new Map<string, Set<Hex>>();
   const documentFingerprints: StoreComplianceProofDocumentFingerprint[] = [];
 
   for (const order of discoveryOrder) {
@@ -1037,46 +1155,6 @@ export async function assembleMultiStoreComplianceBundle(
     }
     if (order.planHash !== undefined && !orderPlanHashByPlanIdLower.has(planKey)) {
       orderPlanHashByPlanIdLower.set(planKey, order.planHash);
-    }
-
-    const oKey = orderLookupKey(order.planId, order.orderId);
-    let orderSidSet = orderSidsByOrderKey.get(oKey);
-    if (orderSidSet === undefined) {
-      orderSidSet = new Set<Hex>();
-      orderSidsByOrderKey.set(oKey, orderSidSet);
-    }
-
-    for (const assignment of Object.values(order.stageSupplierAssignments)) {
-      const sidNormalized = assignment.supplierId.toLowerCase() as Hex;
-      if (sidNormalized === ZERO_BYTES32) {
-        continue;
-      }
-      orderSidSet.add(sidNormalized);
-
-      let entry = rolesBySid.get(sidNormalized);
-      if (entry === undefined) {
-        entry = {
-          sid: sidNormalized,
-          ...(assignment.supplierAccount !== undefined
-            ? { assignmentAccount: assignment.supplierAccount.toLowerCase() as Address }
-            : {}),
-          roles: [],
-          roleKeys: new Set<string>(),
-        };
-        rolesBySid.set(sidNormalized, entry);
-      } else if (entry.assignmentAccount === undefined && assignment.supplierAccount !== undefined) {
-        entry.assignmentAccount = assignment.supplierAccount.toLowerCase() as Address;
-      }
-
-      const roleKey = `${order.planId.toLowerCase()}:${order.orderId.toLowerCase()}:${assignment.targetStageId.toLowerCase()}`;
-      if (!entry.roleKeys.has(roleKey)) {
-        entry.roleKeys.add(roleKey);
-        entry.roles.push({
-          planId: order.planId,
-          orderId: order.orderId,
-          stageId: assignment.targetStageId,
-        });
-      }
     }
 
     for (const stageFileMap of Object.values(order.stageFiles)) {
@@ -1100,80 +1178,219 @@ export async function assembleMultiStoreComplianceBundle(
   const sortedPlanIds = [...uniquePlanIdsByLower.values()].sort((left, right) =>
     left.toLowerCase().localeCompare(right.toLowerCase()),
   );
+
+  const onChainPlanBatches = await Promise.all(
+    chunkArray(sortedPlanIds, MAX_QUERY_BATCH_SIZE).map((planIdChunk) =>
+      params.chainReadClient.listPlans({
+        planIds: planIdChunk,
+        ...(freshness ?? {}),
+      }),
+    ),
+  );
+  const onChainPlanById = new Map<string, ChainOnChainPlan>();
+  for (const batch of onChainPlanBatches) {
+    for (const plan of batch) {
+      onChainPlanById.set(plan.planId.toLowerCase(), plan);
+    }
+  }
+
+  const rolesBySid = new Map<
+    string,
+    {
+      readonly sid: Hex;
+      assignmentAccount?: Address;
+      readonly roles: StoreComplianceProofParticipantRole[];
+      readonly roleKeys: Set<string>;
+    }
+  >();
+  const orderSidsByOrderKey = new Map<string, Set<Hex>>();
+
+  const registerRoleForOrder = (
+    order: ChainOrderProjection,
+    orderSidSet: Set<Hex>,
+    rawSid: Hex,
+    stageId: Hex,
+    supplierAccount?: Address,
+  ): void => {
+    const sidNormalized = rawSid.toLowerCase() as Hex;
+    if (sidNormalized === ZERO_BYTES32) {
+      return;
+    }
+    orderSidSet.add(sidNormalized);
+
+    let entry = rolesBySid.get(sidNormalized);
+    if (entry === undefined) {
+      entry = {
+        sid: sidNormalized,
+        ...(supplierAccount !== undefined
+          ? { assignmentAccount: supplierAccount.toLowerCase() as Address }
+          : {}),
+        roles: [],
+        roleKeys: new Set<string>(),
+      };
+      rolesBySid.set(sidNormalized, entry);
+    } else if (entry.assignmentAccount === undefined && supplierAccount !== undefined) {
+      entry.assignmentAccount = supplierAccount.toLowerCase() as Address;
+    }
+
+    const roleKey = `${order.planId.toLowerCase()}:${order.orderId.toLowerCase()}:${stageId.toLowerCase()}`;
+    if (!entry.roleKeys.has(roleKey)) {
+      entry.roleKeys.add(roleKey);
+      entry.roles.push({
+        planId: order.planId,
+        orderId: order.orderId,
+        stageId,
+      });
+    }
+  };
+
+  for (const order of discoveryOrder) {
+    const planKey = order.planId.toLowerCase();
+    const oKey = orderLookupKey(order.planId, order.orderId);
+    let orderSidSet = orderSidsByOrderKey.get(oKey);
+    if (orderSidSet === undefined) {
+      orderSidSet = new Set<Hex>();
+      orderSidsByOrderKey.set(oKey, orderSidSet);
+    }
+
+    const dynamicallyAssignedStages = new Set<string>();
+    for (const assignment of Object.values(order.stageSupplierAssignments)) {
+      const sidNormalized = assignment.supplierId.toLowerCase() as Hex;
+      if (sidNormalized === ZERO_BYTES32) {
+        continue;
+      }
+      dynamicallyAssignedStages.add(assignment.targetStageId.toLowerCase());
+      registerRoleForOrder(
+        order,
+        orderSidSet,
+        assignment.supplierId,
+        assignment.targetStageId,
+        assignment.supplierAccount,
+      );
+    }
+
+    const onChainPlan = onChainPlanById.get(planKey);
+    if (
+      onChainPlan !== undefined &&
+      onChainPlan.capabilityEnrichment !== "failed" &&
+      (order.planHash === undefined ||
+        onChainPlan.planHash.toLowerCase() === order.planHash.toLowerCase())
+    ) {
+      for (const binding of onChainPlan.supplierBindings) {
+        if (binding.kind !== "default") {
+          continue;
+        }
+        const stageLower = binding.stageId.toLowerCase();
+        if (stageLower === ZERO_BYTES32 || dynamicallyAssignedStages.has(stageLower)) {
+          continue;
+        }
+        registerRoleForOrder(order, orderSidSet, binding.supplierId, binding.stageId);
+      }
+    }
+  }
+
   const sortedParticipantSids = [...rolesBySid.keys()].sort() as Hex[];
 
-  const [onChainPlans, onChainSuppliers] = await Promise.all([
-    sortedPlanIds.length > 0
-      ? params.chainReadClient.listPlans({
-          planIds: sortedPlanIds,
-          ...(freshness ?? {}),
-        })
-      : Promise.resolve<readonly ChainOnChainPlan[]>([]),
-    sortedParticipantSids.length > 0
-      ? params.chainReadClient.listSuppliers({
-          sids: sortedParticipantSids,
-          ...(freshness ?? {}),
-        })
-      : Promise.resolve<readonly ChainOnChainSupplier[]>([]),
-  ]);
-
-  const onChainPlanById = new Map<string, ChainOnChainPlan>();
-  for (const plan of onChainPlans) {
-    onChainPlanById.set(plan.planId.toLowerCase(), plan);
-  }
+  const onChainSupplierBatches = await Promise.all(
+    chunkArray(sortedParticipantSids, MAX_QUERY_BATCH_SIZE).map((sidChunk) =>
+      params.chainReadClient.listSuppliers({
+        sids: sidChunk,
+        ...(freshness ?? {}),
+      }),
+    ),
+  );
   const onChainSupplierBySid = new Map<string, ChainOnChainSupplier>();
-  for (const supplier of onChainSuppliers) {
-    onChainSupplierBySid.set(supplier.sid.toLowerCase(), supplier);
+  for (const batch of onChainSupplierBatches) {
+    for (const supplier of batch) {
+      onChainSupplierBySid.set(supplier.sid.toLowerCase(), supplier);
+    }
   }
 
   const storeErrors: FederatedStoreError[] = [];
 
   const descriptorCandidatesByPlanId = new Map<string, StoreZhixuDescriptor[]>();
-  const kyzByPlanId = new Map<string, Map<string, StoreZhixuAttestation>>();
+  const kyzByPlanId = new Map<string, Map<string, VerifiedAttestationEntry<StoreZhixuAttestation>>>();
   const storeFallbackPlanInfo = new Map<
     string,
     { readonly planHash: Hex; readonly publisher?: Address }
   >();
 
   const profileCandidatesBySid = new Map<string, StoreSupplierProfile[]>();
-  const kybBySid = new Map<string, Map<string, StoreSupplierKybAttestation>>();
+  const kybBySid = new Map<
+    string,
+    Map<string, VerifiedAttestationEntry<StoreSupplierKybAttestation>>
+  >();
   const receiptsById = new Map<string, StoreDisclosureReceipt>();
 
-  const planFetchPromise =
-    sortedPlanIds.length > 0 && resolvedStores.length > 0
-      ? Promise.all(
-          resolvedStores.map(async (store) => {
-            try {
-              const entries = await store.client.listPlans({
-                planIds: sortedPlanIds,
-                ...(params.attesters !== undefined ? { attesters: params.attesters } : {}),
-                ...(freshness ?? {}),
-              });
-              return { ok: true as const, store, entries };
-            } catch (error) {
-              return { ok: false as const, store, error };
-            }
-          }),
-        )
-      : Promise.resolve([]);
-
-  const orderStoreTasks: Array<{
-    readonly order: ChainOrderProjection;
-    readonly sids: readonly Hex[];
+  const planIdChunks = chunkArray(sortedPlanIds, MAX_QUERY_BATCH_SIZE);
+  const attesterChunks = chunkOptionalFilter(params.attesters, MAX_QUERY_BATCH_SIZE);
+  const planStoreTasks: Array<{
     readonly store: (typeof resolvedStores)[number];
+    readonly planIds: readonly Hex[];
+    readonly attesters: readonly string[] | undefined;
   }> = [];
-  for (const order of discoveryOrder) {
-    const orderSids = [...(orderSidsByOrderKey.get(orderLookupKey(order.planId, order.orderId)) ?? [])].sort();
-    if (orderSids.length === 0) {
-      continue;
-    }
-    for (const store of resolvedStores) {
-      orderStoreTasks.push({ order, sids: orderSids, store });
+  for (const store of resolvedStores) {
+    for (const planIdChunk of planIdChunks) {
+      for (const attesterChunk of attesterChunks) {
+        planStoreTasks.push({ store, planIds: planIdChunk, attesters: attesterChunk });
+      }
     }
   }
 
+  const registrarChunks = chunkOptionalFilter(params.registrars, MAX_QUERY_BATCH_SIZE);
+  const orderStoreTasks: Array<{
+    readonly order: ChainOrderProjection;
+    readonly sids: readonly Hex[];
+    readonly registrars: readonly string[] | undefined;
+    readonly store: (typeof resolvedStores)[number];
+  }> = [];
+  for (const order of discoveryOrder) {
+    const orderSids = [
+      ...(orderSidsByOrderKey.get(orderLookupKey(order.planId, order.orderId)) ?? []),
+    ].sort();
+    if (orderSids.length === 0) {
+      continue;
+    }
+    const sidChunks = chunkArray(orderSids, MAX_QUERY_BATCH_SIZE);
+    if (
+      resolvedStores.length > 0 &&
+      params.disclosureRequest !== undefined &&
+      typeof params.disclosureRequest !== "function" &&
+      (sidChunks.length > 1 || registrarChunks.length > 1)
+    ) {
+      throw new TypeError("static_disclosure_request_cannot_be_reused_across_chunks");
+    }
+    for (const store of resolvedStores) {
+      for (const sidChunk of sidChunks) {
+        for (const registrarChunk of registrarChunks) {
+          orderStoreTasks.push({
+            order,
+            sids: sidChunk,
+            registrars: registrarChunk,
+            store,
+          });
+        }
+      }
+    }
+  }
+
+  const planFetchPromise = Promise.all(
+    planStoreTasks.map(async ({ store, planIds, attesters }) => {
+      try {
+        const entries = await store.client.listPlans({
+          planIds,
+          ...(attesters !== undefined ? { attesters } : {}),
+          ...(freshness ?? {}),
+        });
+        return { ok: true as const, store, entries };
+      } catch (error) {
+        return { ok: false as const, store, error };
+      }
+    }),
+  );
+
   const supplierFetchPromise = Promise.all(
-    orderStoreTasks.map(async ({ order, sids, store }) => {
+    orderStoreTasks.map(async ({ order, sids, registrars, store }) => {
       const resolvedDisclosure =
         typeof params.disclosureRequest === "function"
           ? await params.disclosureRequest({
@@ -1189,7 +1406,7 @@ export async function assembleMultiStoreComplianceBundle(
           sids,
           planId: order.planId,
           orderId: order.orderId,
-          ...(params.registrars !== undefined ? { registrars: params.registrars } : {}),
+          ...(registrars !== undefined ? { registrars } : {}),
           ...(resolvedDisclosure !== undefined ? { disclosureRequest: resolvedDisclosure } : {}),
           ...(freshness ?? {}),
         });
@@ -1246,14 +1463,68 @@ export async function assembleMultiStoreComplianceBundle(
       }
       let kyzMap = kyzByPlanId.get(planKey);
       if (kyzMap === undefined) {
-        kyzMap = new Map<string, StoreZhixuAttestation>();
+        kyzMap = new Map<string, VerifiedAttestationEntry<StoreZhixuAttestation>>();
         kyzByPlanId.set(planKey, kyzMap);
       }
       for (const attestation of entry.attestations) {
-        const uidKey = attestation.attestationUid.toLowerCase();
-        const existing = kyzMap.get(uidKey);
-        if (existing === undefined || shouldReplaceAttestation(existing, attestation)) {
-          kyzMap.set(uidKey, attestation);
+        const crypto = await verifyZhixuAttestationCrypto(
+          {
+            chainId,
+            planId: entry.planId,
+            planHash: entry.planHash,
+            attestation,
+          },
+          params.verifyOptions,
+        );
+        if (!crypto.valid || crypto.signedStatus === undefined || crypto.expectedUid === undefined) {
+          storeErrors.push({
+            storeIndex: result.store.storeIndex,
+            storeId: result.store.storeId,
+            operation: "listPlans",
+            planId: entry.planId,
+            code: "invalid_response",
+            message: `discarded invalid KYZ attestation ${attestation.attestationUid}: ${crypto.errors.join(",")}`,
+          });
+          continue;
+        }
+        let chainVerifiedRevocation = false;
+        if (attestation.onChainRevokedAt !== undefined) {
+          const revCheck = await verifyClaimedOnChainRevocation({
+            caAddress: attestation.attesterAccount,
+            uid: crypto.expectedUid,
+            claimedRevokedAt: attestation.onChainRevokedAt,
+            ...(params.verifyOptions !== undefined ? { verifyOptions: params.verifyOptions } : {}),
+          });
+          if (revCheck === "forged") {
+            storeErrors.push({
+              storeIndex: result.store.storeIndex,
+              storeId: result.store.storeId,
+              operation: "listPlans",
+              planId: entry.planId,
+              code: "invalid_response",
+              message: `discarded KYZ attestation ${attestation.attestationUid} with unverified onChainRevokedAt`,
+            });
+            continue;
+          }
+          chainVerifiedRevocation = revCheck === "verified";
+        }
+        const merged = mergeVerifiedAttestation({
+          map: kyzMap,
+          incoming: {
+            attestation,
+            signedStatus: crypto.signedStatus,
+            chainVerifiedRevocation,
+          },
+        });
+        if (merged.conflictMessage !== undefined) {
+          storeErrors.push({
+            storeIndex: result.store.storeIndex,
+            storeId: result.store.storeId,
+            operation: "listPlans",
+            planId: entry.planId,
+            code: "invalid_response",
+            message: merged.conflictMessage,
+          });
         }
       }
     }
@@ -1289,27 +1560,105 @@ export async function assembleMultiStoreComplianceBundle(
       }
       let kybMap = kybBySid.get(sidKey);
       if (kybMap === undefined) {
-        kybMap = new Map<string, StoreSupplierKybAttestation>();
+        kybMap = new Map<string, VerifiedAttestationEntry<StoreSupplierKybAttestation>>();
         kybBySid.set(sidKey, kybMap);
       }
       for (const kyb of supplier.kybAttestations) {
-        const uidKey = kyb.attestationUid.toLowerCase();
-        const existing = kybMap.get(uidKey);
-        if (existing === undefined || shouldReplaceAttestation(existing, kyb)) {
-          kybMap.set(uidKey, kyb);
+        const crypto = await verifySupplierKybAttestationCrypto(
+          {
+            chainId,
+            sid: supplier.sid,
+            attestation: kyb,
+          },
+          params.verifyOptions,
+        );
+        if (!crypto.valid || crypto.signedStatus === undefined || crypto.expectedUid === undefined) {
+          storeErrors.push({
+            storeIndex: result.store.storeIndex,
+            storeId: result.store.storeId,
+            operation: "listSuppliers",
+            planId: result.order.planId,
+            orderId: result.order.orderId,
+            sid: supplier.sid,
+            code: "invalid_response",
+            message: `discarded invalid KYB attestation ${kyb.attestationUid}: ${crypto.errors.join(",")}`,
+          });
+          continue;
+        }
+        let chainVerifiedRevocation = false;
+        if (kyb.onChainRevokedAt !== undefined) {
+          const revCheck = await verifyClaimedOnChainRevocation({
+            caAddress: kyb.registrarAccount,
+            uid: crypto.expectedUid,
+            claimedRevokedAt: kyb.onChainRevokedAt,
+            ...(params.verifyOptions !== undefined ? { verifyOptions: params.verifyOptions } : {}),
+          });
+          if (revCheck === "forged") {
+            storeErrors.push({
+              storeIndex: result.store.storeIndex,
+              storeId: result.store.storeId,
+              operation: "listSuppliers",
+              planId: result.order.planId,
+              orderId: result.order.orderId,
+              sid: supplier.sid,
+              code: "invalid_response",
+              message: `discarded KYB attestation ${kyb.attestationUid} with unverified onChainRevokedAt`,
+            });
+            continue;
+          }
+          chainVerifiedRevocation = revCheck === "verified";
+        }
+        const merged = mergeVerifiedAttestation({
+          map: kybMap,
+          incoming: {
+            attestation: kyb,
+            signedStatus: crypto.signedStatus,
+            chainVerifiedRevocation,
+          },
+        });
+        if (merged.conflictMessage !== undefined) {
+          storeErrors.push({
+            storeIndex: result.store.storeIndex,
+            storeId: result.store.storeId,
+            operation: "listSuppliers",
+            planId: result.order.planId,
+            orderId: result.order.orderId,
+            sid: supplier.sid,
+            code: "invalid_response",
+            message: merged.conflictMessage,
+          });
         }
       }
     }
 
     const receipt = response.disclosureReceipt;
-    if (receipt !== undefined && receipt.chainId === chainId) {
-      const receiptKey = receipt.receiptId.toLowerCase();
-      const existing = receiptsById.get(receiptKey);
-      if (
-        existing === undefined ||
-        (existing.anchorRoot === undefined && receipt.anchorRoot !== undefined)
-      ) {
-        receiptsById.set(receiptKey, receipt);
+    if (receipt !== undefined) {
+      const receiptCrypto = await verifyDisclosureReceiptCrypto(receipt, params.verifyOptions);
+      if (receipt.chainId !== chainId || receipt.scope !== "profile" || !receiptCrypto.valid) {
+        const reason =
+          receipt.chainId !== chainId
+            ? "disclosure_receipt_chain_id_mismatch"
+            : receipt.scope !== "profile"
+              ? "disclosure_receipt_scope_mismatch"
+              : receiptCrypto.errors.join(",");
+        storeErrors.push({
+          storeIndex: result.store.storeIndex,
+          storeId: result.store.storeId,
+          operation: "listSuppliers",
+          planId: result.order.planId,
+          orderId: result.order.orderId,
+          code: "invalid_response",
+          message: `discarded invalid disclosure receipt ${receipt.receiptId}: ${reason}`,
+        });
+      } else {
+        const receiptKey = receipt.receiptId.toLowerCase();
+        const existing = receiptsById.get(receiptKey);
+        if (
+          existing === undefined ||
+          (existing.anchorRoot === undefined && receipt.anchorRoot !== undefined)
+        ) {
+          receiptsById.set(receiptKey, receipt);
+        }
       }
     }
   }
@@ -1335,18 +1684,20 @@ export async function assembleMultiStoreComplianceBundle(
       candidates: descriptorCandidatesByPlanId.get(planKey) ?? [],
       ...(params.verifyOptions !== undefined ? { verifyOptions: params.verifyOptions } : {}),
     });
-    const attestations = [...(kyzByPlanId.get(planKey)?.values() ?? [])].sort((left, right) => {
-      const uidCmp = left.attestationUid
-        .toLowerCase()
-        .localeCompare(right.attestationUid.toLowerCase());
-      if (uidCmp !== 0) {
-        return uidCmp;
-      }
-      if (left.version !== right.version) {
-        return left.version - right.version;
-      }
-      return left.attesterAccount.toLowerCase().localeCompare(right.attesterAccount.toLowerCase());
-    });
+    const attestations = [...(kyzByPlanId.get(planKey)?.values() ?? [])]
+      .map((entry) => entry.attestation)
+      .sort((left, right) => {
+        const uidCmp = left.attestationUid
+          .toLowerCase()
+          .localeCompare(right.attestationUid.toLowerCase());
+        if (uidCmp !== 0) {
+          return uidCmp;
+        }
+        if (left.version !== right.version) {
+          return left.version - right.version;
+        }
+        return left.attesterAccount.toLowerCase().localeCompare(right.attesterAccount.toLowerCase());
+      });
     plans.push({
       planId,
       planHash,
@@ -1412,20 +1763,22 @@ export async function assembleMultiStoreComplianceBundle(
       candidates: profileCandidatesBySid.get(sid) ?? [],
       ...(params.verifyOptions !== undefined ? { verifyOptions: params.verifyOptions } : {}),
     });
-    const kybAttestations = [...(kybBySid.get(sid)?.values() ?? [])].sort((left, right) => {
-      const uidCmp = left.attestationUid
-        .toLowerCase()
-        .localeCompare(right.attestationUid.toLowerCase());
-      if (uidCmp !== 0) {
-        return uidCmp;
-      }
-      if (left.version !== right.version) {
-        return left.version - right.version;
-      }
-      return left.registrarAccount
-        .toLowerCase()
-        .localeCompare(right.registrarAccount.toLowerCase());
-    });
+    const kybAttestations = [...(kybBySid.get(sid)?.values() ?? [])]
+      .map((entry) => entry.attestation)
+      .sort((left, right) => {
+        const uidCmp = left.attestationUid
+          .toLowerCase()
+          .localeCompare(right.attestationUid.toLowerCase());
+        if (uidCmp !== 0) {
+          return uidCmp;
+        }
+        if (left.version !== right.version) {
+          return left.version - right.version;
+        }
+        return left.registrarAccount
+          .toLowerCase()
+          .localeCompare(right.registrarAccount.toLowerCase());
+      });
     participants.push({
       sid,
       ...(account !== undefined ? { account } : {}),
@@ -1487,5 +1840,7 @@ export async function assembleMultiStoreComplianceBundle(
   return {
     bundle,
     storeErrors,
+    truncated: truncationReasons.length > 0,
+    truncationReasons,
   };
 }

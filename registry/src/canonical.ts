@@ -38,6 +38,7 @@ import type {
   ListUnanchoredDisclosureReceiptsQuery,
   ListZhixuAttestationsQuery,
   MarkDisclosureReceiptsAnchoredInput,
+  SignedVisibilityPolicyRecordInput,
   SupplierKybAttestationRecordFields,
   SupplierProfileLookupKey,
   SupplierProfileRecordFields,
@@ -317,9 +318,17 @@ export function normalizeListStoreSupplierSidsQuery(
   }));
 }
 
+export interface ValidatedVisibilityPolicyRecordInput
+  extends NormalizedVisibilityPolicyRecordTypedDataInput {
+  readonly signature: Hex;
+}
+
 export function normalizeVisibilityPolicyRecordFields(
   fields: VisibilityPolicyRecordFields
 ): NormalizedVisibilityPolicyRecordTypedDataInput {
+  if (fields === null || typeof fields !== "object" || Array.isArray(fields)) {
+    throw new RegistryValidationError("visibility policy input must be an object");
+  }
   const normalized = asRegistryValidation(() =>
     normalizeVisibilityPolicyRecordTypedDataInput(fields)
   );
@@ -329,6 +338,14 @@ export function normalizeVisibilityPolicyRecordFields(
     );
   }
   return normalized;
+}
+
+export function validateVisibilityPolicyRecordInput(
+  input: SignedVisibilityPolicyRecordInput
+): ValidatedVisibilityPolicyRecordInput {
+  const fields = normalizeVisibilityPolicyRecordFields(input);
+  const signature = requireSignature(input.signature);
+  return { ...fields, signature };
 }
 
 export function normalizeRegisterVisibilityPolicyOptions(options?: {
@@ -530,6 +547,7 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
         `entries must contain at most ${REGISTRY_MAX_QUERY_LIMIT} items`,
       );
     }
+    const seenReceiptIds = new Set<Hex>();
     const entries = input.entries.map((entry, index) => {
       if (entry === null || typeof entry !== "object") {
         throw new RegistryValidationError(`entries[${index}] must be an object`);
@@ -538,6 +556,13 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
         entry.receiptId,
         `entries[${index}].receiptId`,
       );
+      if (receiptId === ZERO_BYTES32) {
+        throw new RegistryValidationError(`entries[${index}].receiptId must be non-zero`);
+      }
+      if (seenReceiptIds.has(receiptId)) {
+        throw new RegistryValidationError(`entries[${index}].receiptId is duplicated`);
+      }
+      seenReceiptIds.add(receiptId);
       if (!Array.isArray(entry.merkleProof)) {
         throw new RegistryValidationError(`entries[${index}].merkleProof must be an array`);
       }

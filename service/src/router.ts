@@ -3,14 +3,17 @@
 // routes, propagating ChainReadError and registry storage/validation failures
 // explicitly.
 
+import { ConfigError } from "@uvp-eth/service-runtime";
 import { ChainReadError, type ChainReadClient } from "@uvp-eth/uvp-client/chain-read";
-import type {
-  Eip1271SignatureVerifier,
-  PostgresZhixuRegistryStore,
+import {
+  REGISTRY_MAX_QUERY_LIMIT,
+  type Eip1271SignatureVerifier,
+  type PostgresZhixuRegistryStore,
 } from "@zhixu-store/registry";
 import type { AdminAuthPolicy } from "./admin-auth.js";
 import {
   InvalidPathParameterError,
+  RegistryAttestationLimitExceededError,
   invalidPathParameterResponse,
   redactEndpointErrorMessage,
   type StageViewDelegateChecker,
@@ -39,9 +42,20 @@ export interface CreateStoreApiRouterOptions {
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
   readonly now?: () => Date;
+  readonly maxUnfilteredAttestationBatchRows?: number;
 }
 
 export function createStoreApiRouter(options: CreateStoreApiRouterOptions): StoreApiRouter {
+  if (
+    options.maxUnfilteredAttestationBatchRows !== undefined &&
+    (!Number.isInteger(options.maxUnfilteredAttestationBatchRows) ||
+      options.maxUnfilteredAttestationBatchRows < 1 ||
+      options.maxUnfilteredAttestationBatchRows > REGISTRY_MAX_QUERY_LIMIT)
+  ) {
+    throw new ConfigError(
+      `maxUnfilteredAttestationBatchRows must be an integer between 1 and ${REGISTRY_MAX_QUERY_LIMIT}`,
+    );
+  }
   const context: StoreRouteContext = {
     registry: options.registry,
     chainReadClient: options.chainReadClient,
@@ -53,6 +67,9 @@ export function createStoreApiRouter(options: CreateStoreApiRouterOptions): Stor
       : {}),
     ...(options.checkHealth ? { checkHealth: options.checkHealth } : {}),
     now: options.now ?? (() => new Date()),
+    ...(options.maxUnfilteredAttestationBatchRows !== undefined
+      ? { maxUnfilteredAttestationBatchRows: options.maxUnfilteredAttestationBatchRows }
+      : {}),
   };
   const modules: readonly StoreRouteModule[] = [
     createAdminStoreRouteModule(),
@@ -114,6 +131,16 @@ async function handleHealthz(context: StoreRouteContext): Promise<StoreApiRespon
 function mapUnhandledError(error: unknown): StoreApiResponse {
   if (error instanceof InvalidPathParameterError) {
     return invalidPathParameterResponse();
+  }
+  if (error instanceof RegistryAttestationLimitExceededError) {
+    return {
+      status: 503,
+      body: {
+        error: error.code,
+        message: error.message,
+        retryable: false,
+      },
+    };
   }
   if (error instanceof ChainReadError) {
     return mapChainReadError(error);

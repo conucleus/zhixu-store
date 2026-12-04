@@ -10,10 +10,10 @@
 
 ## 组件
 
-- `SupplierStatusGate`：正交两层入驻门禁 —— Layer 1 适配纯 2 态链上注册（`SupplierOnboardingState`: `"unregistered" | "registered"`，注册即放行、无 `pending`/`suspended`/`revoked` 门禁）；可选 Layer 2 接收联邦多商店 `kybTrustState`（`"trusted" | "untrusted" | "unknown"`）展示认证状态或按 `requireTrustedKyb`（默认 `false`）决定是否拦截，存在 `storeErrors` 时提示部分数据源暂不可用并将明细折叠进技术详情。
+- `SupplierStatusGate`：正交两层入驻门禁 —— Layer 1 适配纯 2 态链上注册（`SupplierOnboardingState`: `"unregistered" | "registered"`，注册即放行、无 `pending`/`suspended`/`revoked` 门禁）；可选 Layer 2 接收联邦多商店 `kybTrustState`（`"trusted" | "untrusted" | "unknown"`），先核验其 `chainId` / `sid` / `account` 与当前身份一致（不一致则忽略），按 `requireTrustedKyb`（默认 `false`）决定是否拦截（当 `requireTrustedKyb={true}` 且 `kybTrustState` 缺失或不匹配时按 `"unknown"` fail-closed 阻断），存在 `storeErrors` 时提示部分数据源暂不可用并将明细折叠进技术详情。
 - `DisclosureConsentModal`：钱包签名留痕确认弹窗与查阅目的采集，仅支持 `"profile"` 与 `"disclosure_receipts"` 两种 `DisclosureScope`。
-- `CompliancePackViewer`：原始 `StoreComplianceProofPack` 与 `ComplianceBundle` 双模式合规证明包展示器，呈现链上事实核验状态（`chainFactsVerified`）、规则/模板认证区（`plans[]` KYZ 与 `untrustedPlanIds`）、参与方档案与 KYB 信任态（`participants[]` 与 `untrustedParticipantSids`）、单证三态 fail-closed 核验（`matched` / `mismatch` / `unverified_no_content`，绝不将未提供文件的单证展示为已核验）及多商店聚合披露回执区（`disclosureReceipts[]` 复用 `DisclosureReceiptsTable` 并透传 `disclosureReceiptAnchoredAtById`）。
-- `DisclosureReceiptsTable`：披露留痕回执表，展示查阅方/披露对象摘要、范围、目的、按 `receiptId` 映射的链上锚定状态（支持 `anchoredAtByReceiptId` 与 `anchorer`）、fail-closed 锚定与验真徽章、折叠技术详情与导出动作。
+- `CompliancePackViewer`：原始 `StoreComplianceProofPack` 与 `ComplianceBundle` 双模式合规证明包展示器。仅采信调用方显式传入的 `verification` prop，绝不静默采信 `bundle.verification` 自声明 JSON 快照（对外部导入 bundle 必须先调用 `verifyComplianceBundle` 再传入验真结果）；呈现链上事实核验状态（`chainFactsVerified`）、基于正面可信集合（`trustedCaChecked`、`trustedPlanIds`、`trustedParticipantSids`）的规则/模板认证区与参与方信任态、单证三态 fail-closed 核验（`matched` / `mismatch` / `unverified_no_content`，绝不将未提供文件的单证展示为已核验）及多商店聚合披露回执区（`disclosureReceipts[]` 复用 `DisclosureReceiptsTable` 并透传 `disclosureReceiptVerificationsById` 与 `disclosureReceiptAnchoredAtById`）。
+- `DisclosureReceiptsTable`：披露留痕回执表，展示查阅方/披露对象摘要、范围、目的、按 `receiptId` 大小写无关映射的链上锚定状态（支持 `anchoredAtByReceiptId` 与 `anchorer`，仅采信正安全整数时间戳）、fail-closed 锚定与验真徽章、折叠技术详情与导出动作。
 
 ## 验证
 

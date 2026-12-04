@@ -3,7 +3,7 @@
 // @zhixu-store/contract.
 
 import type { DisclosureScope } from "@zhixu-store/contract";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 
 export type { DisclosureScope };
 
@@ -44,12 +44,35 @@ export function DisclosureConsentModal({
   onCancel,
   className,
 }: DisclosureConsentModalProps) {
-  const initialPurpose = defaultPurpose ?? purposeOptions?.[0] ?? "";
-  const [purpose, setPurpose] = useState<string>(initialPurpose);
+  const fallbackPurpose = defaultPurpose ?? purposeOptions?.[0] ?? "";
+  const optionsSignature =
+    purposeOptions === undefined ? "" : JSON.stringify(purposeOptions);
+  const [purpose, setPurpose] = useState<string>(fallbackPurpose);
+  const prevOpenRef = useRef<boolean>(open);
+  const prevDefaultPurposeRef = useRef<string | undefined>(defaultPurpose);
+  const prevOptionsSignatureRef = useRef<string>(optionsSignature);
 
   useEffect(() => {
-    setPurpose(defaultPurpose ?? purposeOptions?.[0] ?? "");
-  }, [defaultPurpose, purposeOptions, open]);
+    const justOpened = !prevOpenRef.current && open;
+    const defaultChanged = prevDefaultPurposeRef.current !== defaultPurpose;
+    const optionsChanged = prevOptionsSignatureRef.current !== optionsSignature;
+
+    prevOpenRef.current = open;
+    prevDefaultPurposeRef.current = defaultPurpose;
+    prevOptionsSignatureRef.current = optionsSignature;
+
+    if (justOpened || defaultChanged) {
+      setPurpose(fallbackPurpose);
+    } else if (optionsChanged) {
+      const parsedOptions: readonly string[] =
+        optionsSignature.length > 0 ? (JSON.parse(optionsSignature) as string[]) : [];
+      setPurpose((current) =>
+        parsedOptions.length > 0 && parsedOptions.includes(current)
+          ? current
+          : fallbackPurpose,
+      );
+    }
+  }, [open, defaultPurpose, optionsSignature, fallbackPurpose]);
 
   if (!open) {
     return null;

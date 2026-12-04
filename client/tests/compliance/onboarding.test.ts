@@ -401,6 +401,135 @@ describe("compliance onboarding Layer 2 (federated multi-store CA KYB trust)", (
     expect(unknownResult.storeErrors).toHaveLength(2);
     expect(unknownResult.storeErrors.map((e) => e.code)).toEqual(["timeout", "transport"]);
   });
+
+  it("supersedes v1 even when v2 revocation expiresAt passed or carries onChainRevokedAt, blocks stale-store same-UID resurrection, and fails closed without asOf on expiring KYB", async () => {
+    const supplierAcct = privateKeyToAccount(generatePrivateKey());
+    const trustedCa = privateKeyToAccount(generatePrivateKey());
+    const anchorAddress = "0x0000000000000000000000000000000000000999" as Address;
+    const checkAsOfSec = Math.floor(Date.parse(CHECK_AS_OF_ISO) / 1000);
+
+    const kybV1 = await signKyb({
+      sid: SID,
+      signer: trustedCa,
+      version: 1,
+      status: "attested",
+      expiresAt: EXPIRES_AT_ISO,
+    });
+    const kybV2RevokedExpired: StoreSupplierKybAttestation = {
+      ...(await signKyb({
+        sid: SID,
+        signer: trustedCa,
+        version: 2,
+        status: "revoked",
+        attestedAt: "2026-11-10T00:00:00.000Z",
+        expiresAt: "2026-11-15T00:00:00.000Z",
+        proofHash: b32("77"),
+      })),
+      onChainRevokedAt: String(checkAsOfSec - 1000),
+    };
+
+    const storeV1 = stubStoreClient(async () => ({
+      chainId: CHAIN_ID,
+      sid: SID,
+      account: supplierAcct.address.toLowerCase() as Address,
+      onChainStatus: "active",
+      kybAttestations: [kybV1],
+    }));
+    const storeV2Revoked = stubStoreClient(async () => ({
+      chainId: CHAIN_ID,
+      sid: SID,
+      account: supplierAcct.address.toLowerCase() as Address,
+      onChainStatus: "active",
+      kybAttestations: [kybV2RevokedExpired],
+    }));
+
+    const expiredV2Supersedes = await getSupplierKybTrustState({
+      chainId: CHAIN_ID,
+      sid: SID,
+      stores: [storeV1, storeV2Revoked],
+      trustedCaAddresses: [trustedCa.address],
+      asOf: CHECK_AS_OF_ISO,
+    });
+    expect(expiredV2Supersedes.status).toBe("untrusted");
+    expect(expiredV2Supersedes.trustedAttestations).toEqual([]);
+
+    const sameUidRevokedCopy: StoreSupplierKybAttestation = {
+      ...kybV1,
+      status: "revoked",
+      onChainRevokedAt: String(checkAsOfSec - 60),
+    };
+    const freshSameUidStore = stubStoreClient(async () => ({
+      chainId: CHAIN_ID,
+      sid: SID,
+      account: supplierAcct.address.toLowerCase() as Address,
+      onChainStatus: "active",
+      kybAttestations: [sameUidRevokedCopy],
+    }));
+
+    for (const orderedStores of [
+      [storeV1, freshSameUidStore],
+      [freshSameUidStore, storeV1],
+    ]) {
+      const offlineResult = await getSupplierKybTrustState({
+        chainId: CHAIN_ID,
+        sid: SID,
+        stores: orderedStores,
+        trustedCaAddresses: [trustedCa.address],
+        asOf: CHECK_AS_OF_ISO,
+      });
+      expect(offlineResult.verifiedAttestations).toHaveLength(1);
+      expect(offlineResult.verifiedAttestations[0]?.active).toBe(false);
+      expect(offlineResult.status).toBe("untrusted");
+      expect(offlineResult.trustedAttestations).toEqual([]);
+    }
+
+    const rpcNotRevoked = await getSupplierKybTrustState({
+      chainId: CHAIN_ID,
+      sid: SID,
+      stores: [freshSameUidStore, storeV1],
+      trustedCaAddresses: [trustedCa.address],
+      asOf: CHECK_AS_OF_ISO,
+      verifyOptions: {
+        anchorAddress,
+        publicClient: {
+          readContract: async () => 0n,
+        },
+      },
+    });
+    expect(rpcNotRevoked.status).toBe("trusted");
+    expect(rpcNotRevoked.trustedAttestations).toHaveLength(1);
+
+    const rpcRevokedOnChain = await getSupplierKybTrustState({
+      chainId: CHAIN_ID,
+      sid: SID,
+      stores: [storeV1],
+      trustedCaAddresses: [trustedCa.address],
+      asOf: CHECK_AS_OF_ISO,
+      verifyOptions: {
+        anchorAddress,
+        publicClient: {
+          readContract: async () => BigInt(checkAsOfSec - 30),
+        },
+      },
+    });
+    expect(rpcRevokedOnChain.status).toBe("untrusted");
+    expect(rpcRevokedOnChain.trustedAttestations).toEqual([]);
+    expect(rpcRevokedOnChain.verifiedAttestations[0]?.verification.errors).toContain(
+      "kyb_revoked_onchain",
+    );
+
+    const missingAsOf = await getSupplierKybTrustState({
+      chainId: CHAIN_ID,
+      sid: SID,
+      stores: [storeV1],
+      trustedCaAddresses: [trustedCa.address],
+    });
+    expect(missingAsOf.status).toBe("untrusted");
+    expect(missingAsOf.trustedAttestations).toEqual([]);
+    expect(missingAsOf.verifiedAttestations[0]?.verification.errors).toContain(
+      "as_of_required_for_expiring_attestation",
+    );
+  });
 });
 
 describe("hosted onboarding URL and popup flow", () => {

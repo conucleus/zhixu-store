@@ -15,7 +15,7 @@ import {
 } from "@uvp-eth/chain-read-contract";
 import { isAddress } from "viem";
 import { StoreReadContractError } from "./errors.js";
-import { ZERO_ADDRESS, ZERO_BYTES32 } from "./registry.js";
+import { ZERO_ADDRESS, ZERO_BYTES32, normalizeVisibilityPolicyRules } from "./registry.js";
 import * as wire from "./store-wire.js";
 
 export const decodeStoreSupplierProfileWire = (
@@ -157,6 +157,7 @@ export function decodeStoreVisibilityPolicyResponse(
   body: unknown,
 ): wire.StoreVisibilityPolicyResponse {
   const response = assertSchema(wire.StoreVisibilityPolicyResponseSchema, body, "response");
+  assertVisibilityPolicyInvariants(response.policy, "response.policy");
   optionalReadMeta(response.meta);
   return response;
 }
@@ -171,10 +172,17 @@ export const decodeStoreAdminZhixuAttestationRecordResponse = (
 ): wire.StoreAdminZhixuAttestationRecordResponse =>
   assertSchema(wire.StoreAdminZhixuAttestationRecordResponseSchema, body, "response");
 
-export const decodeStoreAdminVisibilityPolicyRecordResponse = (
+export function decodeStoreAdminVisibilityPolicyRecordResponse(
   body: unknown,
-): wire.StoreAdminVisibilityPolicyRecordResponse =>
-  assertSchema(wire.StoreAdminVisibilityPolicyRecordResponseSchema, body, "response");
+): wire.StoreAdminVisibilityPolicyRecordResponse {
+  const response = assertSchema(
+    wire.StoreAdminVisibilityPolicyRecordResponseSchema,
+    body,
+    "response",
+  );
+  assertVisibilityPolicyInvariants(response.record, "response.record");
+  return response;
+}
 
 export const decodeStoreAdminSupplierProfileRecordResponse = (
   body: unknown,
@@ -258,6 +266,25 @@ function assertDisclosureReceiptInvariants(
   }
   if (receipt.expiresAt <= receipt.issuedAt) {
     throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");
+  }
+}
+
+function assertVisibilityPolicyInvariants(
+  record: wire.StoreAdminVisibilityPolicyRecord,
+  path: string,
+): void {
+  let canonicalRulesJson: string;
+  try {
+    canonicalRulesJson = JSON.stringify(normalizeVisibilityPolicyRules(record.rules));
+  } catch (error) {
+    const problem = error instanceof Error ? error.message : String(error);
+    throw new StoreReadContractError(`${path}.rulesJson`, problem, { cause: error });
+  }
+  if (canonicalRulesJson !== record.rulesJson) {
+    throw new StoreReadContractError(
+      `${path}.rulesJson`,
+      "must match canonical JSON encoding of rules",
+    );
   }
 }
 

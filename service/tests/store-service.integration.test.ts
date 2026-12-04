@@ -315,6 +315,7 @@ interface ChainReadStub extends ChainReadClient {
   setRevocations(next: readonly ChainComplianceRevocation[]): void;
   setCommitments(next: readonly ChainDisclosureCommitment[]): void;
   readonly listSuppliersCalls: ChainOnChainSuppliersQuery[];
+  readonly getPlanCalls: string[];
   readonly revocationCalls: ChainComplianceRevocationsQuery[];
   readonly commitmentCalls: ChainComplianceCommitmentsQuery[];
 }
@@ -339,6 +340,7 @@ function makeChainReadStub(initial: {
   const unwatched = new Set((initial.unwatchedPlanIds ?? []).map((id) => id.toLowerCase()));
   const watchedPlanIds = plans.map((p) => p.planId);
   const listSuppliersCalls: ChainOnChainSuppliersQuery[] = [];
+  const getPlanCalls: string[] = [];
   const revocationCalls: ChainComplianceRevocationsQuery[] = [];
   const commitmentCalls: ChainComplianceCommitmentsQuery[] = [];
 
@@ -378,6 +380,7 @@ function makeChainReadStub(initial: {
 
   const client = {
     listSuppliersCalls,
+    getPlanCalls,
     revocationCalls,
     commitmentCalls,
     setSuppliers(next: readonly ChainOnChainSupplier[]) {
@@ -446,6 +449,7 @@ function makeChainReadStub(initial: {
     },
     async getPlan(planId: string, options?: ChainReadFreshnessOptions) {
       guard(options?.minBlock);
+      getPlanCalls.push(planId);
       guardPlan(planId);
       return plans.find((p) => p.planId.toLowerCase() === planId.toLowerCase());
     },
@@ -1569,6 +1573,7 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
           expect(badMethod.status).toBe(405);
           expect(await badMethod.json()).toMatchObject({ error: "method_not_allowed" });
 
+          const getPlanCallsBeforeInvalid = chainReadClient.getPlanCalls.length;
           const invalidFields = await fetch(`${securedUrl}/store/visibility-policies`, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -1576,6 +1581,64 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
           });
           expect(invalidFields.status).toBe(400);
           expect(await invalidFields.json()).toMatchObject({ error: "registry_input_invalid" });
+
+          const missingVersionRules = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chainId: CHAIN_ID,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              registeredBy: pubAcct.address,
+              signature: `0x${"ab".repeat(32)}`,
+            }),
+          });
+          expect(missingVersionRules.status).toBe(400);
+          expect(await missingVersionRules.json()).toMatchObject({
+            error: "registry_input_invalid",
+          });
+
+          const missingSignature = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chainId: CHAIN_ID,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              version: 1,
+              rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+              registeredBy: pubAcct.address,
+            }),
+          });
+          expect(missingSignature.status).toBe(400);
+          expect(await missingSignature.json()).toMatchObject({
+            error: "registry_signature_invalid",
+          });
+
+          const legacyViaDockId = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chainId: CHAIN_ID,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              version: 1,
+              rules: [
+                {
+                  viewerStageId: STAGE_VIEWER,
+                  targetStageIds: [STAGE_TARGET],
+                  viaDockId: b32("77"),
+                },
+              ],
+              registeredBy: pubAcct.address,
+              signature: `0x${"ab".repeat(32)}`,
+            }),
+          });
+          expect(legacyViaDockId.status).toBe(400);
+          expect(await legacyViaDockId.json()).toMatchObject({
+            error: "registry_input_invalid",
+          });
+          expect(chainReadClient.getPlanCalls.length).toBe(getPlanCallsBeforeInvalid);
 
           const unknownPlanBody = await buildSignedPolicyBody({
             publisher: pubAcct,
@@ -1692,6 +1755,27 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
           const decodedV2 = decodeStoreAdminVisibilityPolicyRecordResponse(await v2Res.json());
           expect(decodedV2.record.version).toBe(2);
 
+          const eip1271CallsBeforeStale = eip1271Calls.length;
+          const staleFakeContractRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chainId: CHAIN_ID,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              version: 1,
+              rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+              registeredBy: pubAcct.address,
+              signature: "0x00",
+            }),
+          });
+          expect(staleFakeContractRes.status).toBe(409);
+          expect(await staleFakeContractRes.json()).toMatchObject({
+            error: "registry_entry_conflict",
+            key: { version: 1, currentMaxVersion: 2 },
+          });
+          expect(eip1271Calls.length).toBe(eip1271CallsBeforeStale);
+
           const v1BackfillBody = await buildSignedPolicyBody({
             publisher: pubAcct,
             planId: PLAN_A,
@@ -1729,6 +1813,30 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
           }
 
           const cappedVersion = 2 + REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS;
+          const eip1271CallsBeforeOverCap = eip1271Calls.length;
+          const overCapFakeContractRes = await fetch(`${securedUrl}/store/visibility-policies`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              chainId: CHAIN_ID,
+              planId: PLAN_A,
+              planHash: PLAN_HASH_A,
+              version: cappedVersion,
+              rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_TARGET] }],
+              registeredBy: pubAcct.address,
+              signature: "0x00",
+            }),
+          });
+          expect(overCapFakeContractRes.status).toBe(409);
+          expect(await overCapFakeContractRes.json()).toMatchObject({
+            error: "registry_entry_conflict",
+            key: {
+              versionCount: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+              maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+            },
+          });
+          expect(eip1271Calls.length).toBe(eip1271CallsBeforeOverCap);
+
           const overCapBody = await buildSignedPolicyBody({
             publisher: pubAcct,
             planId: PLAN_A,
@@ -1750,13 +1858,35 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
             },
           });
 
+          const strangerHigherPolicyBody = await buildSignedPolicyBody({
+            publisher: strangerAcct,
+            planId: PLAN_A,
+            planHash: PLAN_HASH_A,
+            version: cappedVersion + 100,
+            rules: [{ viewerStageId: STAGE_VIEWER, targetStageIds: [STAGE_PUBLIC] }],
+          });
+          const adminStrangerPolicyRes = await fetch(
+            `${securedUrl}/admin/store/visibility-policies`,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                [ZHIXU_ADMIN_TOKEN_HEADER]: adminToken,
+              },
+              body: JSON.stringify(strangerHigherPolicyBody),
+            },
+          );
+          expect(adminStrangerPolicyRes.status).toBe(201);
+
           const latestPolicyRes = await fetch(
             `${securedUrl}/store/plans/${PLAN_A}/visibility-policy`,
           );
           expect(latestPolicyRes.status).toBe(200);
-          expect(
-            decodeStoreVisibilityPolicyResponse(await latestPolicyRes.json()).policy.version,
-          ).toBe(cappedVersion - 1);
+          const decodedLatestPolicy = decodeStoreVisibilityPolicyResponse(
+            await latestPolicyRes.json(),
+          );
+          expect(decodedLatestPolicy.policy.registeredBy).toBe(pubAcct.address.toLowerCase());
+          expect(decodedLatestPolicy.policy.version).toBe(cappedVersion - 1);
         } finally {
           await new Promise<void>((resolveClose) => {
             securedServer.close(() => resolveClose());
@@ -2590,5 +2720,220 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
     } finally {
       await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
     }
+  });
+
+  it("bisects unfiltered supplier KYB and plan KYZ batch queries on row limit and fails closed 503 when a single entity exceeds the cap", async () => {
+    const sup1Acct = privateKeyToAccount(generatePrivateKey());
+    const sup2Acct = privateKeyToAccount(generatePrivateKey());
+    const sup3Acct = privateKeyToAccount(generatePrivateKey());
+    const pubAcct = privateKeyToAccount(generatePrivateKey());
+    const ca1Acct = privateKeyToAccount(generatePrivateKey());
+    const ca2Acct = privateKeyToAccount(generatePrivateKey());
+    const ca3Acct = privateKeyToAccount(generatePrivateKey());
+    const ca4Acct = privateKeyToAccount(generatePrivateKey());
+    const sid1 = b32("1001");
+    const sid2 = b32("1002");
+    const sid3 = b32("1003");
+    const plan1 = b32("2001");
+    const plan2 = b32("2002");
+    const plan3 = b32("2003");
+    const hash1 = b32("3001");
+    const hash2 = b32("3002");
+    const hash3 = b32("3003");
+    const staleHash = b32("3999");
+
+    await withIsolatedRegistry({}, async ({ registry: isoRegistry }) => {
+      for (const [sid, acct, name] of [
+        [sid1, sup1Acct, "Supplier 1"],
+        [sid2, sup2Acct, "Supplier 2"],
+        [sid3, sup3Acct, "Supplier 3"],
+      ] as const) {
+        await registerSignedProfile(isoRegistry, {
+          account: acct,
+          sid,
+          visibility: "public",
+          displayName: name,
+        });
+        await registerSignedKyb(isoRegistry, {
+          registrar: ca1Acct,
+          sid,
+          proofHash: b32("a001"),
+          registrarName: "CA 1",
+        });
+        await registerSignedKyb(isoRegistry, {
+          registrar: ca2Acct,
+          sid,
+          proofHash: b32("a002"),
+          registrarName: "CA 2",
+        });
+      }
+
+      for (const [planId, planHash] of [
+        [plan1, hash1],
+        [plan2, hash2],
+        [plan3, hash3],
+      ] as const) {
+        await registerSignedKyz(isoRegistry, {
+          attester: ca1Acct,
+          planId,
+          planHash,
+          descriptorHash: DESC_HASH_V1,
+          attesterName: "CA 1",
+          level: "gold",
+          attestedAt: FIXED_NOW().toISOString(),
+          proofHash: b32("b001"),
+        });
+        await registerSignedKyz(isoRegistry, {
+          attester: ca2Acct,
+          planId,
+          planHash,
+          descriptorHash: DESC_HASH_V1,
+          attesterName: "CA 2",
+          level: "silver",
+          attestedAt: FIXED_NOW().toISOString(),
+          proofHash: b32("b002"),
+        });
+      }
+      for (const caAcct of [ca1Acct, ca2Acct, ca3Acct, ca4Acct]) {
+        await registerSignedKyz(isoRegistry, {
+          attester: caAcct,
+          planId: plan1,
+          planHash: staleHash,
+          descriptorHash: DESC_HASH_V2,
+          attesterName: "Stale Hash CA",
+          level: "bronze",
+          attestedAt: FIXED_NOW().toISOString(),
+          proofHash: b32("b999"),
+        });
+      }
+
+      const chainReadClient = makeChainReadStub({
+        suppliers: [
+          makeOnChainSupplier(sid1, sup1Acct.address),
+          makeOnChainSupplier(sid2, sup2Acct.address),
+          makeOnChainSupplier(sid3, sup3Acct.address),
+        ],
+        plans: [
+          makeOnChainPlan({ planId: plan1, planHash: hash1, publisher: pubAcct.address }),
+          makeOnChainPlan({ planId: plan2, planHash: hash2, publisher: pubAcct.address }),
+          makeOnChainPlan({ planId: plan3, planHash: hash3, publisher: pubAcct.address }),
+        ],
+      });
+
+      const router = createStoreApiRouter({
+        registry: isoRegistry,
+        chainReadClient,
+        now: FIXED_NOW,
+        maxUnfilteredAttestationBatchRows: 3,
+      });
+
+      const suppliersRes = await router.handle({
+        method: "GET",
+        pathname: "/store/suppliers",
+      });
+      expect(suppliersRes.status).toBe(200);
+      const decodedSuppliers = decodeStoreSuppliersResponse(suppliersRes.body);
+      expect(decodedSuppliers.suppliers).toHaveLength(3);
+      for (const sid of [sid1, sid2, sid3]) {
+        const entry = decodedSuppliers.suppliers.find((s) => s.sid === sid);
+        expect(entry?.kybAttestations).toHaveLength(2);
+      }
+
+      const plansRes = await router.handle({
+        method: "GET",
+        pathname: "/store/plans",
+      });
+      expect(plansRes.status).toBe(200);
+      const decodedPlans = decodeStorePlansResponse(plansRes.body);
+      expect(decodedPlans.plans).toHaveLength(3);
+      for (const planId of [plan1, plan2, plan3]) {
+        const entry = decodedPlans.plans.find((p) => p.planId === planId);
+        expect(entry?.attestations).toHaveLength(2);
+      }
+
+      await registerSignedKyb(isoRegistry, {
+        registrar: ca3Acct,
+        sid: sid2,
+        proofHash: b32("a003"),
+        registrarName: "CA 3",
+      });
+
+      const overLimitSuppliersRes = await router.handle({
+        method: "GET",
+        pathname: "/store/suppliers",
+      });
+      expect(overLimitSuppliersRes).toMatchObject({
+        status: 503,
+        body: {
+          error: "registry_attestation_limit_exceeded",
+          retryable: false,
+        },
+      });
+
+      const overLimitSingleSupplierRes = await router.handle({
+        method: "GET",
+        pathname: `/store/suppliers/${sid2}`,
+      });
+      expect(overLimitSingleSupplierRes).toMatchObject({
+        status: 503,
+        body: {
+          error: "registry_attestation_limit_exceeded",
+          retryable: false,
+        },
+      });
+
+      const filteredSupplierRes = await router.handle({
+        method: "GET",
+        pathname: `/store/suppliers/${sid2}`,
+        query: { registrars: ca1Acct.address },
+      });
+      expect(filteredSupplierRes.status).toBe(200);
+      expect(
+        decodeStoreSupplierResponse(filteredSupplierRes.body).supplier.kybAttestations,
+      ).toHaveLength(1);
+
+      await registerSignedKyz(isoRegistry, {
+        attester: ca3Acct,
+        planId: plan2,
+        planHash: hash2,
+        descriptorHash: DESC_HASH_V1,
+        attesterName: "CA 3",
+        level: "bronze",
+        attestedAt: FIXED_NOW().toISOString(),
+        proofHash: b32("b003"),
+      });
+
+      const overLimitPlansRes = await router.handle({
+        method: "GET",
+        pathname: "/store/plans",
+      });
+      expect(overLimitPlansRes).toMatchObject({
+        status: 503,
+        body: {
+          error: "registry_attestation_limit_exceeded",
+          retryable: false,
+        },
+      });
+
+      const overLimitSinglePlanRes = await router.handle({
+        method: "GET",
+        pathname: `/store/plans/${plan2}`,
+      });
+      expect(overLimitSinglePlanRes).toMatchObject({
+        status: 503,
+        body: {
+          error: "registry_attestation_limit_exceeded",
+          retryable: false,
+        },
+      });
+
+      const filteredPlanRes = await router.handle({
+        method: "GET",
+        pathname: `/store/plans/${plan2}`,
+        query: { attesters: ca1Acct.address },
+      });
+      expect(filteredPlanRes.status).toBe(200);
+      expect(decodeStorePlanResponse(filteredPlanRes.body).plan.attestations).toHaveLength(1);
+    });
   });
 });

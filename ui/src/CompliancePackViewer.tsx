@@ -66,7 +66,7 @@ export function CompliancePackViewer({
   className,
 }: CompliancePackViewerProps) {
   const resolvedPack = bundle?.rawProofPack ?? proofPack;
-  const resolvedVerification = verification ?? bundle?.verification;
+  const resolvedVerification = verification;
   const presentation = bundle?.presentation;
   const exportPayload = bundle ?? proofPack;
 
@@ -119,10 +119,25 @@ export function CompliancePackViewer({
     }
   }
 
-  const verificationErrors: string[] = [...(resolvedVerification?.errors ?? [])];
-  let fallbackMatchedCount = 0;
-  let fallbackUnverifiedCount = 0;
-  let fallbackMismatchedCount = 0;
+  const verificationErrors: string[] = [];
+  if (resolvedVerification !== undefined) {
+    for (const err of resolvedVerification.errors) {
+      if (!verificationErrors.includes(err)) {
+        verificationErrors.push(err);
+      }
+    }
+  }
+  if (proofPackResult !== undefined) {
+    for (const err of proofPackResult.errors) {
+      if (!verificationErrors.includes(err)) {
+        verificationErrors.push(err);
+      }
+    }
+  }
+
+  let matchedDocumentCount = 0;
+  let unverifiedDocumentCount = 0;
+  let mismatchedDocumentCount = 0;
 
   const resolvedDocuments = resolvedPack.documentFingerprints.map((fp) => {
     const key = complianceDocumentContentKey(fp);
@@ -132,6 +147,12 @@ export function CompliancePackViewer({
     let status: DocumentContentVerificationStatus;
     if (docVerification !== undefined) {
       status = docVerification.status;
+      if (status === "mismatch") {
+        const mismatchError = docVerification.error ?? `document_content_mismatch:${key}`;
+        if (!verificationErrors.includes(mismatchError)) {
+          verificationErrors.push(mismatchError);
+        }
+      }
     } else if (resolvedResource?.contentHashMatches === false) {
       status = "mismatch";
       const mismatchError = `document_content_mismatch:${key}`;
@@ -143,11 +164,11 @@ export function CompliancePackViewer({
     }
 
     if (status === "matched") {
-      fallbackMatchedCount += 1;
+      matchedDocumentCount += 1;
     } else if (status === "mismatch") {
-      fallbackMismatchedCount += 1;
+      mismatchedDocumentCount += 1;
     } else {
-      fallbackUnverifiedCount += 1;
+      unverifiedDocumentCount += 1;
     }
 
     return {
@@ -159,27 +180,32 @@ export function CompliancePackViewer({
     };
   });
 
-  const matchedDocumentCount = bundleVerification?.matchedDocumentCount ?? fallbackMatchedCount;
-  const unverifiedDocumentCount =
-    bundleVerification?.unverifiedDocumentCount ?? fallbackUnverifiedCount;
-  const mismatchedDocumentCount =
-    bundleVerification?.mismatchedDocumentCount ?? fallbackMismatchedCount;
-
   const verificationStatus =
     mismatchedDocumentCount > 0
       ? "invalid"
       : resolvedVerification === undefined
         ? "unverified"
-        : resolvedVerification.valid
+        : resolvedVerification.valid &&
+            (proofPackResult === undefined || proofPackResult.valid) &&
+            verificationErrors.length === 0
           ? "valid"
           : "invalid";
 
+  const canMarkAttestationActive =
+    proofPackResult !== undefined &&
+    proofPackResult.valid &&
+    proofPackResult.errors.length === 0 &&
+    verificationStatus === "valid";
+
   const chainFactsVerified = proofPackResult?.chainFactsVerified === true;
-  const untrustedPlanIdSet = new Set(
-    (proofPackResult?.untrustedPlanIds ?? []).map((id) => id.toLowerCase()),
+  const trustedCaChecked = proofPackResult?.trustedCaChecked === true;
+  const trustedPlanIdSet = new Set(
+    trustedCaChecked ? proofPackResult.trustedPlanIds.map((id) => id.toLowerCase()) : [],
   );
-  const untrustedParticipantSidSet = new Set(
-    (proofPackResult?.untrustedParticipantSids ?? []).map((sid) => sid.toLowerCase()),
+  const trustedParticipantSidSet = new Set(
+    trustedCaChecked
+      ? proofPackResult.trustedParticipantSids.map((sid) => sid.toLowerCase())
+      : [],
   );
   const revokedUidSet = new Set(
     (proofPackResult?.onChainRevokedUids ?? []).map((uid) => uid.toLowerCase()),
@@ -195,7 +221,6 @@ export function CompliancePackViewer({
   const participantLabels: Record<string, string> = {};
   for (const participant of resolvedPack.participants) {
     if (participant.profile?.displayName !== undefined) {
-      participantLabels[participant.sid] = participant.profile.displayName;
       participantLabels[participant.sid.toLowerCase()] = participant.profile.displayName;
     }
   }
@@ -295,18 +320,20 @@ export function CompliancePackViewer({
           <p data-uvp-empty="true">No rule records included.</p>
         ) : (
           resolvedPack.plans.map((plan) => {
-            const hasActiveAttestation = plan.attestations.some(
-              (att) =>
-                att.status === "attested" &&
-                att.onChainRevokedAt === undefined &&
-                !revokedUidSet.has(att.attestationUid.toLowerCase()),
-            );
             const planTrustStatus =
-              proofPackResult === undefined
+              proofPackResult === undefined || !trustedCaChecked
                 ? "unverified"
-                : untrustedPlanIdSet.has(plan.planId.toLowerCase()) || !hasActiveAttestation
-                  ? "untrusted"
-                  : "trusted";
+                : trustedPlanIdSet.has(plan.planId.toLowerCase())
+                  ? "trusted"
+                  : "untrusted";
+            const planTrustLabel =
+              planTrustStatus === "trusted"
+                ? "Certified by trusted authority"
+                : planTrustStatus === "untrusted"
+                  ? "Not certified by a trusted authority"
+                  : proofPackResult === undefined
+                    ? "Not verified"
+                    : "Authority check not configured";
 
             return (
               <div
@@ -319,11 +346,7 @@ export function CompliancePackViewer({
                     {plan.descriptor?.displayName ?? "Unnamed rule"}
                   </strong>{" "}
                   <span data-uvp-field="plan-trust-status" data-uvp-badge={planTrustStatus}>
-                    {planTrustStatus === "trusted"
-                      ? "Certified by trusted authority"
-                      : planTrustStatus === "untrusted"
-                        ? "Not certified by a trusted authority"
-                        : "Not verified"}
+                    {planTrustLabel}
                   </span>
                 </div>
 
@@ -361,7 +384,17 @@ export function CompliancePackViewer({
                         att.status === "revoked" ||
                         att.onChainRevokedAt !== undefined ||
                         revokedUidSet.has(att.attestationUid.toLowerCase());
-                      const effectiveStatus = isRevoked ? "revoked" : att.status;
+                      const effectiveStatus = isRevoked
+                        ? "revoked"
+                        : canMarkAttestationActive && att.status === "attested"
+                          ? "attested"
+                          : "unverified";
+                      const statusLabel =
+                        effectiveStatus === "revoked"
+                          ? "Revoked"
+                          : effectiveStatus === "attested"
+                            ? "Active"
+                            : "Not verified";
                       return (
                         <li
                           key={`${att.attestationUid}:${att.version}`}
@@ -370,9 +403,7 @@ export function CompliancePackViewer({
                         >
                           <span data-uvp-field="attester-name">{att.attesterName}</span>{" "}
                           <span data-uvp-field="attestation-level">{att.level}</span>{" "}
-                          <span data-uvp-field="attestation-status">
-                            {isRevoked ? "Revoked" : "Active"}
-                          </span>
+                          <span data-uvp-field="attestation-status">{statusLabel}</span>
                           {att.descriptorMatchesCurrent === false ? (
                             <span data-uvp-field="descriptor-version-mismatch">
                               {" "}
@@ -518,18 +549,20 @@ export function CompliancePackViewer({
       <section data-uvp-section="participants">
         <h3>Participants &amp; credentials</h3>
         {resolvedPack.participants.map((participant) => {
-          const hasActiveKyb = participant.kybAttestations.some(
-            (kyb) =>
-              kyb.status === "attested" &&
-              kyb.onChainRevokedAt === undefined &&
-              !revokedUidSet.has(kyb.attestationUid.toLowerCase()),
-          );
           const participantTrustStatus =
-            proofPackResult === undefined
+            proofPackResult === undefined || !trustedCaChecked
               ? "unverified"
-              : untrustedParticipantSidSet.has(participant.sid.toLowerCase()) || !hasActiveKyb
-                ? "untrusted"
-                : "trusted";
+              : trustedParticipantSidSet.has(participant.sid.toLowerCase())
+                ? "trusted"
+                : "untrusted";
+          const participantTrustLabel =
+            participantTrustStatus === "trusted"
+              ? "Verified by trusted authority"
+              : participantTrustStatus === "untrusted"
+                ? "Not verified by a trusted authority"
+                : proofPackResult === undefined
+                  ? "Not verified"
+                  : "Authority check not configured";
 
           return (
             <div
@@ -546,11 +579,7 @@ export function CompliancePackViewer({
                   data-uvp-field="participant-trust-status"
                   data-uvp-badge={participantTrustStatus}
                 >
-                  {participantTrustStatus === "trusted"
-                    ? "Verified by trusted authority"
-                    : participantTrustStatus === "untrusted"
-                      ? "Not verified by a trusted authority"
-                      : "Not verified"}
+                  {participantTrustLabel}
                 </span>{" "}
                 <span data-uvp-field="onchain-status">
                   {participant.onChainStatus === "active"
@@ -586,7 +615,17 @@ export function CompliancePackViewer({
                       kyb.status === "revoked" ||
                       kyb.onChainRevokedAt !== undefined ||
                       revokedUidSet.has(kyb.attestationUid.toLowerCase());
-                    const effectiveStatus = isRevoked ? "revoked" : kyb.status;
+                    const effectiveStatus = isRevoked
+                      ? "revoked"
+                      : canMarkAttestationActive && kyb.status === "attested"
+                        ? "attested"
+                        : "unverified";
+                    const statusLabel =
+                      effectiveStatus === "revoked"
+                        ? "Revoked"
+                        : effectiveStatus === "attested"
+                          ? "Active"
+                          : "Not verified";
                     return (
                       <li
                         key={`${kyb.attestationUid}:${kyb.version}`}
@@ -595,7 +634,7 @@ export function CompliancePackViewer({
                       >
                         <span data-uvp-field="kyb-registrar-name">{kyb.registrarName}</span>{" "}
                         <span data-uvp-field="kyb-level">{kyb.level}</span>{" "}
-                        <span data-uvp-field="kyb-status">{isRevoked ? "Revoked" : "Active"}</span>
+                        <span data-uvp-field="kyb-status">{statusLabel}</span>
                       </li>
                     );
                   })}
@@ -723,7 +762,10 @@ export function CompliancePackViewer({
         <DisclosureReceiptsTable
           receipts={resolvedPack.disclosureReceipts}
           {...(proofPackResult !== undefined
-            ? { anchoredAtByReceiptId: proofPackResult.disclosureReceiptAnchoredAtById }
+            ? {
+                verifications: proofPackResult.disclosureReceiptVerificationsById,
+                anchoredAtByReceiptId: proofPackResult.disclosureReceiptAnchoredAtById,
+              }
             : {})}
           participantLabels={participantLabels}
           {...(onExportReceipt !== undefined ? { onExportReceipt } : {})}

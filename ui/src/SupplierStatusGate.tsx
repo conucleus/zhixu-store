@@ -64,6 +64,29 @@ export interface SupplierStatusGateProps {
   readonly className?: string;
 }
 
+function resolveMatchingKybTrustState(
+  state: SupplierOnboardingState,
+  chainId: number,
+  kybTrustState: SupplierKybTrustState | undefined,
+): SupplierKybTrustState | undefined {
+  if (kybTrustState === undefined) {
+    return undefined;
+  }
+  if (kybTrustState.chainId !== chainId) {
+    return undefined;
+  }
+  if ("sid" in state && kybTrustState.sid.toLowerCase() !== state.sid.toLowerCase()) {
+    return undefined;
+  }
+  if (
+    kybTrustState.account !== undefined &&
+    kybTrustState.account.toLowerCase() !== state.account.toLowerCase()
+  ) {
+    return undefined;
+  }
+  return kybTrustState;
+}
+
 function renderStoreErrorDetails(storeErrors: readonly FederatedStoreError[]): ReactNode {
   if (storeErrors.length === 0) {
     return null;
@@ -109,8 +132,9 @@ export function SupplierStatusGate({
   );
 
   const registrationAllowed = allowedStatuses.includes(state.status);
+  const resolvedKybTrustState = resolveMatchingKybTrustState(state, chainId, kybTrustState);
 
-  if (registrationAllowed && kybTrustState === undefined) {
+  if (registrationAllowed && resolvedKybTrustState === undefined && !requireTrustedKyb) {
     return <>{children}</>;
   }
 
@@ -175,22 +199,28 @@ export function SupplierStatusGate({
     );
   }
 
-  const trustState = kybTrustState!;
-  const hasStoreErrors = trustState.storeErrors.length > 0;
-
-  if (requireTrustedKyb && trustState.status !== "trusted") {
-    const blockedCopy = KYB_BLOCKED_COPY[trustState.status];
+  if (
+    resolvedKybTrustState === undefined ||
+    (requireTrustedKyb && resolvedKybTrustState.status !== "trusted")
+  ) {
+    const blockedStatus: Exclude<SupplierKybTrustStatus, "trusted"> =
+      resolvedKybTrustState !== undefined && resolvedKybTrustState.status !== "trusted"
+        ? resolvedKybTrustState.status
+        : "unknown";
+    const blockedCopy = KYB_BLOCKED_COPY[blockedStatus];
+    const storeErrors = resolvedKybTrustState?.storeErrors ?? [];
+    const hasStoreErrors = storeErrors.length > 0;
     return (
       <section
         data-uvp-component="supplier-status-gate"
         data-uvp-status={state.status}
-        data-uvp-kyb-status={trustState.status}
+        data-uvp-kyb-status={blockedStatus}
         data-uvp-blocked="true"
         className={className}
       >
         <p data-uvp-field="status-title">{blockedCopy.title}</p>
-        <span data-uvp-field="kyb-status" data-uvp-badge={trustState.status}>
-          {KYB_STATUS_LABELS[trustState.status]}
+        <span data-uvp-field="kyb-status" data-uvp-badge={blockedStatus}>
+          {KYB_STATUS_LABELS[blockedStatus]}
         </span>
         {hasStoreErrors ? (
           <p role="status" data-uvp-field="store-errors-notice">
@@ -213,7 +243,7 @@ export function SupplierStatusGate({
             <dt>Registration status</dt>
             <dd data-uvp-field="status">{state.status}</dd>
             <dt>Verification status</dt>
-            <dd data-uvp-field="kyb-status-raw">{trustState.status}</dd>
+            <dd data-uvp-field="kyb-status-raw">{blockedStatus}</dd>
             <dt>Account</dt>
             <dd data-uvp-field="account">{state.account}</dd>
             {"sid" in state ? (
@@ -222,16 +252,23 @@ export function SupplierStatusGate({
                 <dd data-uvp-field="sid">{state.sid}</dd>
               </>
             ) : null}
-            <dt>Sources reached</dt>
-            <dd data-uvp-field="reachable-stores">
-              {trustState.reachableStoreCount}/{trustState.totalStoreCount}
-            </dd>
+            {resolvedKybTrustState !== undefined ? (
+              <>
+                <dt>Sources reached</dt>
+                <dd data-uvp-field="reachable-stores">
+                  {resolvedKybTrustState.reachableStoreCount}/{resolvedKybTrustState.totalStoreCount}
+                </dd>
+              </>
+            ) : null}
           </dl>
-          {renderStoreErrorDetails(trustState.storeErrors)}
+          {renderStoreErrorDetails(storeErrors)}
         </details>
       </section>
     );
   }
+
+  const trustState = resolvedKybTrustState;
+  const hasStoreErrors = trustState.storeErrors.length > 0;
 
   return (
     <div

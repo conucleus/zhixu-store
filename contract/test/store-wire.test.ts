@@ -195,6 +195,32 @@ describe("store read wire contract", () => {
         error instanceof StoreReadContractError &&
         error.path === "response.suppliers[0].kybAttestations[0].status",
     );
+    assert.throws(
+      () =>
+        decodeStoreSupplierResponse({
+          supplier: {
+            ...supplier,
+            kybAttestations: [
+              { ...supplier.kybAttestations[0]!, registrarAuthorized: true },
+            ],
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.supplier.kybAttestations[0].registrarAuthorized",
+    );
+    assert.throws(
+      () =>
+        decodeStoreSupplierResponse({
+          supplier: {
+            ...supplier,
+            registrarAuthorized: true,
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.supplier.registrarAuthorized",
+    );
   });
 
   it("round-trips client compliance proof pack with plans/KYZ and disclosureReceipts and rejects malformed fields by path", () => {
@@ -473,6 +499,16 @@ describe("store read wire contract", () => {
       (error: unknown) =>
         error instanceof StoreReadContractError &&
         error.path === "proofPack.disclosureReceipts[0].anchorer",
+    );
+    assert.throws(
+      () =>
+        decodeStoreComplianceProofPack({
+          ...proofPack,
+          disclosureReceipt: receipt,
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "proofPack.disclosureReceipt",
     );
   });
 
@@ -971,6 +1007,44 @@ describe("store read wire contract", () => {
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "response.meta.syncStatus",
+    );
+    assert.throws(
+      () =>
+        decodeStoreVisibilityPolicyResponse({
+          policy: {
+            ...visibilityPolicyRecord,
+            rules: [
+              { viewerStageId: STAGE_ID, targetStageIds: [STAGE_ID], viaDockId: bytes32("9") },
+            ],
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.policy.rules[0].viaDockId",
+    );
+    assert.throws(
+      () =>
+        decodeStoreVisibilityPolicyResponse({
+          policy: {
+            ...visibilityPolicyRecord,
+            rulesJson: "[]",
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.policy.rulesJson",
+    );
+    assert.throws(
+      () =>
+        decodeStoreAdminVisibilityPolicyRecordResponse({
+          record: {
+            ...visibilityPolicyRecord,
+            rulesJson: "[]",
+          },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.record.rulesJson",
     );
     assert.deepEqual(
       decodeStoreAdminSupplierProfileRecordResponse({

@@ -91,56 +91,65 @@ const ComplianceProofOrderRelationSchema = literalUnion<
   (typeof COMPLIANCE_PROOF_ORDER_RELATIONS)[number]
 >(COMPLIANCE_PROOF_ORDER_RELATIONS);
 
-export const StoreSupplierProfileSchema = Type.Object({
-  version: PositiveSafeIntSchema,
-  entityType: SupplierProfileEntityTypeSchema,
-  visibility: SupplierProfileVisibilitySchema,
-  displayName: NonBlankStringSchema,
-  regions: Type.Array(Type.String()),
-  categories: Type.Array(Type.String()),
-  capabilities: Type.Array(Type.String()),
-  ownerSid: Type.Optional(NonZeroBytes32Schema),
-  codeAuditUri: Type.Optional(Type.String()),
-  metadataUri: Type.Optional(Type.String()),
-  registeredBy: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreSupplierProfileSchema = Type.Object(
+  {
+    version: PositiveSafeIntSchema,
+    entityType: SupplierProfileEntityTypeSchema,
+    visibility: SupplierProfileVisibilitySchema,
+    displayName: NonBlankStringSchema,
+    regions: Type.Array(Type.String()),
+    categories: Type.Array(Type.String()),
+    capabilities: Type.Array(Type.String()),
+    ownerSid: Type.Optional(NonZeroBytes32Schema),
+    codeAuditUri: Type.Optional(Type.String()),
+    metadataUri: Type.Optional(Type.String()),
+    registeredBy: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreSupplierProfile
   extends DeepReadonly<Static<typeof StoreSupplierProfileSchema>> {}
 
-export const StoreSupplierKybAttestationSchema = Type.Object({
-  attestationUid: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  registrarSid: Type.Optional(Bytes32Schema),
-  registrarAccount: AddressSchema,
-  onChainRevokedAt: Type.Optional(DecimalStringSchema),
-  registrarName: NonBlankStringSchema,
-  level: NonBlankStringSchema,
-  status: AttestationStatusSchema,
-  attestedAt: NonBlankStringSchema,
-  expiresAt: Type.Optional(Type.String()),
-  proofHash: Bytes32Schema,
-  proofUri: Type.Optional(Type.String()),
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreSupplierKybAttestationSchema = Type.Object(
+  {
+    attestationUid: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    registrarSid: Type.Optional(Bytes32Schema),
+    registrarAccount: AddressSchema,
+    onChainRevokedAt: Type.Optional(DecimalStringSchema),
+    registrarName: NonBlankStringSchema,
+    level: NonBlankStringSchema,
+    status: AttestationStatusSchema,
+    attestedAt: NonBlankStringSchema,
+    expiresAt: Type.Optional(Type.String()),
+    proofHash: Bytes32Schema,
+    proofUri: Type.Optional(Type.String()),
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreSupplierKybAttestation
   extends DeepReadonly<Static<typeof StoreSupplierKybAttestationSchema>> {}
 
-export const StoreDisclosureRequestTokenSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  viewer: AddressSchema,
-  targetSid: Type.Optional(Bytes32Schema),
-  planId: Type.Optional(Bytes32Schema),
-  orderId: Type.Optional(Bytes32Schema),
-  scope: DisclosureScopeSchema,
-  purpose: NonBlankStringSchema,
-  nonce: NonZeroBytes32Schema,
-  issuedAt: PositiveSafeIntSchema,
-  expiresAt: PositiveSafeIntSchema,
-  signature: HexSignatureSchema,
-});
+export const StoreDisclosureRequestTokenSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    viewer: AddressSchema,
+    targetSid: Type.Optional(Bytes32Schema),
+    planId: Type.Optional(Bytes32Schema),
+    orderId: Type.Optional(Bytes32Schema),
+    scope: DisclosureScopeSchema,
+    purpose: NonBlankStringSchema,
+    nonce: NonZeroBytes32Schema,
+    issuedAt: PositiveSafeIntSchema,
+    expiresAt: PositiveSafeIntSchema,
+    signature: HexSignatureSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreDisclosureRequestToken
   extends DeepReadonly<Static<typeof StoreDisclosureRequestTokenSchema>> {}
 
@@ -169,193 +178,242 @@ export function encodeDisclosureRequestHeader(token: StoreDisclosureRequestToken
   return encodeBase64Url(new TextEncoder().encode(json));
 }
 
-export const StoreDisclosureReceiptSchema = Type.Object({
-  receiptId: NonZeroBytes32Schema,
-  chainId: PositiveSafeIntSchema,
-  viewerAccount: AddressSchema,
-  viewerSid: NonZeroBytes32Schema,
-  targetSid: Bytes32Schema,
-  planId: Bytes32Schema,
-  orderId: Bytes32Schema,
-  scope: DisclosureScopeSchema,
-  purpose: NonBlankStringSchema,
-  disclosedSids: Type.Array(NonZeroBytes32Schema),
-  disclosedHash: NonZeroBytes32Schema,
-  salt: NonZeroBytes32Schema,
-  nonce: NonZeroBytes32Schema,
-  issuedAt: PositiveSafeIntSchema,
-  expiresAt: PositiveSafeIntSchema,
-  viewerSignature: HexSignatureSchema,
-  policyVersion: Type.Optional(PositiveSafeIntSchema),
-  asOfBlock: Type.Optional(DecimalStringSchema),
-  commitmentTxHash: Type.Optional(NonZeroBytes32Schema),
-  anchorRoot: Type.Optional(NonZeroBytes32Schema),
-  anchorer: Type.Optional(AddressSchema),
-  anchorTxHash: Type.Optional(NonZeroBytes32Schema),
-  merkleProof: Type.Optional(Type.Array(Bytes32Schema)),
-  createdAt: NonBlankStringSchema,
-});
+export const StoreDisclosureReceiptSchema = Type.Object(
+  {
+    receiptId: NonZeroBytes32Schema,
+    chainId: PositiveSafeIntSchema,
+    viewerAccount: AddressSchema,
+    viewerSid: NonZeroBytes32Schema,
+    targetSid: Bytes32Schema,
+    planId: Bytes32Schema,
+    orderId: Bytes32Schema,
+    scope: DisclosureScopeSchema,
+    purpose: NonBlankStringSchema,
+    disclosedSids: Type.Array(NonZeroBytes32Schema),
+    disclosedHash: NonZeroBytes32Schema,
+    salt: NonZeroBytes32Schema,
+    nonce: NonZeroBytes32Schema,
+    issuedAt: PositiveSafeIntSchema,
+    expiresAt: PositiveSafeIntSchema,
+    viewerSignature: HexSignatureSchema,
+    policyVersion: Type.Optional(PositiveSafeIntSchema),
+    asOfBlock: Type.Optional(DecimalStringSchema),
+    commitmentTxHash: Type.Optional(NonZeroBytes32Schema),
+    anchorRoot: Type.Optional(NonZeroBytes32Schema),
+    anchorer: Type.Optional(AddressSchema),
+    anchorTxHash: Type.Optional(NonZeroBytes32Schema),
+    merkleProof: Type.Optional(Type.Array(Bytes32Schema)),
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreDisclosureReceipt
   extends DeepReadonly<Static<typeof StoreDisclosureReceiptSchema>> {}
 
-export const StoreDisclosureReceiptsResponseSchema = Type.Object({
-  receipts: Type.Array(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StoreDisclosureReceiptsResponseSchema = Type.Object(
+  {
+    receipts: Type.Array(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreDisclosureReceiptsResponse = DeepReadonly<
   Static<typeof StoreDisclosureReceiptsResponseSchema>
 >;
 
-export const StoreSupplierProjectionSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  registryAddress: Type.Optional(AddressSchema),
-  sid: NonZeroBytes32Schema,
-  account: Type.Optional(AddressSchema),
-  onChainStatus: SupplierOnChainStatusSchema,
-  registeredAt: Type.Optional(ChainProvenanceSchema),
-  updatedAt: Type.Optional(ChainProvenanceSchema),
-  profile: Type.Optional(ref<StoreSupplierProfile>(StoreSupplierProfileSchema)),
-  kybAttestations: Type.Array(ref<StoreSupplierKybAttestation>(StoreSupplierKybAttestationSchema)),
-});
+export const StoreSupplierProjectionSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    registryAddress: Type.Optional(AddressSchema),
+    sid: NonZeroBytes32Schema,
+    account: Type.Optional(AddressSchema),
+    onChainStatus: SupplierOnChainStatusSchema,
+    registeredAt: Type.Optional(ChainProvenanceSchema),
+    updatedAt: Type.Optional(ChainProvenanceSchema),
+    profile: Type.Optional(ref<StoreSupplierProfile>(StoreSupplierProfileSchema)),
+    kybAttestations: Type.Array(
+      ref<StoreSupplierKybAttestation>(StoreSupplierKybAttestationSchema),
+    ),
+  },
+  { additionalProperties: false },
+);
 export interface StoreSupplierProjection
   extends DeepReadonly<Static<typeof StoreSupplierProjectionSchema>> {}
 
-export const StoreSupplierResponseSchema = Type.Object({
-  supplier: ref<StoreSupplierProjection>(StoreSupplierProjectionSchema),
-  disclosureReceipt: Type.Optional(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StoreSupplierResponseSchema = Type.Object(
+  {
+    supplier: ref<StoreSupplierProjection>(StoreSupplierProjectionSchema),
+    disclosureReceipt: Type.Optional(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreSupplierResponse = DeepReadonly<Static<typeof StoreSupplierResponseSchema>>;
 
-export const StoreSuppliersResponseSchema = Type.Object({
-  suppliers: Type.Array(ref<StoreSupplierProjection>(StoreSupplierProjectionSchema)),
-  disclosureReceipt: Type.Optional(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StoreSuppliersResponseSchema = Type.Object(
+  {
+    suppliers: Type.Array(ref<StoreSupplierProjection>(StoreSupplierProjectionSchema)),
+    disclosureReceipt: Type.Optional(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreSuppliersResponse = DeepReadonly<Static<typeof StoreSuppliersResponseSchema>>;
 
-export const StoreZhixuDescriptorSchema = Type.Object({
-  version: PositiveSafeIntSchema,
-  displayName: NonBlankStringSchema,
-  regions: Type.Array(Type.String()),
-  categories: Type.Array(Type.String()),
-  capabilities: Type.Array(Type.String()),
-  descriptorUri: Type.Optional(NonBlankStringSchema),
-  descriptorHash: Type.Optional(Bytes32Schema),
-  registeredBy: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreZhixuDescriptorSchema = Type.Object(
+  {
+    version: PositiveSafeIntSchema,
+    displayName: NonBlankStringSchema,
+    regions: Type.Array(Type.String()),
+    categories: Type.Array(Type.String()),
+    capabilities: Type.Array(Type.String()),
+    descriptorUri: Type.Optional(NonBlankStringSchema),
+    descriptorHash: Type.Optional(Bytes32Schema),
+    registeredBy: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreZhixuDescriptor
   extends DeepReadonly<Static<typeof StoreZhixuDescriptorSchema>> {}
 
-export const StoreZhixuAttestationSchema = Type.Object({
-  attestationUid: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  descriptorHash: Type.Optional(Bytes32Schema),
-  descriptorMatchesCurrent: Type.Optional(Type.Boolean()),
-  attesterSid: Type.Optional(Bytes32Schema),
-  attesterAccount: AddressSchema,
-  onChainRevokedAt: Type.Optional(DecimalStringSchema),
-  attesterName: NonBlankStringSchema,
-  level: NonBlankStringSchema,
-  status: AttestationStatusSchema,
-  attestedAt: NonBlankStringSchema,
-  expiresAt: Type.Optional(Type.String()),
-  proofHash: Bytes32Schema,
-  proofUri: Type.Optional(Type.String()),
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreZhixuAttestationSchema = Type.Object(
+  {
+    attestationUid: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    descriptorHash: Type.Optional(Bytes32Schema),
+    descriptorMatchesCurrent: Type.Optional(Type.Boolean()),
+    attesterSid: Type.Optional(Bytes32Schema),
+    attesterAccount: AddressSchema,
+    onChainRevokedAt: Type.Optional(DecimalStringSchema),
+    attesterName: NonBlankStringSchema,
+    level: NonBlankStringSchema,
+    status: AttestationStatusSchema,
+    attestedAt: NonBlankStringSchema,
+    expiresAt: Type.Optional(Type.String()),
+    proofHash: Bytes32Schema,
+    proofUri: Type.Optional(Type.String()),
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreZhixuAttestation
   extends DeepReadonly<Static<typeof StoreZhixuAttestationSchema>> {}
 
-export const StoreComplianceProofPlanSchema = Type.Object({
-  planId: Bytes32Schema,
-  planHash: Bytes32Schema,
-  publisher: Type.Optional(AddressSchema),
-  descriptor: Type.Optional(ref<StoreZhixuDescriptor>(StoreZhixuDescriptorSchema)),
-  attestations: Type.Array(ref<StoreZhixuAttestation>(StoreZhixuAttestationSchema)),
-});
+export const StoreComplianceProofPlanSchema = Type.Object(
+  {
+    planId: Bytes32Schema,
+    planHash: Bytes32Schema,
+    publisher: Type.Optional(AddressSchema),
+    descriptor: Type.Optional(ref<StoreZhixuDescriptor>(StoreZhixuDescriptorSchema)),
+    attestations: Type.Array(ref<StoreZhixuAttestation>(StoreZhixuAttestationSchema)),
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofPlan
   extends DeepReadonly<Static<typeof StoreComplianceProofPlanSchema>> {}
 
-export const StoreComplianceProofMilestoneSchema = Type.Object({
-  sourceId: Bytes32Schema,
-  signalId: Bytes32Schema,
-  stageId: Type.Optional(Bytes32Schema),
-  submitter: AddressSchema,
-  payloadHash: Bytes32Schema,
-  provenance: ChainProvenanceSchema,
-});
+export const StoreComplianceProofMilestoneSchema = Type.Object(
+  {
+    sourceId: Bytes32Schema,
+    signalId: Bytes32Schema,
+    stageId: Type.Optional(Bytes32Schema),
+    submitter: AddressSchema,
+    payloadHash: Bytes32Schema,
+    provenance: ChainProvenanceSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofMilestone
   extends DeepReadonly<Static<typeof StoreComplianceProofMilestoneSchema>> {}
 
-export const StoreComplianceProofOrderSchema = Type.Object({
-  planId: Bytes32Schema,
-  planHash: Type.Optional(Bytes32Schema),
-  orderId: Bytes32Schema,
-  relationToRoot: ComplianceProofOrderRelationSchema,
-  registeredAt: Type.Optional(ChainProvenanceSchema),
-  milestones: Type.Array(ref<StoreComplianceProofMilestone>(StoreComplianceProofMilestoneSchema)),
-});
+export const StoreComplianceProofOrderSchema = Type.Object(
+  {
+    planId: Bytes32Schema,
+    planHash: Type.Optional(Bytes32Schema),
+    orderId: Bytes32Schema,
+    relationToRoot: ComplianceProofOrderRelationSchema,
+    registeredAt: Type.Optional(ChainProvenanceSchema),
+    milestones: Type.Array(ref<StoreComplianceProofMilestone>(StoreComplianceProofMilestoneSchema)),
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofOrder
   extends DeepReadonly<Static<typeof StoreComplianceProofOrderSchema>> {}
 
-export const StoreComplianceProofParticipantRoleSchema = Type.Object({
-  planId: Bytes32Schema,
-  orderId: Bytes32Schema,
-  stageId: Bytes32Schema,
-});
+export const StoreComplianceProofParticipantRoleSchema = Type.Object(
+  {
+    planId: Bytes32Schema,
+    orderId: Bytes32Schema,
+    stageId: Bytes32Schema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofParticipantRole
   extends DeepReadonly<Static<typeof StoreComplianceProofParticipantRoleSchema>> {}
 
-export const StoreComplianceProofParticipantSchema = Type.Object({
-  sid: NonZeroBytes32Schema,
-  account: Type.Optional(AddressSchema),
-  onChainStatus: SupplierOnChainStatusSchema,
-  roles: Type.Array(
-    ref<StoreComplianceProofParticipantRole>(StoreComplianceProofParticipantRoleSchema),
-  ),
-  profile: Type.Optional(ref<StoreSupplierProfile>(StoreSupplierProfileSchema)),
-  kybAttestations: Type.Array(ref<StoreSupplierKybAttestation>(StoreSupplierKybAttestationSchema)),
-});
+export const StoreComplianceProofParticipantSchema = Type.Object(
+  {
+    sid: NonZeroBytes32Schema,
+    account: Type.Optional(AddressSchema),
+    onChainStatus: SupplierOnChainStatusSchema,
+    roles: Type.Array(
+      ref<StoreComplianceProofParticipantRole>(StoreComplianceProofParticipantRoleSchema),
+    ),
+    profile: Type.Optional(ref<StoreSupplierProfile>(StoreSupplierProfileSchema)),
+    kybAttestations: Type.Array(
+      ref<StoreSupplierKybAttestation>(StoreSupplierKybAttestationSchema),
+    ),
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofParticipant
   extends DeepReadonly<Static<typeof StoreComplianceProofParticipantSchema>> {}
 
-export const StoreComplianceProofDocumentFingerprintSchema = Type.Object({
-  planId: Bytes32Schema,
-  orderId: Bytes32Schema,
-  stageId: Bytes32Schema,
-  fileKey: Type.String(),
-  payload: EvenHexBytesSchema,
-  updatedAt: ChainProvenanceSchema,
-});
+export const StoreComplianceProofDocumentFingerprintSchema = Type.Object(
+  {
+    planId: Bytes32Schema,
+    orderId: Bytes32Schema,
+    stageId: Bytes32Schema,
+    fileKey: Type.String(),
+    payload: EvenHexBytesSchema,
+    updatedAt: ChainProvenanceSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofDocumentFingerprint
   extends DeepReadonly<Static<typeof StoreComplianceProofDocumentFingerprintSchema>> {}
 
-export const StoreComplianceProofPackSchema = Type.Object({
-  schemaVersion: Type.Literal(COMPLIANCE_PROOF_PACK_SCHEMA_VERSION),
-  generatedAt: NonBlankStringSchema,
-  chainId: PositiveSafeIntSchema,
-  asOfBlock: Type.Optional(DecimalStringSchema),
-  blockHash: Type.Optional(Bytes32Schema),
-  packHash: Bytes32Schema,
-  rootOrder: Type.Object({
-    planId: Bytes32Schema,
-    orderId: Bytes32Schema,
-  }),
-  plans: Type.Array(ref<StoreComplianceProofPlan>(StoreComplianceProofPlanSchema)),
-  orders: Type.Array(ref<StoreComplianceProofOrder>(StoreComplianceProofOrderSchema)),
-  dockLinks: Type.Array(ChainOrderDockLinkSchema),
-  participants: Type.Array(
-    ref<StoreComplianceProofParticipant>(StoreComplianceProofParticipantSchema),
-  ),
-  documentFingerprints: Type.Array(
-    ref<StoreComplianceProofDocumentFingerprint>(StoreComplianceProofDocumentFingerprintSchema),
-  ),
-  disclosureReceipts: Type.Array(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
-});
+export const StoreComplianceProofPackSchema = Type.Object(
+  {
+    schemaVersion: Type.Literal(COMPLIANCE_PROOF_PACK_SCHEMA_VERSION),
+    generatedAt: NonBlankStringSchema,
+    chainId: PositiveSafeIntSchema,
+    asOfBlock: Type.Optional(DecimalStringSchema),
+    blockHash: Type.Optional(Bytes32Schema),
+    packHash: Bytes32Schema,
+    rootOrder: Type.Object(
+      {
+        planId: Bytes32Schema,
+        orderId: Bytes32Schema,
+      },
+      { additionalProperties: false },
+    ),
+    plans: Type.Array(ref<StoreComplianceProofPlan>(StoreComplianceProofPlanSchema)),
+    orders: Type.Array(ref<StoreComplianceProofOrder>(StoreComplianceProofOrderSchema)),
+    dockLinks: Type.Array(ChainOrderDockLinkSchema),
+    participants: Type.Array(
+      ref<StoreComplianceProofParticipant>(StoreComplianceProofParticipantSchema),
+    ),
+    documentFingerprints: Type.Array(
+      ref<StoreComplianceProofDocumentFingerprint>(StoreComplianceProofDocumentFingerprintSchema),
+    ),
+    disclosureReceipts: Type.Array(ref<StoreDisclosureReceipt>(StoreDisclosureReceiptSchema)),
+  },
+  { additionalProperties: false },
+);
 export interface StoreComplianceProofPack
   extends DeepReadonly<Static<typeof StoreComplianceProofPackSchema>> {}
 
@@ -372,16 +430,22 @@ export interface StorePlanCatalogEntry extends ChainOnChainPlan {
 
 const StorePlanCatalogEntryPlaceholderSchema = Type.Unsafe<StorePlanCatalogEntry>(Type.Unknown());
 
-export const StorePlansResponseSchema = Type.Object({
-  plans: Type.Array(StorePlanCatalogEntryPlaceholderSchema),
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StorePlansResponseSchema = Type.Object(
+  {
+    plans: Type.Array(StorePlanCatalogEntryPlaceholderSchema),
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StorePlansResponse = DeepReadonly<Static<typeof StorePlansResponseSchema>>;
 
-export const StorePlanResponseSchema = Type.Object({
-  plan: StorePlanCatalogEntryPlaceholderSchema,
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StorePlanResponseSchema = Type.Object(
+  {
+    plan: StorePlanCatalogEntryPlaceholderSchema,
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StorePlanResponse = DeepReadonly<Static<typeof StorePlanResponseSchema>>;
 
 export interface SignedZhixuRecordWireInput extends ZhixuRecordTypedDataInput {
@@ -408,148 +472,184 @@ export interface SignedSupplierKybAttestationRecordWireInput
   readonly signature: string;
 }
 
-const StoreVisibilityPolicyRuleSchema = Type.Object({
-  viewerStageId: Bytes32Schema,
-  targetStageIds: Type.Array(Bytes32Schema, { minItems: 1 }),
-  includePrevious: Type.Optional(Type.Boolean()),
-  includeHistory: Type.Optional(Type.Boolean()),
-  requireOnChainCommitment: Type.Optional(Type.Boolean()),
-});
+const StoreVisibilityPolicyRuleSchema = Type.Object(
+  {
+    viewerStageId: Bytes32Schema,
+    targetStageIds: Type.Array(Bytes32Schema, { minItems: 1 }),
+    includePrevious: Type.Optional(Type.Boolean()),
+    includeHistory: Type.Optional(Type.Boolean()),
+    requireOnChainCommitment: Type.Optional(Type.Boolean()),
+  },
+  { additionalProperties: false },
+);
 
-export const StoreAdminZhixuRecordSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  planId: Bytes32Schema,
-  planHash: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  displayName: NonBlankStringSchema,
-  regions: Type.Array(Type.String()),
-  categories: Type.Array(Type.String()),
-  capabilities: Type.Array(Type.String()),
-  descriptorUri: Type.Optional(NonBlankStringSchema),
-  descriptorHash: Bytes32Schema,
-  registeredBy: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreAdminZhixuRecordSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    planId: Bytes32Schema,
+    planHash: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    displayName: NonBlankStringSchema,
+    regions: Type.Array(Type.String()),
+    categories: Type.Array(Type.String()),
+    capabilities: Type.Array(Type.String()),
+    descriptorUri: Type.Optional(NonBlankStringSchema),
+    descriptorHash: Bytes32Schema,
+    registeredBy: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreAdminZhixuRecord
   extends DeepReadonly<Static<typeof StoreAdminZhixuRecordSchema>> {}
 
-export const StoreAdminZhixuRecordResponseSchema = Type.Object({
-  record: ref<StoreAdminZhixuRecord>(StoreAdminZhixuRecordSchema),
-});
+export const StoreAdminZhixuRecordResponseSchema = Type.Object(
+  {
+    record: ref<StoreAdminZhixuRecord>(StoreAdminZhixuRecordSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreAdminZhixuRecordResponse = DeepReadonly<
   Static<typeof StoreAdminZhixuRecordResponseSchema>
 >;
 
-export const StoreAdminZhixuAttestationRecordSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  planId: Bytes32Schema,
-  planHash: Bytes32Schema,
-  descriptorHash: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  attesterSid: Bytes32Schema,
-  attesterName: NonBlankStringSchema,
-  level: NonBlankStringSchema,
-  status: AttestationStatusSchema,
-  attestedAt: NonBlankStringSchema,
-  expiresAt: Type.Optional(Type.String()),
-  proofHash: Bytes32Schema,
-  proofUri: Type.Optional(Type.String()),
-  attesterAccount: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreAdminZhixuAttestationRecordSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    planId: Bytes32Schema,
+    planHash: Bytes32Schema,
+    descriptorHash: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    attesterSid: Bytes32Schema,
+    attesterName: NonBlankStringSchema,
+    level: NonBlankStringSchema,
+    status: AttestationStatusSchema,
+    attestedAt: NonBlankStringSchema,
+    expiresAt: Type.Optional(Type.String()),
+    proofHash: Bytes32Schema,
+    proofUri: Type.Optional(Type.String()),
+    attesterAccount: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreAdminZhixuAttestationRecord
   extends DeepReadonly<Static<typeof StoreAdminZhixuAttestationRecordSchema>> {}
 
-export const StoreAdminZhixuAttestationRecordResponseSchema = Type.Object({
-  record: ref<StoreAdminZhixuAttestationRecord>(StoreAdminZhixuAttestationRecordSchema),
-});
+export const StoreAdminZhixuAttestationRecordResponseSchema = Type.Object(
+  {
+    record: ref<StoreAdminZhixuAttestationRecord>(StoreAdminZhixuAttestationRecordSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreAdminZhixuAttestationRecordResponse = DeepReadonly<
   Static<typeof StoreAdminZhixuAttestationRecordResponseSchema>
 >;
 
-export const StoreAdminVisibilityPolicyRecordSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  planId: Bytes32Schema,
-  planHash: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  rules: Type.Array(StoreVisibilityPolicyRuleSchema),
-  rulesJson: NonBlankStringSchema,
-  registeredBy: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreAdminVisibilityPolicyRecordSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    planId: Bytes32Schema,
+    planHash: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    rules: Type.Array(StoreVisibilityPolicyRuleSchema),
+    rulesJson: NonBlankStringSchema,
+    registeredBy: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreAdminVisibilityPolicyRecord
   extends DeepReadonly<Static<typeof StoreAdminVisibilityPolicyRecordSchema>> {}
 
-export const StoreAdminVisibilityPolicyRecordResponseSchema = Type.Object({
-  record: ref<StoreAdminVisibilityPolicyRecord>(StoreAdminVisibilityPolicyRecordSchema),
-});
+export const StoreAdminVisibilityPolicyRecordResponseSchema = Type.Object(
+  {
+    record: ref<StoreAdminVisibilityPolicyRecord>(StoreAdminVisibilityPolicyRecordSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreAdminVisibilityPolicyRecordResponse = DeepReadonly<
   Static<typeof StoreAdminVisibilityPolicyRecordResponseSchema>
 >;
 export type StoreVisibilityPolicyWriteResponse = StoreAdminVisibilityPolicyRecordResponse;
 
-export const StoreVisibilityPolicyResponseSchema = Type.Object({
-  policy: ref<StoreAdminVisibilityPolicyRecord>(StoreAdminVisibilityPolicyRecordSchema),
-  meta: Type.Optional(ChainReadMetaSchema),
-});
+export const StoreVisibilityPolicyResponseSchema = Type.Object(
+  {
+    policy: ref<StoreAdminVisibilityPolicyRecord>(StoreAdminVisibilityPolicyRecordSchema),
+    meta: Type.Optional(ChainReadMetaSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreVisibilityPolicyResponse = DeepReadonly<
   Static<typeof StoreVisibilityPolicyResponseSchema>
 >;
 
-export const StoreAdminSupplierProfileRecordSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  sid: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  entityType: SupplierProfileEntityTypeSchema,
-  displayName: NonBlankStringSchema,
-  regions: Type.Array(Type.String()),
-  categories: Type.Array(Type.String()),
-  capabilities: Type.Array(Type.String()),
-  ownerSid: Bytes32Schema,
-  codeAuditUri: Type.Optional(Type.String()),
-  metadataUri: Type.Optional(Type.String()),
-  visibility: SupplierProfileVisibilitySchema,
-  registeredBy: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreAdminSupplierProfileRecordSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    sid: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    entityType: SupplierProfileEntityTypeSchema,
+    displayName: NonBlankStringSchema,
+    regions: Type.Array(Type.String()),
+    categories: Type.Array(Type.String()),
+    capabilities: Type.Array(Type.String()),
+    ownerSid: Bytes32Schema,
+    codeAuditUri: Type.Optional(Type.String()),
+    metadataUri: Type.Optional(Type.String()),
+    visibility: SupplierProfileVisibilitySchema,
+    registeredBy: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreAdminSupplierProfileRecord
   extends DeepReadonly<Static<typeof StoreAdminSupplierProfileRecordSchema>> {}
 
-export const StoreAdminSupplierProfileRecordResponseSchema = Type.Object({
-  record: ref<StoreAdminSupplierProfileRecord>(StoreAdminSupplierProfileRecordSchema),
-});
+export const StoreAdminSupplierProfileRecordResponseSchema = Type.Object(
+  {
+    record: ref<StoreAdminSupplierProfileRecord>(StoreAdminSupplierProfileRecordSchema),
+  },
+  { additionalProperties: false },
+);
 export type StoreAdminSupplierProfileRecordResponse = DeepReadonly<
   Static<typeof StoreAdminSupplierProfileRecordResponseSchema>
 >;
 
-export const StoreAdminSupplierKybAttestationRecordSchema = Type.Object({
-  chainId: PositiveSafeIntSchema,
-  sid: Bytes32Schema,
-  version: PositiveSafeIntSchema,
-  registrarSid: Bytes32Schema,
-  registrarName: NonBlankStringSchema,
-  level: NonBlankStringSchema,
-  status: AttestationStatusSchema,
-  attestedAt: NonBlankStringSchema,
-  expiresAt: Type.Optional(Type.String()),
-  proofHash: Bytes32Schema,
-  proofUri: Type.Optional(Type.String()),
-  registrarAccount: AddressSchema,
-  signature: HexSignatureSchema,
-  createdAt: NonBlankStringSchema,
-});
+export const StoreAdminSupplierKybAttestationRecordSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    sid: Bytes32Schema,
+    version: PositiveSafeIntSchema,
+    registrarSid: Bytes32Schema,
+    registrarName: NonBlankStringSchema,
+    level: NonBlankStringSchema,
+    status: AttestationStatusSchema,
+    attestedAt: NonBlankStringSchema,
+    expiresAt: Type.Optional(Type.String()),
+    proofHash: Bytes32Schema,
+    proofUri: Type.Optional(Type.String()),
+    registrarAccount: AddressSchema,
+    signature: HexSignatureSchema,
+    createdAt: NonBlankStringSchema,
+  },
+  { additionalProperties: false },
+);
 export interface StoreAdminSupplierKybAttestationRecord
   extends DeepReadonly<Static<typeof StoreAdminSupplierKybAttestationRecordSchema>> {}
 
-export const StoreAdminSupplierKybAttestationRecordResponseSchema = Type.Object({
-  record: ref<StoreAdminSupplierKybAttestationRecord>(
-    StoreAdminSupplierKybAttestationRecordSchema,
-  ),
-});
+export const StoreAdminSupplierKybAttestationRecordResponseSchema = Type.Object(
+  {
+    record: ref<StoreAdminSupplierKybAttestationRecord>(
+      StoreAdminSupplierKybAttestationRecordSchema,
+    ),
+  },
+  { additionalProperties: false },
+);
 export type StoreAdminSupplierKybAttestationRecordResponse = DeepReadonly<
   Static<typeof StoreAdminSupplierKybAttestationRecordResponseSchema>
 >;

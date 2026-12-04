@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
-import { Client, Pool } from "pg";
+import { Client, Pool, type PoolClient } from "pg";
 import type { Address, Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
@@ -20,6 +20,7 @@ import {
   REGISTRY_MAX_QUERY_SIDS,
   REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
+  validateVisibilityPolicyRecordInput,
   verifyDisclosureRequestSignature,
   type SupplierKybAttestationRecordFields,
   type SupplierProfileRecordFields,
@@ -1219,6 +1220,64 @@ describe("migrations and storage errors", () => {
       await brokenPool.end();
     }
   });
+
+  it("destroys dirty transaction clients when BEGIN or ROLLBACK fails", async () => {
+    const fields = visibilityPolicyFields({ planId: randomPlanId(), planHash: randomPlanId(), version: 1 });
+    const signature = await signVisibilityPolicy(fields);
+
+    const beginReleaseArgs: Array<boolean | Error | undefined> = [];
+    const beginFailPool = {
+      connect: async () =>
+        ({
+          query: async (sql: string) => {
+            if (sql === "BEGIN") {
+              throw new Error("begin failed");
+            }
+            return { rows: [], rowCount: 0 };
+          },
+          release: (destroy?: boolean | Error) => {
+            beginReleaseArgs.push(destroy);
+          }
+        }) as unknown as PoolClient
+    } as unknown as Pool;
+    const beginFailStore = new PostgresZhixuRegistryStore({ pool: beginFailPool });
+    await assert.rejects(
+      beginFailStore.registerVisibilityPolicy({ ...fields, signature }),
+      (error: unknown) =>
+        error instanceof RegistryStorageError &&
+        error.code === "registry_storage_error" &&
+        error.operation === "registerVisibilityPolicy"
+    );
+    assert.deepEqual(beginReleaseArgs, [true]);
+
+    const rollbackReleaseArgs: Array<boolean | Error | undefined> = [];
+    const rollbackFailPool = {
+      connect: async () =>
+        ({
+          query: async (sql: string) => {
+            if (sql === "BEGIN") {
+              return { rows: [], rowCount: 0 };
+            }
+            if (sql === "ROLLBACK") {
+              throw new Error("rollback failed");
+            }
+            throw new Error("insert failed");
+          },
+          release: (destroy?: boolean | Error) => {
+            rollbackReleaseArgs.push(destroy);
+          }
+        }) as unknown as PoolClient
+    } as unknown as Pool;
+    const rollbackFailStore = new PostgresZhixuRegistryStore({ pool: rollbackFailPool });
+    await assert.rejects(
+      rollbackFailStore.registerVisibilityPolicy({ ...fields, signature }),
+      (error: unknown) =>
+        error instanceof RegistryStorageError &&
+        error.code === "registry_storage_error" &&
+        error.operation === "registerVisibilityPolicy"
+    );
+    assert.deepEqual(rollbackReleaseArgs, [true]);
+  });
 });
 
 describe("visibility policies", () => {
@@ -1402,6 +1461,215 @@ describe("visibility policies", () => {
     );
     assert.equal(bobV1.registeredBy, bob.address.toLowerCase());
     assert.equal(bobV1.version, 1);
+  });
+
+  it("serializes concurrent unguarded and guarded writes on the same key with advisory lock", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const unguardedFields = visibilityPolicyFields({ planId, planHash, version: 10 });
+    const guardedFields = visibilityPolicyFields({ planId, planHash, version: 2 });
+    const [unguardedSig, guardedSig] = await Promise.all([
+      signVisibilityPolicy(unguardedFields),
+      signVisibilityPolicy(guardedFields)
+    ]);
+
+    let notifyBeforeCommit!: () => void;
+    const beforeCommit = new Promise<void>((resolve) => {
+      notifyBeforeCommit = resolve;
+    });
+    let releaseCommit!: () => void;
+    const commitGate = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+
+    const pausedCommitPool = new Proxy(pool, {
+      get(target, prop, receiver) {
+        if (prop === "connect") {
+          return async () => {
+            const client = await target.connect();
+            return new Proxy(client, {
+              get(clientTarget, clientProp, clientReceiver) {
+                if (clientProp === "query") {
+                  return async (...args: unknown[]) => {
+                    if (args[0] === "COMMIT") {
+                      notifyBeforeCommit();
+                      await commitGate;
+                    }
+                    return (clientTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                  };
+                }
+                const value = Reflect.get(clientTarget, clientProp, clientReceiver);
+                return typeof value === "function" ? value.bind(clientTarget) : value;
+              }
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+
+    const pausedUnguardedStore = new PostgresZhixuRegistryStore({
+      pool: pausedCommitPool,
+      now: () => fixedNow
+    });
+
+    const unguardedPromise = pausedUnguardedStore.registerVisibilityPolicy({
+      ...unguardedFields,
+      signature: unguardedSig
+    });
+    await beforeCommit;
+
+    let guardedSettled = false;
+    const guardedPromise = store
+      .registerVisibilityPolicy(
+        { ...guardedFields, signature: guardedSig },
+        { requireMonotonicVersion: true, maxVersionsPerKey: 1 }
+      )
+      .finally(() => {
+        guardedSettled = true;
+      });
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(guardedSettled, false);
+
+    releaseCommit();
+    const unguardedRecord = await unguardedPromise;
+    assert.equal(unguardedRecord.version, 10);
+
+    await assert.rejects(
+      guardedPromise,
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["currentMaxVersion"] === 10
+    );
+    assert.deepEqual(
+      await store.getLatestVisibilityPolicy({
+        chainId,
+        planId,
+        planHash,
+        registeredBy: alice.address
+      }),
+      unguardedRecord
+    );
+  });
+
+  it("rejects stale or version-capped guarded policies before invoking EIP-1271 verifier and exposes sync input validator", async () => {
+    const planId = randomPlanId();
+    const planHash = randomPlanId();
+    const contractPublisher = "0x0000000000000000000000000000000000001274" as Address;
+    const contractSignature = `0x${"cd".repeat(96)}` as Hex;
+    const guardrails = { requireMonotonicVersion: true, maxVersionsPerKey: 2 };
+
+    let verifierCalls = 0;
+    const storeWithEip1271 = new PostgresZhixuRegistryStore({
+      pool,
+      now: () => fixedNow,
+      eip1271Verifier: async ({ account }) => {
+        verifierCalls += 1;
+        return account.toLowerCase() === contractPublisher.toLowerCase();
+      }
+    });
+
+    const v2 = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 2,
+      registeredBy: contractPublisher
+    });
+    const v1 = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 1,
+      registeredBy: contractPublisher
+    });
+    const v3 = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 3,
+      registeredBy: contractPublisher
+    });
+    const v4 = visibilityPolicyFields({
+      planId,
+      planHash,
+      version: 4,
+      registeredBy: contractPublisher
+    });
+
+    await storeWithEip1271.registerVisibilityPolicy(
+      { ...v2, signature: contractSignature },
+      guardrails
+    );
+    assert.equal(verifierCalls, 1);
+
+    verifierCalls = 0;
+    await assert.rejects(
+      storeWithEip1271.registerVisibilityPolicy(
+        { ...v1, signature: contractSignature },
+        guardrails
+      ),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["currentMaxVersion"] === 2
+    );
+    assert.equal(verifierCalls, 0);
+
+    await storeWithEip1271.registerVisibilityPolicy(
+      { ...v3, signature: contractSignature },
+      guardrails
+    );
+    assert.equal(verifierCalls, 1);
+
+    verifierCalls = 0;
+    await assert.rejects(
+      storeWithEip1271.registerVisibilityPolicy(
+        { ...v4, signature: contractSignature },
+        guardrails
+      ),
+      (error: unknown) =>
+        error instanceof RegistryEntryConflictError &&
+        error.code === "registry_entry_conflict" &&
+        error.key["versionCount"] === 2 &&
+        error.key["maxVersionsPerKey"] === 2
+    );
+    assert.equal(verifierCalls, 0);
+
+    const validated = validateVisibilityPolicyRecordInput({
+      ...v4,
+      signature: contractSignature
+    });
+    assert.equal(validated.registeredBy, contractPublisher.toLowerCase());
+    assert.equal(validated.signature, contractSignature);
+
+    assert.throws(
+      () =>
+        validateVisibilityPolicyRecordInput({
+          ...v4,
+          rules: [
+            {
+              viewerStageId: randomPlanId(),
+              targetStageIds: [randomPlanId()],
+              viaDockId: randomPlanId()
+            } as unknown as VisibilityPolicyRecordFields["rules"][number]
+          ],
+          signature: contractSignature
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("viaDockId")
+    );
+    assert.throws(
+      () =>
+        validateVisibilityPolicyRecordInput({
+          ...v4,
+          signature: "not-a-signature"
+        }),
+      (error: unknown) =>
+        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+    );
   });
 });
 
@@ -1649,17 +1917,94 @@ describe("disclosure receipts", () => {
         error.message.includes("merkleProof")
     );
 
+    await assert.rejects(
+      () =>
+        store.markReceiptsAnchored({
+          chainId,
+          anchorRoot: randomPlanId(),
+          anchorer: carol.address,
+          entries: [{ receiptId: zeroBytes32, merkleProof: [] }]
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("receiptId")
+    );
+    await assert.rejects(
+      () =>
+        store.markReceiptsAnchored({
+          chainId,
+          anchorRoot: randomPlanId(),
+          anchorer: carol.address,
+          entries: [
+            { receiptId: recorded.receiptId, merkleProof: [randomPlanId()] },
+            {
+              receiptId: `0x${recorded.receiptId.slice(2).toUpperCase()}`,
+              merkleProof: [randomPlanId()]
+            }
+          ]
+        }),
+      (error: unknown) =>
+        error instanceof RegistryValidationError &&
+        error.code === "registry_input_invalid" &&
+        error.message.includes("receiptId")
+    );
+
+    const firstAnchorRoot = randomPlanId();
+    const firstProof = [randomPlanId()];
     const anchoredWithoutTxHash = await store.markReceiptsAnchored({
       chainId,
-      anchorRoot: randomPlanId(),
+      anchorRoot: firstAnchorRoot,
       anchorer: carol.address,
-      entries: [{ receiptId: recorded.receiptId, merkleProof: [randomPlanId()] }]
+      entries: [{ receiptId: recorded.receiptId, merkleProof: firstProof }]
     });
     assert.equal(anchoredWithoutTxHash, 1);
     const fetchedAnchored = await store.listDisclosureReceiptsByTarget({ chainId, targetSid });
     assert.equal(fetchedAnchored[0]?.anchorTxHash, undefined);
     assert.equal(fetchedAnchored[0]?.anchorer, carol.address.toLowerCase());
-    assert.ok(fetchedAnchored[0]?.anchorRoot !== undefined);
+    assert.equal(fetchedAnchored[0]?.anchorRoot, firstAnchorRoot);
+    assert.deepEqual(fetchedAnchored[0]?.merkleProof, firstProof);
+
+    const secondAttempt = await store.markReceiptsAnchored({
+      chainId,
+      anchorRoot: randomPlanId(),
+      anchorer: bob.address,
+      anchorTxHash: randomPlanId(),
+      entries: [{ receiptId: recorded.receiptId, merkleProof: [randomPlanId()] }]
+    });
+    assert.equal(secondAttempt, 0);
+    const fetchedAfterSecond = await store.listDisclosureReceiptsByTarget({ chainId, targetSid });
+    assert.equal(fetchedAfterSecond[0]?.anchorRoot, firstAnchorRoot);
+    assert.equal(fetchedAfterSecond[0]?.anchorer, carol.address.toLowerCase());
+    assert.equal(fetchedAfterSecond[0]?.anchorTxHash, undefined);
+    assert.deepEqual(fetchedAfterSecond[0]?.merkleProof, firstProof);
+
+    await assert.rejects(
+      pool.query(
+        `UPDATE zhixu_registry_disclosure_receipts
+         SET anchorer = $1
+         WHERE chain_id = $2 AND receipt_id = $3`,
+        [ZERO_ADDRESS, chainId, recorded.receiptId]
+      ),
+      (error: unknown) =>
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error as { readonly code?: unknown }).code === "23514"
+    );
+    await assert.rejects(
+      pool.query(
+        `UPDATE zhixu_registry_disclosure_receipts
+         SET anchorer = NULL
+         WHERE chain_id = $1 AND receipt_id = $2`,
+        [chainId, recorded.receiptId]
+      ),
+      (error: unknown) =>
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error as { readonly code?: unknown }).code === "23514"
+    );
   });
 });
 

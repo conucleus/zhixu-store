@@ -31,6 +31,8 @@ import {
 import type { AdminAuthPolicy } from "./admin-auth.js";
 
 export const MAX_QUERY_LIST_ITEMS = 100;
+export const MAX_REVOCATION_QUERY_BATCH_ITEMS = 50;
+export const DEFAULT_BATCH_CONCURRENCY = 4;
 const MAX_COMPLIANCE_REVOCATION_QUERY_LIMIT = 1_000;
 export const MAX_COMPLIANCE_REVOCATION_PAGES = 100;
 
@@ -74,6 +76,7 @@ export interface StoreRouteContext {
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
   readonly now: () => Date;
+  readonly maxUnfilteredAttestationBatchRows?: number;
 }
 
 export interface StoreRouteModule {
@@ -89,6 +92,22 @@ export class InvalidPathParameterError extends Error {
 
   constructor(readonly rawValue: string) {
     super("path parameter is not a valid percent-encoded value");
+  }
+}
+
+export class RegistryAttestationLimitExceededError extends Error {
+  override readonly name = "RegistryAttestationLimitExceededError";
+  readonly code = "registry_attestation_limit_exceeded" as const;
+  readonly status = 503;
+
+  constructor(
+    readonly entityKind: "supplier" | "plan",
+    readonly entityId: Hex,
+    readonly rowLimit: number,
+  ) {
+    super(
+      `${entityKind} ${entityId} reached the unfiltered attestation query limit (${rowLimit}); specify explicit attester or registrar filters`,
+    );
   }
 }
 
@@ -241,6 +260,84 @@ export function chunkArray<T>(items: readonly T[], size: number): readonly (read
   return chunks;
 }
 
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const normalizedConcurrency = Number.isFinite(concurrency)
+    ? Math.max(1, Math.floor(concurrency))
+    : DEFAULT_BATCH_CONCURRENCY;
+  const workerCount = Math.min(normalizedConcurrency, items.length);
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let failed = false;
+
+  async function runWorker(): Promise<void> {
+    while (!failed && nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = await fn(items[index]!);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
+export async function queryBatchesWithBisect<TId extends Hex, TRow>(params: {
+  readonly entityKind: "supplier" | "plan";
+  readonly ids: readonly TId[];
+  readonly initialBatchSize: number;
+  readonly rowLimit: number;
+  readonly concurrency?: number;
+  readonly fetchBatch: (batchIds: readonly TId[], limit: number) => Promise<readonly TRow[]>;
+}): Promise<readonly TRow[]> {
+  if (!Number.isInteger(params.initialBatchSize) || params.initialBatchSize < 1) {
+    throw new ConfigError("initialBatchSize must be a positive integer");
+  }
+  if (!Number.isInteger(params.rowLimit) || params.rowLimit < 1) {
+    throw new ConfigError("rowLimit must be a positive integer");
+  }
+  if (params.ids.length === 0) {
+    return [];
+  }
+
+  const queryBatch = async (batchIds: readonly TId[]): Promise<readonly TRow[]> => {
+    const rows = await params.fetchBatch(batchIds, params.rowLimit);
+    if (rows.length < params.rowLimit) {
+      return rows;
+    }
+    if (batchIds.length <= 1) {
+      throw new RegistryAttestationLimitExceededError(
+        params.entityKind,
+        batchIds[0]!,
+        params.rowLimit,
+      );
+    }
+    const mid = Math.floor(batchIds.length / 2);
+    const left = await queryBatch(batchIds.slice(0, mid));
+    const right = await queryBatch(batchIds.slice(mid));
+    return [...left, ...right];
+  };
+
+  const batches = chunkArray(params.ids, params.initialBatchSize);
+  const batchResults = await mapWithConcurrency(
+    batches,
+    params.concurrency ?? DEFAULT_BATCH_CONCURRENCY,
+    queryBatch,
+  );
+  return batchResults.flat();
+}
+
 export function readApiHeader(
   headers: StoreApiRequest["headers"],
   name: string,
@@ -376,14 +473,12 @@ export async function lookupSuppliersBySids(
     return [];
   }
   const batches = chunkArray(uniqueSids, MAX_QUERY_LIST_ITEMS);
-  const results = await Promise.all(
-    batches.map((batch) =>
-      chainReadClient.listSuppliers({
-        sids: batch,
-        ...(options?.activeOnly !== undefined ? { activeOnly: options.activeOnly } : {}),
-        ...(options?.freshness ?? {}),
-      }),
-    ),
+  const results = await mapWithConcurrency(batches, DEFAULT_BATCH_CONCURRENCY, (batch) =>
+    chainReadClient.listSuppliers({
+      sids: batch,
+      ...(options?.activeOnly !== undefined ? { activeOnly: options.activeOnly } : {}),
+      ...(options?.freshness ?? {}),
+    }),
   );
   const bySid = new Map<string, ChainOnChainSupplier>();
   for (const suppliers of results) {
@@ -441,9 +536,11 @@ export async function lookupAttestationRevocations(
     }
   }
 
-  const batches = chunkArray([...uniqueTargets.values()], MAX_QUERY_LIST_ITEMS);
-  const batchResults = await Promise.all(
-    batches.map(async (batch) => {
+  const batches = chunkArray([...uniqueTargets.values()], MAX_REVOCATION_QUERY_BATCH_ITEMS);
+  const batchResults = await mapWithConcurrency(
+    batches,
+    DEFAULT_BATCH_CONCURRENCY,
+    async (batch) => {
       const revokers = [...new Set(batch.map((target) => target.revoker))];
       const uids = [...new Set(batch.map((target) => target.uid))];
       const batchRevocations: Array<{ readonly key: string; readonly revokedAt: number }> = [];
@@ -493,7 +590,7 @@ export async function lookupAttestationRevocations(
       }
 
       return { batchRevocations, batchMeta };
-    }),
+    },
   );
 
   let meta: ChainReadMeta | undefined;
@@ -533,14 +630,12 @@ export async function lookupDisclosureCommitments(
 
   const normalizedCommitter = committer.toLowerCase() as Address;
   const batches = chunkArray(uniqueHashes, MAX_QUERY_LIST_ITEMS);
-  const responses = await Promise.all(
-    batches.map((batch) =>
-      chainReadClient.listComplianceCommitments({
-        committer: normalizedCommitter,
-        hashes: batch,
-        ...(freshness ?? {}),
-      }),
-    ),
+  const responses = await mapWithConcurrency(batches, DEFAULT_BATCH_CONCURRENCY, (batch) =>
+    chainReadClient.listComplianceCommitments({
+      committer: normalizedCommitter,
+      hashes: batch,
+      ...(freshness ?? {}),
+    }),
   );
 
   let meta: ChainReadMeta | undefined;

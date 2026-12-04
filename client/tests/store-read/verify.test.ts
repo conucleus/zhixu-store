@@ -502,10 +502,14 @@ function createMatchingChainFactsReader(
     readonly useMulticall?: boolean;
     readonly overrides?: Partial<{
       readonly identityRegistry: Address;
-      readonly accountOf: Address;
+      readonly accountOf: Address | ((sid: Hex) => Address);
       readonly planHash: Hex;
+      readonly planFinalized: boolean;
       readonly planPublisher: Address;
       readonly orderExists: boolean;
+      readonly effectiveStageSupplier:
+        | Hex
+        | ((planId: Hex, orderId: Hex, stageId: Hex) => Hex);
       readonly signal: readonly [boolean, Hex, Hex, bigint, Address];
       readonly stageFile: readonly [boolean, Hex];
       readonly dockLink: {
@@ -536,13 +540,17 @@ function createMatchingChainFactsReader(
     switch (call.functionName) {
       case "identityRegistry":
         return options?.overrides?.identityRegistry ?? IDENTITY_REGISTRY_ADDRESS;
-      case "accountOf":
-        return (
-          options?.overrides?.accountOf ??
-          (fixture.supplierAcct.address.toLowerCase() as Address)
-        );
+      case "accountOf": {
+        const override = options?.overrides?.accountOf;
+        if (typeof override === "function") {
+          return override(call.args?.[0] as Hex);
+        }
+        return override ?? (fixture.supplierAcct.address.toLowerCase() as Address);
+      }
       case "planHash":
         return options?.overrides?.planHash ?? fixture.planHash;
+      case "planFinalized":
+        return options?.overrides?.planFinalized ?? true;
       case "planPublisher":
         return (
           options?.overrides?.planPublisher ??
@@ -550,6 +558,17 @@ function createMatchingChainFactsReader(
         );
       case "orderExists":
         return options?.overrides?.orderExists ?? true;
+      case "effectiveStageSupplier": {
+        const override = options?.overrides?.effectiveStageSupplier;
+        if (typeof override === "function") {
+          return override(
+            call.args?.[0] as Hex,
+            call.args?.[1] as Hex,
+            call.args?.[2] as Hex,
+          );
+        }
+        return override ?? fixture.sid;
+      }
       case "getSignal":
         return (
           options?.overrides?.signal ?? [
@@ -681,16 +700,23 @@ describe("standalone supplier profile & KYB attestation verifiers", () => {
     expect(noWhitelist.expectedUid).toBe(fixture.attestationUid);
     expect(noWhitelist.trusted).toBeUndefined();
 
-    const trustedOk = await verifySupplierKybAttestation(
+    const trustedMissingAsOf = await verifySupplierKybAttestation(
       { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
       { trustedCaAddresses: [fixture.registrarAcct.address] },
+    );
+    expect(trustedMissingAsOf.valid).toBe(false);
+    expect(trustedMissingAsOf.errors).toContain("as_of_required_for_expiring_attestation");
+
+    const trustedOk = await verifySupplierKybAttestation(
+      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+      { trustedCaAddresses: [fixture.registrarAcct.address], asOf: ORDER_TIMESTAMP_SEC },
     );
     expect(trustedOk.valid).toBe(true);
     expect(trustedOk.trusted).toBe(true);
 
     const untrustedStillCryptographicallyValid = await verifySupplierKybAttestation(
       { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      { trustedCaAddresses: [fixture.attesterAcct.address] },
+      { trustedCaAddresses: [fixture.attesterAcct.address], asOf: ORDER_TIMESTAMP_SEC },
     );
     expect(untrustedStillCryptographicallyValid.valid).toBe(true);
     expect(untrustedStillCryptographicallyValid.errors).toEqual([]);
@@ -1344,10 +1370,17 @@ describe("zhixu descriptor & attestation offline/light-RPC verifiers", () => {
 
     const untrustedStillValid = await verifyZhixuAttestation(
       { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      { trustedCaAddresses: [otherAcct.address] },
+      { trustedCaAddresses: [otherAcct.address], asOf: ORDER_TIMESTAMP_SEC },
     );
     expect(untrustedStillValid.valid).toBe(true);
     expect(untrustedStillValid.trusted).toBe(false);
+
+    const trustedMissingAsOf = await verifyZhixuAttestation(
+      { chainId: CHAIN_ID, planId, planHash, attestation: att },
+      { trustedCaAddresses: [attesterAcct.address] },
+    );
+    expect(trustedMissingAsOf.valid).toBe(false);
+    expect(trustedMissingAsOf.errors).toContain("as_of_required_for_expiring_attestation");
 
     const expired = await verifyZhixuAttestation(
       { chainId: CHAIN_ID, planId, planHash, attestation: att },
@@ -1425,5 +1458,656 @@ describe("zhixu descriptor & attestation offline/light-RPC verifiers", () => {
       },
     );
     expect(rpcContractOk.valid).toBe(true);
+  });
+});
+
+describe("compliance proof pack: structural closure, authoritative chain bindings, anti-rollback, revocation superseding, and positive trust output", () => {
+  it("rejects empty participants, empty/duplicate orders, orphan fingerprints/roles, unfinalized plans, and grafted GoodCorp while allowing StagePatch historical submitters", async () => {
+    const fixture = await buildSignedFixture();
+    const rebuildPack = (
+      bodyOverrides: Partial<Omit<StoreComplianceProofPack, "packHash" | "disclosureReceipts">>,
+    ): StoreComplianceProofPack => {
+      const body: Omit<StoreComplianceProofPack, "packHash" | "disclosureReceipts"> = {
+        ...fixture.packBody,
+        ...bodyOverrides,
+      };
+      return {
+        ...body,
+        packHash: computeCanonicalPayloadHash(body),
+        disclosureReceipts: [],
+      };
+    };
+
+    const emptyParticipants = await verifyComplianceProofPack(
+      rebuildPack({ participants: [] }),
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(emptyParticipants.valid).toBe(false);
+    expect(emptyParticipants.errors).toContain("pack_missing_participants");
+    expect(emptyParticipants.errors).toContain(
+      `milestone_submitter_not_in_participants:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+    );
+
+    const emptyOrders = await verifyComplianceProofPack(rebuildPack({ orders: [] }));
+    expect(emptyOrders.valid).toBe(false);
+    expect(emptyOrders.errors).toContain("pack_missing_root_order");
+    expect(emptyOrders.errors).toContain(
+      `pack_orphan_document_fingerprint:${fixture.planId}:${fixture.orderId}`,
+    );
+    expect(emptyOrders.errors).toContain(
+      `pack_orphan_participant_role:${fixture.sid}:${fixture.planId}:${fixture.orderId}`,
+    );
+
+    const dupRootOrders = await verifyComplianceProofPack(
+      rebuildPack({
+        orders: [fixture.packBody.orders[0]!, fixture.packBody.orders[0]!],
+      }),
+    );
+    expect(dupRootOrders.valid).toBe(false);
+    expect(dupRootOrders.errors).toContain("pack_duplicate_root_order");
+
+    const orphanFp = await verifyComplianceProofPack(
+      rebuildPack({
+        documentFingerprints: [
+          ...fixture.packBody.documentFingerprints,
+          {
+            ...fixture.packBody.documentFingerprints[0]!,
+            orderId: b32("9999"),
+            fileKey: "ghost.pdf",
+          },
+        ],
+      }),
+    );
+    expect(orphanFp.valid).toBe(false);
+    expect(orphanFp.errors).toContain(
+      `pack_orphan_document_fingerprint:${fixture.planId}:${b32("9999")}`,
+    );
+
+    const missingPlanOffline = await verifyComplianceProofPack(rebuildPack({ plans: [] }));
+    expect(missingPlanOffline.valid).toBe(false);
+    expect(missingPlanOffline.errors).toContain(`pack_missing_plan:${fixture.planId}`);
+
+    const unfinalizedPlan = await verifyComplianceProofPack(fixture.pack, {
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: { planFinalized: false },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+      },
+    });
+    expect(unfinalizedPlan.valid).toBe(false);
+    expect(unfinalizedPlan.chainFactsVerified).toBe(false);
+    expect(unfinalizedPlan.errors).toContain(`chain_plan_not_finalized:${fixture.planId}`);
+
+    const goodCorpAcct = privateKeyToAccount(generatePrivateKey());
+    const goodCorpSid = b32("600d");
+    const goodCorpKyb = await signKybAttestation({
+      sid: goodCorpSid,
+      signer: fixture.registrarAcct,
+      expiresAt: EXPIRES_AT_ISO,
+    });
+    const graftedPack = rebuildPack({
+      participants: [
+        ...fixture.packBody.participants,
+        {
+          sid: goodCorpSid,
+          account: goodCorpAcct.address.toLowerCase() as Address,
+          onChainStatus: "active",
+          roles: [{ planId: fixture.planId, orderId: fixture.orderId, stageId: fixture.stageId }],
+          kybAttestations: [goodCorpKyb],
+        },
+      ],
+    });
+    const graftedResult = await verifyComplianceProofPack(graftedPack, {
+      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            accountOf: (sid) =>
+              sid.toLowerCase() === goodCorpSid
+                ? (goodCorpAcct.address.toLowerCase() as Address)
+                : (fixture.supplierAcct.address.toLowerCase() as Address),
+            effectiveStageSupplier: fixture.sid,
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+      },
+    });
+    expect(graftedResult.valid).toBe(false);
+    expect(graftedResult.errors).toContain(
+      `chain_participant_role_mismatch:${goodCorpSid}:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+    );
+
+    const orphanGoodCorpPack = rebuildPack({
+      participants: [
+        ...fixture.packBody.participants,
+        {
+          sid: goodCorpSid,
+          account: goodCorpAcct.address.toLowerCase() as Address,
+          onChainStatus: "active",
+          roles: [],
+          kybAttestations: [goodCorpKyb],
+        },
+      ],
+    });
+    const orphanGoodCorpRes = await verifyComplianceProofPack(orphanGoodCorpPack);
+    expect(orphanGoodCorpRes.valid).toBe(false);
+    expect(orphanGoodCorpRes.errors).toContain(`pack_orphan_participant:${goodCorpSid}`);
+
+    const replacementAcct = privateKeyToAccount(generatePrivateKey());
+    const replacementSid = b32("7777");
+    const replacementKyb = await signKybAttestation({
+      sid: replacementSid,
+      signer: fixture.registrarAcct,
+      expiresAt: EXPIRES_AT_ISO,
+    });
+    const stagePatchedPack = rebuildPack({
+      participants: [
+        ...fixture.packBody.participants,
+        {
+          sid: replacementSid,
+          account: replacementAcct.address.toLowerCase() as Address,
+          onChainStatus: "active",
+          roles: [{ planId: fixture.planId, orderId: fixture.orderId, stageId: fixture.stageId }],
+          kybAttestations: [replacementKyb],
+        },
+      ],
+    });
+    const stagePatchedResult = await verifyComplianceProofPack(stagePatchedPack, {
+      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            accountOf: (sid) =>
+              sid.toLowerCase() === replacementSid
+                ? (replacementAcct.address.toLowerCase() as Address)
+                : (fixture.supplierAcct.address.toLowerCase() as Address),
+            effectiveStageSupplier: replacementSid,
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+      },
+    });
+    expect(stagePatchedResult.valid).toBe(true);
+    expect(stagePatchedResult.chainFactsVerified).toBe(true);
+
+    const dockMilestonePack = rebuildPack({
+      orders: [
+        {
+          ...fixture.packBody.orders[0]!,
+          milestones: [
+            {
+              ...fixture.packBody.orders[0]!.milestones[0]!,
+              submitter: DOCK_CONTROLLER_ADDRESS,
+            },
+          ],
+        },
+      ],
+    });
+    const dockMilestoneAllowed = await verifyComplianceProofPack(dockMilestonePack, {
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            signal: [
+              true,
+              fixture.signalPayloadHash,
+              b32("aa"),
+              BigInt(ORDER_TIMESTAMP_SEC),
+              DOCK_CONTROLLER_ADDRESS,
+            ],
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
+      },
+    });
+    expect(dockMilestoneAllowed.valid).toBe(true);
+  });
+
+  it("blocks registeredAt rollback, signal submittedAt tampering, and timestamp stripping bypasses", async () => {
+    const fixture = await buildSignedFixture();
+    const rebuildPack = (
+      orders: StoreComplianceProofPack["orders"],
+    ): StoreComplianceProofPack => {
+      const body = { ...fixture.packBody, orders };
+      return {
+        ...body,
+        packHash: computeCanonicalPayloadHash(body),
+        disclosureReceipts: [],
+      };
+    };
+
+    const rolledBackRegisteredWithLateMilestone = rebuildPack([
+      {
+        ...fixture.packBody.orders[0]!,
+        registeredAt: provenanceAt(40, ORDER_TIMESTAMP_SEC),
+        milestones: [
+          {
+            ...fixture.packBody.orders[0]!.milestones[0]!,
+            provenance: provenanceAt(41, EXPIRES_AT_SEC + 60),
+          },
+        ],
+      },
+    ]);
+    const offlineRollback = await verifyComplianceProofPack(
+      rolledBackRegisteredWithLateMilestone,
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(offlineRollback.valid).toBe(false);
+    expect(offlineRollback.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
+    expect(offlineRollback.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+
+    const tamperedSignalTs = await verifyComplianceProofPack(fixture.pack, {
+      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            signal: [
+              true,
+              fixture.signalPayloadHash,
+              b32("aa"),
+              BigInt(EXPIRES_AT_SEC + 120),
+              fixture.supplierAcct.address.toLowerCase() as Address,
+            ],
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+      },
+    });
+    expect(tamperedSignalTs.valid).toBe(false);
+    expect(tamperedSignalTs.errors).toContain(
+      `chain_signal_timestamp_mismatch:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+    );
+    expect(tamperedSignalTs.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
+    expect(tamperedSignalTs.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+
+    const omittedMilestoneTsPack = rebuildPack([
+      {
+        ...fixture.packBody.orders[0]!,
+        registeredAt: provenanceAt(40, ORDER_TIMESTAMP_SEC),
+        milestones: [
+          {
+            ...fixture.packBody.orders[0]!.milestones[0]!,
+            provenance: provenanceAt(41),
+          },
+        ],
+      },
+    ]);
+    const onChainSubmittedAtOverridesRollback = await verifyComplianceProofPack(
+      omittedMilestoneTsPack,
+      {
+        trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+        chainVerification: {
+          publicClient: createMatchingChainFactsReader(fixture, {
+            overrides: {
+              signal: [
+                true,
+                fixture.signalPayloadHash,
+                b32("aa"),
+                BigInt(EXPIRES_AT_SEC + 120),
+                fixture.supplierAcct.address.toLowerCase() as Address,
+              ],
+            },
+          }).reader,
+          stateMachineAddress: STATE_MACHINE_ADDRESS,
+          identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+        },
+      },
+    );
+    expect(onChainSubmittedAtOverridesRollback.valid).toBe(false);
+    expect(onChainSubmittedAtOverridesRollback.errors).toContain(
+      `participant_no_trusted_kyb:${fixture.sid}`,
+    );
+    expect(onChainSubmittedAtOverridesRollback.errors).toContain(
+      `plan_no_trusted_kyz:${fixture.planId}`,
+    );
+
+    const strippedTimestampsPack = rebuildPack([
+      {
+        ...fixture.packBody.orders[0]!,
+        registeredAt: provenanceAt(40),
+        milestones: [
+          {
+            ...fixture.packBody.orders[0]!.milestones[0]!,
+            provenance: provenanceAt(41),
+          },
+        ],
+      },
+    ]);
+    const strippedTrusted = await verifyComplianceProofPack(strippedTimestampsPack, {
+      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+    });
+    expect(strippedTrusted.valid).toBe(false);
+    expect(strippedTrusted.errors).toContain("as_of_required_for_expiring_attestation");
+    expect(strippedTrusted.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
+    expect(strippedTrusted.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+
+    const strippedNoWhitelist = await verifyComplianceProofPack(strippedTimestampsPack);
+    expect(strippedNoWhitelist.valid).toBe(false);
+    expect(strippedNoWhitelist.errors).toContain("as_of_required_for_expiring_attestation");
+  });
+
+  it("supersedes same-CA v1 attestations on signed v2 revocation (KYB & KYZ) even when v2 expiresAt passed or onChainRevokedAt is also present", async () => {
+    const base = await buildSignedFixture();
+    const expiredRevocationIso = new Date((ORDER_TIMESTAMP_SEC - 60) * 1000).toISOString();
+    const revocationEffectiveIso = new Date((ORDER_TIMESTAMP_SEC - 120) * 1000).toISOString();
+
+    const kybV2RevokedExpired = await signKybAttestation({
+      sid: base.sid,
+      signer: base.registrarAcct,
+      version: 2,
+      signedStatus: "revoked",
+      wireStatus: "revoked",
+      attestedAt: revocationEffectiveIso,
+      expiresAt: expiredRevocationIso,
+      onChainRevokedAt: String(ORDER_TIMESTAMP_SEC - 100),
+      proofHash: b32("45"),
+    });
+    const kyzV2RevokedExpired = await signZhixuAttestation({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: base.attesterAcct,
+      descriptorHash: base.descriptorHash,
+      version: 2,
+      signedStatus: "revoked",
+      wireStatus: "revoked",
+      attestedAt: revocationEffectiveIso,
+      expiresAt: expiredRevocationIso,
+      proofHash: b32("56"),
+    });
+
+    const supersededBody = {
+      ...base.packBody,
+      plans: [
+        {
+          ...base.packBody.plans[0]!,
+          attestations: [base.kyzEntry, kyzV2RevokedExpired],
+        },
+      ],
+      participants: [
+        {
+          ...base.packBody.participants[0]!,
+          kybAttestations: [base.kybEntry, kybV2RevokedExpired],
+        },
+      ],
+    };
+    const supersededPack: StoreComplianceProofPack = {
+      ...supersededBody,
+      packHash: computeCanonicalPayloadHash(supersededBody),
+      disclosureReceipts: [],
+    };
+
+    const res = await verifyComplianceProofPack(supersededPack, {
+      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
+    });
+    expect(res.valid).toBe(false);
+    expect(res.trustedCaChecked).toBe(true);
+    expect(res.trustedParticipantSids).toEqual([]);
+    expect(res.trustedPlanIds).toEqual([]);
+    expect(res.untrustedParticipantSids).toEqual([base.sid]);
+    expect(res.untrustedPlanIds).toEqual([base.planId]);
+    expect(res.errors).toContain(`participant_no_trusted_kyb:${base.sid}`);
+    expect(res.errors).toContain(`plan_no_trusted_kyz:${base.planId}`);
+
+    const historicalBeforeRevocation = await verifyComplianceProofPack(supersededPack, {
+      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
+      asOf: ORDER_TIMESTAMP_SEC - 180,
+    });
+    expect(historicalBeforeRevocation.valid).toBe(true);
+    expect(historicalBeforeRevocation.trustedParticipantSids).toEqual([base.sid]);
+    expect(historicalBeforeRevocation.trustedPlanIds).toEqual([base.planId]);
+  });
+
+  it("isolates untrusted CA bad dates, old descriptorHash, and EIP-1271 sigs plus trusted CA historical descriptorHash KYZ without poisoning valid packs", async () => {
+    const untrustedCa = privateKeyToAccount(generatePrivateKey());
+    const contractSig = ("0x" + "ef".repeat(96)) as Hex;
+    const base = await buildSignedFixture();
+
+    const untrustedBadDateKyb = await signKybAttestation({
+      sid: base.sid,
+      signer: untrustedCa,
+      version: 1,
+      attestedAt: "2026-02-30T00:00:00Z",
+      expiresAt: "not-a-date",
+      proofHash: b32("a1"),
+    });
+    const untrustedContractKyb = await signKybAttestation({
+      sid: base.sid,
+      signer: untrustedCa,
+      version: 2,
+      signatureOverride: contractSig,
+      proofHash: b32("a2"),
+    });
+    const untrustedBadKyz = await signZhixuAttestation({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: untrustedCa,
+      descriptorHash: b32("9999"),
+      version: 1,
+      attestedAt: "2026-02-30T00:00:00Z",
+      expiresAt: "not-a-date",
+      proofHash: b32("a3"),
+    });
+    const untrustedContractKyz = await signZhixuAttestation({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: untrustedCa,
+      descriptorHash: base.descriptorHash,
+      version: 2,
+      signatureOverride: contractSig,
+      proofHash: b32("a4"),
+    });
+    const trustedHistoricalDescriptorKyz = await signZhixuAttestation({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: base.attesterAcct,
+      descriptorHash: b32("54"),
+      version: 2,
+      expiresAt: EXPIRES_AT_ISO,
+      proofHash: b32("a5"),
+    });
+
+    const body = {
+      ...base.packBody,
+      plans: [
+        {
+          ...base.packBody.plans[0]!,
+          attestations: [
+            base.kyzEntry,
+            untrustedBadKyz,
+            untrustedContractKyz,
+            trustedHistoricalDescriptorKyz,
+          ],
+        },
+      ],
+      participants: [
+        {
+          ...base.packBody.participants[0]!,
+          kybAttestations: [base.kybEntry, untrustedBadDateKyb, untrustedContractKyb],
+        },
+      ],
+    };
+    const pack: StoreComplianceProofPack = {
+      ...body,
+      packHash: computeCanonicalPayloadHash(body),
+      disclosureReceipts: [],
+    };
+
+    const verified = await verifyComplianceProofPack(pack, {
+      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
+    });
+    expect(verified.valid).toBe(true);
+    expect(verified.errors).toEqual([]);
+    expect(verified.trustedCaChecked).toBe(true);
+    expect(verified.trustedPlanIds).toEqual([base.planId]);
+    expect(verified.trustedParticipantSids).toEqual([base.sid]);
+    expect(verified.untrustedPlanIds).toEqual([]);
+    expect(verified.untrustedParticipantSids).toEqual([]);
+  });
+
+  it("verifies DockLink toConsent/boundAt, rejects calendar rollover, zero anchorAddress, unrelated wildcard receipts, and exposes positive trust + per-receipt verification maps", async () => {
+    const fixture = await buildSignedFixture({ includeDockLink: true });
+
+    const badToConsent = await verifyComplianceProofPack(fixture.pack, {
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            dockLink: {
+              dkid: fixture.dockLink.dkid,
+              fromPlanId: fixture.dockLink.fromPlanId,
+              fromOrderId: fixture.dockLink.fromOrderId,
+              toPlanId: fixture.dockLink.toPlanId,
+              toOrderId: fixture.dockLink.toOrderId,
+              toStageId: fixture.dockLink.toStageId,
+              toConsent: ANCHORER_B,
+              boundAt: BigInt(ORDER_TIMESTAMP_SEC),
+              exists: true,
+            },
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
+      },
+    });
+    expect(badToConsent.valid).toBe(false);
+    expect(badToConsent.errors).toContain(`chain_dock_link_mismatch:${fixture.dockLink.linkId}`);
+
+    const badBoundAt = await verifyComplianceProofPack(fixture.pack, {
+      chainVerification: {
+        publicClient: createMatchingChainFactsReader(fixture, {
+          overrides: {
+            dockLink: {
+              dkid: fixture.dockLink.dkid,
+              fromPlanId: fixture.dockLink.fromPlanId,
+              fromOrderId: fixture.dockLink.fromOrderId,
+              toPlanId: fixture.dockLink.toPlanId,
+              toOrderId: fixture.dockLink.toOrderId,
+              toStageId: fixture.dockLink.toStageId,
+              toConsent: fixture.dockLink.toConsent,
+              boundAt: BigInt(ORDER_TIMESTAMP_SEC + 999),
+              exists: true,
+            },
+          },
+        }).reader,
+        stateMachineAddress: STATE_MACHINE_ADDRESS,
+        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
+      },
+    });
+    expect(badBoundAt.valid).toBe(false);
+    expect(badBoundAt.errors).toContain(`chain_dock_link_mismatch:${fixture.dockLink.linkId}`);
+
+    const rolloverDate = await verifyComplianceProofPack(fixture.pack, {
+      asOf: "2026-02-30T00:00:00Z",
+    });
+    expect(rolloverDate.valid).toBe(false);
+    expect(rolloverDate.errors).toContain("invalid_as_of_option");
+
+    let zeroAnchorReadCalled = false;
+    const zeroAnchor = await verifyComplianceProofPack(fixture.pack, {
+      anchorAddress: ZERO_ADDRESS,
+      publicClient: {
+        readContract: async () => {
+          zeroAnchorReadCalled = true;
+          return 0n;
+        },
+      },
+    });
+    expect(zeroAnchor.valid).toBe(false);
+    expect(zeroAnchor.errors).toContain("invalid_anchor_verification_options");
+    expect(zeroAnchorReadCalled).toBe(false);
+
+    const unrelatedWildcardReceipt = await signDisclosureReceipt({
+      viewerAcct: fixture.viewerAcct,
+      viewerSid: fixture.viewerSid,
+      targetSid: b32("dead"),
+      planId: ZERO_BYTES32,
+      orderId: ZERO_BYTES32,
+      nonce: b32("71"),
+      salt: b32("72"),
+      disclosedHash: computeCanonicalPayloadHash({ unrelated: true }),
+      disclosedSids: [b32("dead")],
+      anchorer: ANCHORER_A,
+    });
+    const relatedWildcardReceipt = await signDisclosureReceipt({
+      viewerAcct: fixture.viewerAcct,
+      viewerSid: fixture.viewerSid,
+      targetSid: ZERO_BYTES32,
+      planId: ZERO_BYTES32,
+      orderId: ZERO_BYTES32,
+      nonce: b32("73"),
+      salt: b32("74"),
+      disclosedHash: computeCanonicalPayloadHash({ participant: fixture.sid }),
+      disclosedSids: [fixture.sid],
+      anchorer: ANCHORER_A,
+    });
+
+    const mixedReceiptsPack: StoreComplianceProofPack = {
+      ...fixture.pack,
+      disclosureReceipts: [relatedWildcardReceipt, unrelatedWildcardReceipt],
+    };
+    const mixedRes = await verifyComplianceProofPack(mixedReceiptsPack, {
+      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+      expectedAnchorers: [ANCHORER_A],
+      anchorAddress: ANCHOR_ADDRESS,
+      publicClient: {
+        readContract: async ({ functionName }) =>
+          functionName === "disclosureRootAnchoredAt" ? 1_760_000_555n : 0n,
+      },
+    });
+    expect(mixedRes.valid).toBe(false);
+    expect(mixedRes.trustedCaChecked).toBe(true);
+    expect(mixedRes.trustedPlanIds).toEqual([fixture.planId]);
+    expect(mixedRes.trustedParticipantSids).toEqual([fixture.sid]);
+    expect(
+      mixedRes.disclosureReceiptVerificationsById[relatedWildcardReceipt.receiptId.toLowerCase()],
+    ).toEqual({
+      valid: true,
+      errors: [],
+      anchoredAt: 1_760_000_555,
+    });
+    expect(
+      mixedRes.disclosureReceiptVerificationsById[unrelatedWildcardReceipt.receiptId.toLowerCase()]
+        ?.valid,
+    ).toBe(false);
+    expect(
+      mixedRes.disclosureReceiptVerificationsById[unrelatedWildcardReceipt.receiptId.toLowerCase()]
+        ?.errors,
+    ).toContain("disclosure_receipt_order_context_mismatch");
+
+    const noTrustCheck = await verifyComplianceProofPack(fixture.pack);
+    expect(noTrustCheck.valid).toBe(true);
+    expect(noTrustCheck.trustedCaChecked).toBe(false);
+    expect(noTrustCheck.trustedPlanIds).toEqual([]);
+    expect(noTrustCheck.trustedParticipantSids).toEqual([]);
+    expect(
+      noTrustCheck.disclosureReceiptVerificationsById[fixture.receipt.receiptId.toLowerCase()],
+    ).toEqual({
+      valid: true,
+      errors: [],
+    });
+
+    const emptyWhitelist = await verifyComplianceProofPack(fixture.pack, {
+      trustedCaAddresses: [],
+    });
+    expect(emptyWhitelist.valid).toBe(false);
+    expect(emptyWhitelist.trustedCaChecked).toBe(false);
+    expect(emptyWhitelist.trustedPlanIds).toEqual([]);
+    expect(emptyWhitelist.trustedParticipantSids).toEqual([]);
+
+    const invalidWhitelist = await verifyComplianceProofPack(fixture.pack, {
+      trustedCaAddresses: [ZERO_ADDRESS],
+    });
+    expect(invalidWhitelist.valid).toBe(false);
+    expect(invalidWhitelist.trustedCaChecked).toBe(false);
+    expect(invalidWhitelist.trustedPlanIds).toEqual([]);
+    expect(invalidWhitelist.trustedParticipantSids).toEqual([]);
+    expect(invalidWhitelist.errors).toContain("invalid_trusted_ca_addresses");
   });
 });

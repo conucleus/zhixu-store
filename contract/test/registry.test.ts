@@ -26,6 +26,7 @@ import {
   computeKybAttestationUid,
   computeZhixuAttestationUid,
   isValidHexSignature,
+  normalizeVisibilityPolicyRules,
   verifyDisclosureMerkleProof,
 } from "../src/index.js";
 
@@ -481,6 +482,64 @@ describe("registry EIP-712", () => {
         name: "TypeError",
         message: "rules[0].targetStageIds must be a non-empty array of 32-byte hex values",
       },
+    );
+
+    assert.throws(
+      () =>
+        normalizeVisibilityPolicyRules([
+          {
+            viewerStageId: bytes32("a1"),
+            targetStageIds: [bytes32("b1")],
+            viaDockId: bytes32("c1"),
+          } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
+        ]),
+      {
+        name: "TypeError",
+        message: "rules[0].viaDockId is not a supported visibility policy rule field",
+      },
+    );
+    assert.throws(
+      () =>
+        normalizeVisibilityPolicyRules([
+          {
+            viewerStageId: bytes32("a1"),
+            targetStageIds: [bytes32("b1")],
+            dockDirection: "outbound",
+          } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
+        ]),
+      {
+        name: "TypeError",
+        message: "rules[0].dockDirection is not a supported visibility policy rule field",
+      },
+    );
+    assert.throws(
+      () =>
+        normalizeVisibilityPolicyRules([
+          {
+            viewerStageId: bytes32("a1"),
+            targetStageIds: [bytes32("b1")],
+            unexpectedKey: true,
+          } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
+        ]),
+      {
+        name: "TypeError",
+        message: "rules[0].unexpectedKey is not a supported visibility policy rule field",
+      },
+    );
+    assert.deepEqual(
+      normalizeVisibilityPolicyRules([
+        {
+          viewerStageId: bytes32("a1"),
+          targetStageIds: [bytes32("b1")],
+          viaDockId: undefined,
+        } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
+      ]),
+      [
+        {
+          viewerStageId: bytes32("a1"),
+          targetStageIds: [bytes32("b1")],
+        },
+      ],
     );
   });
 

@@ -775,6 +775,14 @@ export function normalizeSupplierKybAttestationRecordTypedDataInput(
   };
 }
 
+const VISIBILITY_POLICY_RULE_ALLOWED_KEYS = new Set<string>([
+  "viewerStageId",
+  "targetStageIds",
+  "includePrevious",
+  "includeHistory",
+  "requireOnChainCommitment",
+]);
+
 export function normalizeVisibilityPolicyRules(
   rules: readonly VisibilityPolicyRuleInput[],
 ): readonly VisibilityPolicyRule[] {
@@ -784,8 +792,16 @@ export function normalizeVisibilityPolicyRules(
   const normalized: VisibilityPolicyRule[] = [];
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i];
-    if (rule === null || typeof rule !== "object") {
+    if (rule === null || typeof rule !== "object" || Array.isArray(rule)) {
       throw new TypeError(`rules[${i}] must be an object`);
+    }
+    for (const key of Object.keys(rule)) {
+      if (
+        !VISIBILITY_POLICY_RULE_ALLOWED_KEYS.has(key) &&
+        (rule as unknown as Record<string, unknown>)[key] !== undefined
+      ) {
+        throw new TypeError(`rules[${i}].${key} is not a supported visibility policy rule field`);
+      }
     }
     const viewerStageId = normalizeZhixuRegistryBytes32(
       rule.viewerStageId,

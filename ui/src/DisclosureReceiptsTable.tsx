@@ -36,6 +36,8 @@ const ANCHOR_VERIFICATION_FAILURE_ERRORS: ReadonlySet<string> = new Set([
   "invalid_anchor_verification_options",
 ]);
 
+const MAX_UNIX_SECONDS = 8_640_000_000_000;
+
 function shortHex(value: string): string {
   return value.length > 14 ? `${value.slice(0, 6)}…${value.slice(-4)}` : value;
 }
@@ -44,14 +46,47 @@ function formatUnixSeconds(seconds: number): string {
   return new Date(seconds * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC");
 }
 
-function lookupLabel(
-  labels: Readonly<Record<string, string>> | undefined,
-  id: string,
-): string | undefined {
-  if (labels === undefined) {
-    return undefined;
+function buildLowercaseMap<T>(
+  record: Readonly<Record<string, T>> | undefined,
+): ReadonlyMap<string, T> {
+  const map = new Map<string, T>();
+  if (record === undefined) {
+    return map;
   }
-  return labels[id] ?? labels[id.toLowerCase()];
+  for (const [key, value] of Object.entries(record)) {
+    map.set(key.toLowerCase(), value);
+  }
+  return map;
+}
+
+function buildVerificationMap(
+  record: Readonly<Record<string, DisclosureReceiptVerificationResult>> | undefined,
+): ReadonlyMap<string, DisclosureReceiptVerificationResult> {
+  const map = new Map<string, DisclosureReceiptVerificationResult>();
+  if (record === undefined) {
+    return map;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    const lowerKey = key.toLowerCase();
+    const existing = map.get(lowerKey);
+    if (existing === undefined) {
+      map.set(lowerKey, value);
+      continue;
+    }
+    const mergedErrors = [...existing.errors];
+    for (const err of value.errors) {
+      if (!mergedErrors.includes(err)) {
+        mergedErrors.push(err);
+      }
+    }
+    const anchoredAt = existing.anchoredAt ?? value.anchoredAt;
+    map.set(lowerKey, {
+      valid: existing.valid && value.valid,
+      errors: mergedErrors,
+      ...(anchoredAt !== undefined ? { anchoredAt } : {}),
+    });
+  }
+  return map;
 }
 
 export interface DisclosureReceiptsTableProps {
@@ -72,6 +107,9 @@ export function DisclosureReceiptsTable({
   className,
 }: DisclosureReceiptsTableProps) {
   const columnCount = onExportReceipt !== undefined ? 8 : 7;
+  const verificationMap = buildVerificationMap(verifications);
+  const anchoredAtMap = buildLowercaseMap(anchoredAtByReceiptId);
+  const participantLabelMap = buildLowercaseMap(participantLabels);
 
   return (
     <div data-uvp-component="disclosure-receipts-table" className={className}>
@@ -95,13 +133,12 @@ export function DisclosureReceiptsTable({
             </tr>
           ) : (
             receipts.map((receipt) => {
-              const verification =
-                verifications?.[receipt.receiptId] ??
-                verifications?.[receipt.receiptId.toLowerCase()];
+              const receiptIdLower = receipt.receiptId.toLowerCase();
+              const verification = verificationMap.get(receiptIdLower);
               const verificationStatus =
                 verification === undefined
                   ? "unverified"
-                  : verification.valid
+                  : verification.valid && verification.errors.length === 0
                     ? "valid"
                     : "invalid";
               const hasAnchorFailure =
@@ -113,16 +150,22 @@ export function DisclosureReceiptsTable({
                 receipt.anchorRoot.toLowerCase() !== ZERO_BYTES32 &&
                 receipt.merkleProof !== undefined &&
                 !hasAnchorFailure;
-              const anchoredAt = isAnchored
-                ? (verification?.anchoredAt ??
-                  anchoredAtByReceiptId?.[receipt.receiptId] ??
-                  anchoredAtByReceiptId?.[receipt.receiptId.toLowerCase()])
+              const rawAnchoredAt = isAnchored
+                ? (verification?.anchoredAt ?? anchoredAtMap.get(receiptIdLower))
                 : undefined;
+              const anchoredAt =
+                rawAnchoredAt !== undefined &&
+                Number.isSafeInteger(rawAnchoredAt) &&
+                rawAnchoredAt > 0 &&
+                rawAnchoredAt <= MAX_UNIX_SECONDS
+                  ? rawAnchoredAt
+                  : undefined;
 
               const viewerLabel =
-                lookupLabel(participantLabels, receipt.viewerSid) ?? shortHex(receipt.viewerSid);
+                participantLabelMap.get(receipt.viewerSid.toLowerCase()) ??
+                shortHex(receipt.viewerSid);
               const resolvedSubjectLabels = receipt.disclosedSids
-                .map((sid) => lookupLabel(participantLabels, sid))
+                .map((sid) => participantLabelMap.get(sid.toLowerCase()))
                 .filter((label): label is string => label !== undefined);
               const subjectsSummary =
                 resolvedSubjectLabels.length === receipt.disclosedSids.length &&

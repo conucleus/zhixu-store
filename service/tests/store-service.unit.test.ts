@@ -14,8 +14,11 @@ import {
 import { ConfigError, type Address, type Hex } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@zhixu-store/contract";
 import {
+  DEFAULT_BATCH_CONCURRENCY,
   DEFAULT_STORE_SERVICE_PORT,
   MAX_QUERY_LIST_ITEMS,
+  MAX_REVOCATION_QUERY_BATCH_ITEMS,
+  RegistryAttestationLimitExceededError,
   attestationRevocationKey,
   authorizeAdminRequest,
   createViemDisclosureAnchorClient,
@@ -25,8 +28,10 @@ import {
   loadStoreServiceConfigFromEnv,
   lookupAttestationRevocations,
   lookupDisclosureCommitments,
+  mapWithConcurrency,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
+  queryBatchesWithBisect,
   runDisclosureAnchorBatch,
 } from "../src/index.js";
 
@@ -240,8 +245,10 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
     }
   });
 
-  it("skips empty revocation queries, chunks > 100 targets into <= 100 batches for both revokers and uids, and enforces 100-item GET CSV query caps", async () => {
+  it("skips empty revocation queries, chunks > 50 targets into <= 50 batches with bounded concurrency, and enforces 100-item GET CSV query caps", async () => {
     expect(MAX_QUERY_LIST_ITEMS).toBe(100);
+    expect(MAX_REVOCATION_QUERY_BATCH_ITEMS).toBe(50);
+    expect(DEFAULT_BATCH_CONCURRENCY).toBe(4);
 
     const ok100Addrs = Array.from({ length: 100 }, (_, i) => addr(i + 1)).join(",");
     const over101Addrs = Array.from({ length: 101 }, (_, i) => addr(i + 1)).join(",");
@@ -260,8 +267,8 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
     });
 
     const queries: ChainComplianceRevocationsQuery[] = [];
-    const targetRevoker = addr(103);
-    const targetRevokedUid = b32(103);
+    const targetRevoker = addr(53);
+    const targetRevokedUid = b32(53);
     const stubClient = {
       async listComplianceRevocations(query: ChainComplianceRevocationsQuery) {
         queries.push(query);
@@ -287,7 +294,7 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
     expect(emptyResult.revokedAtByKey.size).toBe(0);
     expect(queries).toHaveLength(0);
 
-    const targets = Array.from({ length: 105 }, (_, i) => ({
+    const targets = Array.from({ length: 55 }, (_, i) => ({
       revoker: addr(i + 1),
       uid: b32(i + 1),
     }));
@@ -295,8 +302,8 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
 
     const batched = await lookupAttestationRevocations(stubClient, targets, { minBlock: 12n });
     expect(queries).toHaveLength(2);
-    expect(queries[0]?.revokers?.length).toBe(100);
-    expect(queries[0]?.uids?.length).toBe(100);
+    expect(queries[0]?.revokers?.length).toBe(50);
+    expect(queries[0]?.uids?.length).toBe(50);
     expect(queries[1]?.revokers?.length).toBe(5);
     expect(queries[1]?.uids?.length).toBe(5);
     expect(queries[0]?.minBlock).toBe(12n);
@@ -305,6 +312,94 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       batched.revokedAtByKey.get(attestationRevocationKey(targetRevoker, targetRevokedUid)),
     ).toBe(1_760_000_099);
     expect(batched.revokedAtByKey.get(attestationRevocationKey(addr(1), b32(1)))).toBeUndefined();
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const boundedClient = {
+      async listComplianceRevocations() {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        inFlight -= 1;
+        return { revocations: [] };
+      },
+    } as unknown as ChainReadClient;
+    const manyTargets = Array.from({ length: 260 }, (_, i) => ({
+      revoker: addr(i + 1),
+      uid: b32(i + 1),
+    }));
+    await lookupAttestationRevocations(boundedClient, manyTargets);
+    expect(peakInFlight).toBeLessThanOrEqual(DEFAULT_BATCH_CONCURRENCY);
+    expect(peakInFlight).toBeGreaterThan(1);
+  });
+
+  it("bounds in-flight concurrency in mapWithConcurrency and bisects or fails closed in queryBatchesWithBisect", async () => {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const out = await mapWithConcurrency([1, 2, 3, 4, 5, 6, 7], 3, async (item) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, item % 2 === 0 ? 15 : 5));
+      inFlight -= 1;
+      return item * 10;
+    });
+    expect(peakInFlight).toBe(3);
+    expect(out).toEqual([10, 20, 30, 40, 50, 60, 70]);
+
+    const startedOnFailure: number[] = [];
+    await expect(
+      mapWithConcurrency([1, 2, 3, 4, 5, 6], 2, async (item) => {
+        startedOnFailure.push(item);
+        if (item === 1) {
+          throw new Error("boom");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return item;
+      }),
+    ).rejects.toThrow("boom");
+    expect(startedOnFailure.length).toBeLessThanOrEqual(2);
+
+    const id1 = b32(1);
+    const id2 = b32(2);
+    const id3 = b32(3);
+    const rowsById = new Map<Hex, readonly string[]>([
+      [id1, ["1a", "1b"]],
+      [id2, ["2a", "2b"]],
+      [id3, ["3a", "3b"]],
+    ]);
+    const requestedBatches: Array<readonly Hex[]> = [];
+    const recovered = await queryBatchesWithBisect({
+      entityKind: "supplier",
+      ids: [id1, id2, id3],
+      initialBatchSize: 3,
+      rowLimit: 3,
+      fetchBatch: async (batchIds, limit) => {
+        requestedBatches.push(batchIds);
+        return batchIds.flatMap((id) => rowsById.get(id) ?? []).slice(0, limit);
+      },
+    });
+    expect(recovered).toEqual(["1a", "1b", "2a", "2b", "3a", "3b"]);
+    expect(requestedBatches).toEqual([[id1, id2, id3], [id1], [id2, id3], [id2], [id3]]);
+
+    rowsById.set(id2, ["2a", "2b", "2c"]);
+    await expect(
+      queryBatchesWithBisect({
+        entityKind: "plan",
+        ids: [id1, id2, id3],
+        initialBatchSize: 3,
+        rowLimit: 3,
+        fetchBatch: async (batchIds, limit) =>
+          batchIds.flatMap((id) => rowsById.get(id) ?? []).slice(0, limit),
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof RegistryAttestationLimitExceededError &&
+        err.code === "registry_attestation_limit_exceeded" &&
+        err.status === 503 &&
+        err.entityKind === "plan" &&
+        err.entityId === id2 &&
+        err.rowLimit === 3,
+    );
   });
 
   it("follows nextCursor across multiple pages in lookupAttestationRevocations without dropping revocations and fails closed on cursor loops or page cap overflow", async () => {
