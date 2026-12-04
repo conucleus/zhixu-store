@@ -24,8 +24,6 @@ import type {
   ZhixuRecordFields
 } from "./types.js";
 
-export { EIP1271_ABI, EIP1271_MAGIC_VALUE };
-
 export type Eip1271SignatureVerifier = (params: {
   readonly account: Address;
   readonly digest: Hex;
@@ -111,110 +109,105 @@ export function createViemEip1271Verifier(
   };
 }
 
-export async function assertZhixuRecordSignature(
+async function assertTypedDataSignature(
+  typed: {
+    readonly domain: Parameters<typeof verifyTypedData>[0]["domain"];
+    readonly types: Parameters<typeof verifyTypedData>[0]["types"];
+    readonly primaryType: string;
+    readonly message: Parameters<typeof verifyTypedData>[0]["message"];
+  },
+  address: Address,
+  signature: string,
+  errorMessage: string,
+  options?: SignatureVerifyOptions
+): Promise<void> {
+  const valid = await verifySignature({
+    address,
+    domain: typed.domain,
+    types: typed.types,
+    primaryType: typed.primaryType,
+    message: typed.message,
+    signature: requireSignature(signature),
+    eip1271Verifier: options?.eip1271Verifier
+  });
+  if (!valid) {
+    throw new RegistrySignatureError(errorMessage);
+  }
+}
+
+export function assertZhixuRecordSignature(
   fields: ZhixuRecordFields,
   signature: string,
   options?: SignatureVerifyOptions
 ): Promise<void> {
   const typed = buildZhixuRecordTypedData(fields);
-  const valid = await verifySignature({
-    address: typed.message.registeredBy,
-    domain: typed.domain,
-    types: typed.types,
-    primaryType: typed.primaryType,
-    message: typed.message,
-    signature: requireSignature(signature),
-    eip1271Verifier: options?.eip1271Verifier
-  });
-  if (!valid) {
-    throw new RegistrySignatureError("zhixu record signature does not match registeredBy");
-  }
+  return assertTypedDataSignature(
+    typed,
+    typed.message.registeredBy,
+    signature,
+    "zhixu record signature does not match registeredBy",
+    options
+  );
 }
 
-export async function assertZhixuAttestationSignature(
+export function assertZhixuAttestationSignature(
   fields: ZhixuAttestationRecordFields,
   signature: string,
   options?: SignatureVerifyOptions
 ): Promise<void> {
   const typed = buildZhixuAttestationRecordTypedData(fields);
-  const valid = await verifySignature({
-    address: typed.message.attesterAccount,
-    domain: typed.domain,
-    types: typed.types,
-    primaryType: typed.primaryType,
-    message: typed.message,
-    signature: requireSignature(signature),
-    eip1271Verifier: options?.eip1271Verifier
-  });
-  if (!valid) {
-    throw new RegistrySignatureError(
-      "zhixu attestation record signature does not match attesterAccount"
-    );
-  }
+  return assertTypedDataSignature(
+    typed,
+    typed.message.attesterAccount,
+    signature,
+    "zhixu attestation record signature does not match attesterAccount",
+    options
+  );
 }
 
-export async function assertSupplierProfileRecordSignature(
+export function assertSupplierProfileRecordSignature(
   fields: SupplierProfileRecordFields,
   signature: string,
   options?: SignatureVerifyOptions
 ): Promise<void> {
   const typed = buildSupplierProfileRecordTypedData(fields);
-  const valid = await verifySignature({
-    address: typed.message.registeredBy,
-    domain: typed.domain,
-    types: typed.types,
-    primaryType: typed.primaryType,
-    message: typed.message,
-    signature: requireSignature(signature),
-    eip1271Verifier: options?.eip1271Verifier
-  });
-  if (!valid) {
-    throw new RegistrySignatureError("supplier profile record signature does not match registeredBy");
-  }
+  return assertTypedDataSignature(
+    typed,
+    typed.message.registeredBy,
+    signature,
+    "supplier profile record signature does not match registeredBy",
+    options
+  );
 }
 
-export async function assertSupplierKybAttestationRecordSignature(
+export function assertSupplierKybAttestationRecordSignature(
   fields: SupplierKybAttestationRecordFields,
   signature: string,
   options?: SignatureVerifyOptions
 ): Promise<void> {
   const typed = buildSupplierKybAttestationRecordTypedData(fields);
-  const valid = await verifySignature({
-    address: typed.message.registrarAccount,
-    domain: typed.domain,
-    types: typed.types,
-    primaryType: typed.primaryType,
-    message: typed.message,
-    signature: requireSignature(signature),
-    eip1271Verifier: options?.eip1271Verifier
-  });
-  if (!valid) {
-    throw new RegistrySignatureError(
-      "supplier kyb attestation record signature does not match registrarAccount"
-    );
-  }
+  return assertTypedDataSignature(
+    typed,
+    typed.message.registrarAccount,
+    signature,
+    "supplier kyb attestation record signature does not match registrarAccount",
+    options
+  );
 }
 
-export async function assertVisibilityPolicyRecordSignature(
+export function assertVisibilityPolicyRecordSignature(
   fields: VisibilityPolicyRecordFields,
   signature: string,
   options?: SignatureVerifyOptions
 ): Promise<void> {
   const typed = buildVisibilityPolicyRecordTypedData(fields);
-  const valid = await verifySignature({
-    address: typed.message.registeredBy,
-    domain: typed.domain,
-    types: typed.types,
-    primaryType: typed.primaryType,
-    message: typed.message,
-    signature: requireSignature(signature),
-    eip1271Verifier: options?.eip1271Verifier
-  });
-  if (!valid) {
-    throw new RegistrySignatureError(
-      "visibility policy record signature does not match registeredBy"
-    );
-  }
+  return assertTypedDataSignature(
+    typed,
+    typed.message.registeredBy,
+    signature,
+    "visibility policy record signature does not match registeredBy",
+    options
+  );
 }
 
 export async function verifyDisclosureRequestSignature(
@@ -243,14 +236,6 @@ export async function verifyDisclosureRequestSignature(
   }) as VerifiedDisclosureRequest;
   verifiedDisclosureRequests.set(verified, origin);
   return verified;
-}
-
-export async function assertDisclosureRequestSignature(
-  fields: DisclosureRequestTypedDataInput,
-  signature: string,
-  options?: SignatureVerifyOptions
-): Promise<void> {
-  await verifyDisclosureRequestSignature(fields, signature, options);
 }
 
 export function matchesVerifiedDisclosureRequest(

@@ -24,11 +24,12 @@ import {
 } from "@zhixu-store/contract";
 import {
   asRecord,
-  parseErrorBody,
-  readBody,
-  serverErrorCodeFromRecord,
+  defaultStoreFetcher,
+  executeJsonHttpRequest,
+  validateClientConfig,
   validateHttpBaseUrl,
   validatePositiveTimeoutMs,
+  type StoreReadFetcher,
   type StoreReadHttpResponse,
 } from "../shared/http-read.js";
 
@@ -124,45 +125,45 @@ export interface StoreAdminClient {
   ): Promise<StoreAdminSupplierKybAttestationRecord>;
 }
 
-const defaultFetcher: StoreAdminFetcher = (url, init) => fetch(url, init);
+const ADMIN_STATUS_MAP: Readonly<
+  Record<number, { readonly code: StoreAdminErrorCode; readonly label: string }>
+> = {
+  401: { code: "unauthorized", label: "store admin request unauthorized" },
+  403: { code: "forbidden", label: "store admin request forbidden" },
+  400: { code: "validation", label: "store admin request rejected" },
+  409: { code: "conflict", label: "store admin record already exists" },
+};
 
 export function createStoreAdminClient(options: CreateStoreAdminClientOptions): StoreAdminClient {
-  let baseUrl: string;
-  try {
-    baseUrl = validateHttpBaseUrl(options.baseUrl);
-  } catch {
-    throw new StoreAdminError(
-      "invalid_config",
-      "store admin baseUrl must be an absolute http(s) URL without credentials, query, or fragment",
-      { retryable: false },
-    );
-  }
-
-  let timeoutMs: number;
-  try {
-    timeoutMs = validatePositiveTimeoutMs(options.timeoutMs);
-  } catch {
-    throw new StoreAdminError("invalid_config", "store admin timeoutMs must be a positive integer", {
-      retryable: false,
-    });
-  }
+  const makeConfigError = (message: string) =>
+    new StoreAdminError("invalid_config", message, { retryable: false });
+  const baseUrl = validateClientConfig(
+    () => validateHttpBaseUrl(options.baseUrl),
+    "store admin baseUrl must be an absolute http(s) URL without credentials, query, or fragment",
+    makeConfigError,
+  );
+  const timeoutMs = validateClientConfig(
+    () => validatePositiveTimeoutMs(options.timeoutMs),
+    "store admin timeoutMs must be a positive integer",
+    makeConfigError,
+  );
 
   const adminToken = options.adminToken?.trim();
-  if (options.adminToken !== undefined && (!adminToken || adminToken.length === 0)) {
-    throw new StoreAdminError("invalid_config", "store admin token must be a non-empty string", {
-      retryable: false,
-    });
+  if (options.adminToken !== undefined && !adminToken) {
+    throw makeConfigError("store admin token must be a non-empty string");
   }
 
-  const fetcher = options.fetcher ?? defaultFetcher;
-
-  function timeoutError(pathname: string, cause?: unknown): StoreAdminError {
-    return new StoreAdminError(
-      "timeout",
-      `store admin request timed out after ${timeoutMs}ms: POST ${pathname}`,
-      cause === undefined ? { retryable: true } : { retryable: true, cause },
-    );
-  }
+  const rawFetcher = options.fetcher;
+  const fetcher: StoreReadFetcher =
+    rawFetcher === undefined
+      ? defaultStoreFetcher
+      : (url, init) =>
+          rawFetcher(url, {
+            method: "POST",
+            headers: init.headers,
+            body: init.body ?? "",
+            signal: init.signal,
+          });
 
   async function post<TResult>(
     pathname: string,
@@ -170,145 +171,69 @@ export function createStoreAdminClient(options: CreateStoreAdminClientOptions): 
     description: string,
     decode: (body: unknown) => TResult,
   ): Promise<TResult> {
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    try {
-      const headers: Record<string, string> = {
+    const parsed = await executeJsonHttpRequest({
+      url: `${baseUrl}${pathname}`,
+      method: "POST",
+      headers: {
         accept: "application/json",
         "content-type": "application/json",
         ...(adminToken ? { authorization: `Bearer ${adminToken}` } : {}),
-      };
-      let response: StoreReadHttpResponse;
-      try {
-        response = await fetcher(`${baseUrl}${pathname}`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(pathname, error);
-        }
-        throw new StoreAdminError("transport", `store admin transport failed: POST ${pathname}`, {
-          retryable: true,
-          cause: error,
-        });
-      }
-
-      let text: string;
-      try {
-        text = await readBody(response, controller.signal);
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(pathname, error);
-        }
-        throw new StoreAdminError(
+      },
+      body: JSON.stringify(payload),
+      timeoutMs,
+      fetcher,
+      onTimeout: (cause) =>
+        new StoreAdminError(
+          "timeout",
+          `store admin request timed out after ${timeoutMs}ms: POST ${pathname}`,
+          cause === undefined ? { retryable: true } : { retryable: true, cause },
+        ),
+      onTransport: (stage, cause) =>
+        new StoreAdminError(
           "transport",
-          `store admin response body could not be read: POST ${pathname}`,
-          { retryable: true, cause: error },
-        );
-      }
-      if (timedOut) {
-        throw timeoutError(pathname);
-      }
-
-      if (!response.ok) {
-        const parsedError = parseErrorBody(text);
-        const serverErrorCode = serverErrorCodeFromRecord(parsedError);
+          stage === "request"
+            ? `store admin transport failed: POST ${pathname}`
+            : `store admin response body could not be read: POST ${pathname}`,
+          { retryable: true, cause },
+        ),
+      onHttpError: (status, parsedError, serverErrorCode) => {
         const detail =
           typeof parsedError?.["message"] === "string" && parsedError["message"].trim().length > 0
             ? `: ${parsedError["message"].trim()}`
             : "";
         const suffix = `${serverErrorCode === undefined ? "" : ` (${serverErrorCode})`}${detail}`;
-
-        if (response.status === 401) {
-          throw new StoreAdminError(
-            "unauthorized",
-            `store admin request unauthorized${suffix}: POST ${pathname}`,
-            {
-              status: 401,
-              retryable: false,
-              ...(serverErrorCode !== undefined ? { serverErrorCode } : {}),
-            },
-          );
-        }
-        if (response.status === 403) {
-          throw new StoreAdminError(
-            "forbidden",
-            `store admin request forbidden${suffix}: POST ${pathname}`,
-            {
-              status: 403,
-              retryable: false,
-              ...(serverErrorCode !== undefined ? { serverErrorCode } : {}),
-            },
-          );
-        }
-        if (response.status === 400) {
-          throw new StoreAdminError(
-            "validation",
-            `store admin request rejected${suffix}: POST ${pathname}`,
-            {
-              status: 400,
-              retryable: false,
-              ...(serverErrorCode !== undefined ? { serverErrorCode } : {}),
-            },
-          );
-        }
-        if (response.status === 409) {
-          const conflictKey = parseConflictKey(parsedError?.["key"]);
-          throw new StoreAdminError(
-            "conflict",
-            `store admin record already exists${suffix}: POST ${pathname}`,
-            {
-              status: 409,
-              retryable: false,
-              ...(serverErrorCode !== undefined ? { serverErrorCode } : {}),
-              ...(conflictKey !== undefined ? { conflictKey } : {}),
-            },
-          );
-        }
-        throw new StoreAdminError(
-          "http",
-          `store admin request failed with HTTP ${response.status}${suffix}: POST ${pathname}`,
+        const mapped = ADMIN_STATUS_MAP[status];
+        const conflictKey = status === 409 ? parseConflictKey(parsedError?.["key"]) : undefined;
+        return new StoreAdminError(
+          mapped?.code ?? "http",
+          `${mapped?.label ?? `store admin request failed with HTTP ${status}`}${suffix}: POST ${pathname}`,
           {
-            status: response.status,
-            retryable: response.status >= 500,
+            status,
+            retryable: mapped === undefined && status >= 500,
             ...(serverErrorCode !== undefined ? { serverErrorCode } : {}),
+            ...(conflictKey !== undefined ? { conflictKey } : {}),
           },
         );
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text) as unknown;
-      } catch (error) {
-        throw new StoreAdminError(
+      },
+      onInvalidJson: (cause) =>
+        new StoreAdminError(
           "invalid_response",
           `store admin returned invalid JSON: POST ${pathname}`,
+          { retryable: false, cause },
+        ),
+    });
+
+    try {
+      return decode(parsed);
+    } catch (error) {
+      if (error instanceof StoreReadContractError) {
+        throw new StoreAdminError(
+          "invalid_response",
+          `store admin ${description} response does not match the wire contract: ${error.message}`,
           { retryable: false, cause: error },
         );
       }
-
-      try {
-        return decode(parsed);
-      } catch (error) {
-        if (error instanceof StoreReadContractError) {
-          throw new StoreAdminError(
-            "invalid_response",
-            `store admin ${description} response does not match the wire contract: ${error.message}`,
-            { retryable: false, cause: error },
-          );
-        }
-        throw error;
-      }
-    } finally {
-      clearTimeout(timer);
+      throw error;
     }
   }
 

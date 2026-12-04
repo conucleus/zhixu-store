@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import type { Client, Pool, PoolClient } from "pg";
 
 export interface RunRegistryMigrationsOptions {
-  readonly migrationsDirectory?: string;
   readonly now?: () => Date;
 }
 
@@ -14,7 +13,7 @@ export async function runRegistryMigrations(
   target: Client | Pool,
   options: RunRegistryMigrationsOptions = {}
 ): Promise<readonly string[]> {
-  const directory = options.migrationsDirectory ?? defaultMigrationsDirectory();
+  const directory = defaultMigrationsDirectory();
   const now = options.now ?? (() => new Date());
   const versions = migrationVersions(directory);
 

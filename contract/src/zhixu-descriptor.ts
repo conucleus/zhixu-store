@@ -3,6 +3,7 @@
 
 import { hashEvidenceBytes, onchainSignalId, onchainStageId } from "@uvp-eth/protocol-bindings";
 import type { Hex } from "viem";
+import { isBytes32Hex } from "./registry.js";
 
 export const ZHIXU_DESCRIPTOR_SCHEMA_VERSION = "uvp.zhixuDescriptor.v1" as const;
 
@@ -47,7 +48,6 @@ export interface ZhixuDescriptorParseResult {
   readonly errors: readonly string[];
 }
 
-const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/u;
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -65,7 +65,7 @@ export function parseZhixuDescriptorDocument(
   const errors: string[] = [];
 
   if (expectedDescriptorHash !== undefined) {
-    if (typeof expectedDescriptorHash !== "string" || !BYTES32_RE.test(expectedDescriptorHash)) {
+    if (!isBytes32Hex(expectedDescriptorHash)) {
       errors.push("descriptor_expected_hash_invalid");
     } else if (computedHash !== expectedDescriptorHash.toLowerCase()) {
       errors.push("descriptor_hash_mismatch");
@@ -172,8 +172,7 @@ function isValidArtifactRef(value: unknown): boolean {
   return (
     isPlainObject(value) &&
     isNonEmptyString(value["uri"]) &&
-    typeof value["hash"] === "string" &&
-    BYTES32_RE.test(value["hash"])
+    isBytes32Hex(value["hash"])
   );
 }
 
@@ -184,7 +183,7 @@ function validateStages(value: unknown, errors: string[]): void {
   }
   const seen = new Set<string>();
   for (const [stageId, meta] of Object.entries(value)) {
-    if (!BYTES32_RE.test(stageId)) {
+    if (!isBytes32Hex(stageId)) {
       errors.push(`descriptor_invalid_stage_id:${stageId}`);
       continue;
     }
@@ -220,7 +219,7 @@ function validateSignals(value: unknown, errors: string[]): void {
   }
   const seen = new Set<string>();
   for (const [signalId, meta] of Object.entries(value)) {
-    if (!BYTES32_RE.test(signalId)) {
+    if (!isBytes32Hex(signalId)) {
       errors.push(`descriptor_invalid_signal_id:${signalId}`);
       continue;
     }

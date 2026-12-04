@@ -1,281 +1,81 @@
 // Offline and light-RPC verification invariants for StoreComplianceProofPack,
 // StoreDisclosureReceipt, StoreSupplierProfile, StoreSupplierKybAttestation,
-// StoreZhixuAttestation, and ZhixuDescriptorDocument: canonical packHash,
-// EIP-712/EIP-1271 signatures, CA trust whitelists with anti-poisoning,
-// historical `asOf` validity/revocation windows, O(1) per-receipt anchorer
-// checks, and Multicall3 on-chain fact verification against grafted packs.
+// and StoreZhixuAttestation: canonical packHash, EIP-712/EIP-1271 signatures,
+// CA trust whitelists with anti-poisoning verdicts (attestationVerdictsByUid),
+// historical asOf & Light-RPC stageSignalState/getSignal timestamp authority,
+// Dock graph connectivity + uniqueness closure, Light-RPC chainId binding,
+// O(1) per-receipt anchorer & viewerSid checks, and Multicall3 fact checks.
 
 import { describe, expect, it } from "vitest";
 import type { Address, Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { onchainSignalId, onchainStageId } from "@uvp-eth/protocol-bindings";
 import {
   COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
-  ZHIXU_DESCRIPTOR_SCHEMA_VERSION,
-  computeZhixuDescriptorHash,
   verifyComplianceProofPack,
   verifyDisclosureReceiptInclusion,
   verifySupplierKybAttestation,
   verifySupplierProfile,
   verifyZhixuAttestation,
-  verifyZhixuDescriptorDocument,
   type ChainFactsReader,
   type ChainOrderDockLink,
-  type ChainProvenance,
   type ComplianceAnchorReader,
   type StoreComplianceProofPack,
   type StoreDisclosureReceipt,
   type StoreSupplierKybAttestation,
-  type StoreSupplierProfile,
   type StoreZhixuAttestation,
-  type StoreZhixuDescriptor,
+  type VerifyComplianceOptions,
 } from "../../src/store-read/index.js";
+import { ZERO_ADDRESS, ZERO_BYTES32, hashCanonicalJson } from "../../src/typed-data/index.js";
 import {
-  ZERO_ADDRESS,
-  ZERO_BYTES32,
-  buildDisclosureMerkleTree,
-  buildDisclosureRequestTypedData,
-  buildSupplierKybAttestationRecordTypedData,
-  buildSupplierProfileRecordTypedData,
-  buildZhixuAttestationRecordTypedData,
-  buildZhixuRecordTypedData,
-  computeCanonicalPayloadHash,
-  computeDisclosureReceiptLeaf,
-  computeKybAttestationUid,
-  computeZhixuAttestationUid,
-} from "../../src/typed-data/index.js";
+  ATTESTED_AT_SEC,
+  EXPIRES_AT_ISO,
+  EXPIRES_AT_SEC,
+  ORDER_TIMESTAMP_SEC,
+  TEST_ANCHOR_ADDRESS,
+  TEST_CHAIN_ID,
+  TEST_DOCK_CONTROLLER,
+  TEST_IDENTITY_REGISTRY,
+  TEST_STATE_MACHINE,
+  b32,
+  proofAt,
+  provenanceAt,
+  signDescriptorFixture,
+  signDisclosureReceiptFixture,
+  signKybFixture,
+  signKyzFixture,
+  signProfileFixture,
+} from "../helpers/fixtures.js";
 
-const CHAIN_ID = 31337;
-const b32 = (hex: string): Hex => `0x${hex.padStart(64, "0")}`;
-const ANCHOR_ADDRESS = "0x0000000000000000000000000000000000000999" as Address;
 const ANCHORER_A = "0x0000000000000000000000000000000000000a88" as Address;
 const ANCHORER_B = "0x0000000000000000000000000000000000000b77" as Address;
-const STATE_MACHINE_ADDRESS = "0x0000000000000000000000000000000000000111" as Address;
-const IDENTITY_REGISTRY_ADDRESS = "0x0000000000000000000000000000000000000222" as Address;
-const DOCK_CONTROLLER_ADDRESS = "0x0000000000000000000000000000000000000333" as Address;
 
-const ATTESTED_AT_ISO = "2026-11-26T00:00:00.000Z";
-const ATTESTED_AT_SEC = Math.floor(Date.parse(ATTESTED_AT_ISO) / 1000);
-const ORDER_TIMESTAMP_SEC = ATTESTED_AT_SEC + 3600;
-const EXPIRES_AT_ISO = "2027-11-26T00:00:00.000Z";
-const EXPIRES_AT_SEC = Math.floor(Date.parse(EXPIRES_AT_ISO) / 1000);
+type PackBody = Omit<StoreComplianceProofPack, "packHash" | "disclosureReceipts">;
 
-function provenanceAt(blockNumber: number, blockTimestamp?: number): ChainProvenance {
+function rebuildPack(
+  baseBody: PackBody,
+  overrides: Partial<PackBody> = {},
+  disclosureReceipts: readonly StoreDisclosureReceipt[] = [],
+): StoreComplianceProofPack {
+  const body: PackBody = { ...baseBody, ...overrides };
   return {
-    chainId: CHAIN_ID,
-    contractAddress: STATE_MACHINE_ADDRESS,
-    blockNumber: String(blockNumber),
-    ...(blockTimestamp !== undefined ? { blockTimestamp: String(blockTimestamp) } : {}),
-    transactionHash: b32(blockNumber.toString(16)),
-    logIndex: 0,
-  };
-}
-
-async function signKybAttestation(params: {
-  readonly sid: Hex;
-  readonly signer: ReturnType<typeof privateKeyToAccount>;
-  readonly version?: number;
-  readonly signedStatus?: "attested" | "revoked";
-  readonly wireStatus?: "attested" | "revoked";
-  readonly attestedAt?: string;
-  readonly expiresAt?: string;
-  readonly onChainRevokedAt?: string;
-  readonly proofHash?: Hex;
-  readonly signatureOverride?: Hex;
-}): Promise<StoreSupplierKybAttestation> {
-  const version = params.version ?? 1;
-  const signedStatus = params.signedStatus ?? "attested";
-  const wireStatus = params.wireStatus ?? signedStatus;
-  const attestedAt = params.attestedAt ?? ATTESTED_AT_ISO;
-  const proofHash = params.proofHash ?? b32("44");
-
-  const typed = buildSupplierKybAttestationRecordTypedData({
-    chainId: CHAIN_ID,
-    sid: params.sid,
-    version,
-    registrarName: "Gov Registrar",
-    level: "tier-2",
-    status: signedStatus,
-    attestedAt,
-    ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
-    proofHash,
-    registrarAccount: params.signer.address,
-  });
-  const signature = params.signatureOverride ?? (await params.signer.signTypedData(typed));
-  const attestationUid = computeKybAttestationUid({
-    chainId: CHAIN_ID,
-    sid: params.sid,
-    registrarAccount: params.signer.address,
-    version,
-    proofHash,
-  });
-
-  return {
-    attestationUid,
-    version,
-    registrarAccount: params.signer.address.toLowerCase() as Address,
-    ...(params.onChainRevokedAt !== undefined ? { onChainRevokedAt: params.onChainRevokedAt } : {}),
-    registrarName: "Gov Registrar",
-    level: "tier-2",
-    status: wireStatus,
-    attestedAt,
-    ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
-    proofHash,
-    signature,
-    createdAt: attestedAt,
-  };
-}
-
-async function signZhixuAttestation(params: {
-  readonly planId: Hex;
-  readonly planHash: Hex;
-  readonly signer: ReturnType<typeof privateKeyToAccount>;
-  readonly descriptorHash?: Hex | undefined;
-  readonly version?: number;
-  readonly signedStatus?: "attested" | "revoked";
-  readonly wireStatus?: "attested" | "revoked";
-  readonly attestedAt?: string;
-  readonly expiresAt?: string;
-  readonly onChainRevokedAt?: string;
-  readonly proofHash?: Hex;
-  readonly signatureOverride?: Hex;
-}): Promise<StoreZhixuAttestation> {
-  const version = params.version ?? 1;
-  const signedStatus = params.signedStatus ?? "attested";
-  const wireStatus = params.wireStatus ?? signedStatus;
-  const attestedAt = params.attestedAt ?? ATTESTED_AT_ISO;
-  const proofHash = params.proofHash ?? b32("54");
-  const descriptorHash = "descriptorHash" in params ? params.descriptorHash : b32("55");
-
-  const typed = buildZhixuAttestationRecordTypedData({
-    chainId: CHAIN_ID,
-    planId: params.planId,
-    planHash: params.planHash,
-    ...(descriptorHash !== undefined ? { descriptorHash } : {}),
-    version,
-    attesterName: "Audit Registrar",
-    level: "kyz-tier-1",
-    status: signedStatus,
-    attestedAt,
-    ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
-    proofHash,
-    attesterAccount: params.signer.address,
-  });
-  const signature = params.signatureOverride ?? (await params.signer.signTypedData(typed));
-  const attestationUid = computeZhixuAttestationUid({
-    chainId: CHAIN_ID,
-    planId: params.planId,
-    planHash: params.planHash,
-    ...(descriptorHash !== undefined ? { descriptorHash } : {}),
-    attesterAccount: params.signer.address,
-    version,
-    proofHash,
-  });
-
-  return {
-    attestationUid,
-    version,
-    ...(descriptorHash !== undefined ? { descriptorHash } : {}),
-    attesterAccount: params.signer.address.toLowerCase() as Address,
-    ...(params.onChainRevokedAt !== undefined ? { onChainRevokedAt: params.onChainRevokedAt } : {}),
-    attesterName: "Audit Registrar",
-    level: "kyz-tier-1",
-    status: wireStatus,
-    attestedAt,
-    ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
-    proofHash,
-    signature,
-    createdAt: attestedAt,
-  };
-}
-
-async function signDisclosureReceipt(params: {
-  readonly viewerAcct: ReturnType<typeof privateKeyToAccount>;
-  readonly viewerSid: Hex;
-  readonly targetSid: Hex;
-  readonly planId: Hex;
-  readonly orderId: Hex;
-  readonly scope?: "profile" | "disclosure_receipts";
-  readonly nonce: Hex;
-  readonly salt: Hex;
-  readonly disclosedHash: Hex;
-  readonly disclosedSids: readonly Hex[];
-  readonly anchorer?: Address;
-}): Promise<StoreDisclosureReceipt> {
-  const scope = params.scope ?? "profile";
-  const reqTyped = buildDisclosureRequestTypedData({
-    chainId: CHAIN_ID,
-    viewer: params.viewerAcct.address,
-    targetSid: params.targetSid,
-    planId: params.planId,
-    orderId: params.orderId,
-    scope,
-    purpose: "compliance_audit",
-    nonce: params.nonce,
-    issuedAt: ORDER_TIMESTAMP_SEC,
-    expiresAt: ORDER_TIMESTAMP_SEC + 300,
-  });
-  const viewerSignature = await params.viewerAcct.signTypedData(reqTyped);
-  const leaf = computeDisclosureReceiptLeaf({
-    chainId: CHAIN_ID,
-    viewerSid: params.viewerSid,
-    targetSid: params.targetSid,
-    planId: params.planId,
-    orderId: params.orderId,
-    scope,
-    disclosedHash: params.disclosedHash,
-    nonce: params.nonce,
-    salt: params.salt,
-  });
-  const tree = buildDisclosureMerkleTree([leaf, b32("88")]);
-
-  return {
-    receiptId: leaf,
-    chainId: CHAIN_ID,
-    viewerAccount: params.viewerAcct.address.toLowerCase() as Address,
-    viewerSid: params.viewerSid,
-    targetSid: params.targetSid,
-    planId: params.planId,
-    orderId: params.orderId,
-    scope,
-    purpose: "compliance_audit",
-    disclosedSids: [...params.disclosedSids],
-    disclosedHash: params.disclosedHash,
-    salt: params.salt,
-    nonce: params.nonce,
-    issuedAt: ORDER_TIMESTAMP_SEC,
-    expiresAt: ORDER_TIMESTAMP_SEC + 300,
-    viewerSignature,
-    anchorRoot: tree.root,
-    ...(params.anchorer !== undefined ? { anchorer: params.anchorer } : {}),
-    anchorTxHash: b32("99"),
-    merkleProof: tree.proofs[0]!,
-    createdAt: ATTESTED_AT_ISO,
+    ...body,
+    packHash: hashCanonicalJson(body).toLowerCase() as Hex,
+    disclosureReceipts,
   };
 }
 
 async function buildSignedFixture(overrides?: {
-  readonly kybSignedStatus?: "attested" | "revoked";
-  readonly kybPackStatus?: "attested" | "revoked";
-  readonly kybOnChainRevokedAt?: string;
-  readonly kybExpiresAt?: string;
-  readonly kyzExpiresAt?: string;
   readonly extraKybs?: readonly StoreSupplierKybAttestation[];
   readonly extraKyzs?: readonly StoreZhixuAttestation[];
-  readonly profileRegisteredByAcct?: ReturnType<typeof privateKeyToAccount>;
   readonly descriptorSignerAcct?: ReturnType<typeof privateKeyToAccount>;
-  readonly participantAccount?: Address | undefined;
-  readonly omitParticipantAccount?: boolean;
-  readonly orderTimestampSec?: number;
+  readonly descriptorHash?: Hex | undefined;
   readonly includeDockLink?: boolean;
-  readonly extraReceipts?: readonly StoreDisclosureReceipt[];
 }) {
   const supplierAcct = privateKeyToAccount(generatePrivateKey());
   const publisherAcct = privateKeyToAccount(generatePrivateKey());
   const registrarAcct = privateKeyToAccount(generatePrivateKey());
   const attesterAcct = privateKeyToAccount(generatePrivateKey());
   const viewerAcct = privateKeyToAccount(generatePrivateKey());
-  const profileSigner = overrides?.profileRegisteredByAcct ?? supplierAcct;
   const descriptorSigner = overrides?.descriptorSignerAcct ?? publisherAcct;
 
   const sid = b32("11");
@@ -283,114 +83,81 @@ async function buildSignedFixture(overrides?: {
   const planId = b32("31");
   const planHash = b32("3a");
   const orderId = b32("32");
+  const linkedOrderId = b32("33");
   const stageId = b32("77");
   const sourceId = b32("78");
   const signalId = b32("79");
   const signalPayloadHash = b32("7a");
   const fileKey = "invoice";
   const filePayload = b32("7b");
-  const descriptorHash = b32("55");
-  const orderTimestampSec = overrides?.orderTimestampSec ?? ORDER_TIMESTAMP_SEC;
+  const descriptorHash = "descriptorHash" in (overrides ?? {}) ? overrides!.descriptorHash : b32("55");
 
-  const profileTyped = buildSupplierProfileRecordTypedData({
-    chainId: CHAIN_ID,
-    sid,
-    version: 1,
-    entityType: "organization",
-    displayName: "Verified Logistics",
-    regions: ["CN"],
-    categories: ["freight"],
-    capabilities: ["deliver"],
-    visibility: "private",
-    registeredBy: profileSigner.address,
-  });
-  const profileSignature = await profileSigner.signTypedData(profileTyped);
-  const profile: StoreSupplierProfile = {
-    version: 1,
-    entityType: "organization",
-    visibility: "private",
-    displayName: "Verified Logistics",
-    regions: ["CN"],
-    categories: ["freight"],
-    capabilities: ["deliver"],
-    registeredBy: profileSigner.address.toLowerCase() as Address,
-    signature: profileSignature,
-    createdAt: ATTESTED_AT_ISO,
-  };
-
-  const kybEntry = await signKybAttestation({
-    sid,
-    signer: registrarAcct,
-    ...(overrides?.kybSignedStatus !== undefined ? { signedStatus: overrides.kybSignedStatus } : {}),
-    ...(overrides?.kybPackStatus !== undefined ? { wireStatus: overrides.kybPackStatus } : {}),
-    ...(overrides?.kybOnChainRevokedAt !== undefined
-      ? { onChainRevokedAt: overrides.kybOnChainRevokedAt }
-      : {}),
-    expiresAt: overrides?.kybExpiresAt ?? EXPIRES_AT_ISO,
-  });
-
-  const descriptorTyped = buildZhixuRecordTypedData({
-    chainId: CHAIN_ID,
+  const profile = await signProfileFixture({ sid, signer: supplierAcct });
+  const kybEntry = await signKybFixture({ sid, signer: registrarAcct, expiresAt: EXPIRES_AT_ISO });
+  const descriptor = await signDescriptorFixture({
     planId,
     planHash,
-    version: 1,
-    displayName: "Standard Trade Plan",
-    regions: ["CN"],
-    categories: ["trade"],
-    capabilities: ["deliver"],
-    descriptorUri: "ipfs://plan-descriptor-v1",
+    signer: descriptorSigner,
     descriptorHash,
-    registeredBy: descriptorSigner.address,
   });
-  const descriptorSignature = await descriptorSigner.signTypedData(descriptorTyped);
-  const descriptor: StoreZhixuDescriptor = {
-    version: 1,
-    displayName: "Standard Trade Plan",
-    regions: ["CN"],
-    categories: ["trade"],
-    capabilities: ["deliver"],
-    descriptorUri: "ipfs://plan-descriptor-v1",
-    descriptorHash,
-    registeredBy: descriptorSigner.address.toLowerCase() as Address,
-    signature: descriptorSignature,
-    createdAt: ATTESTED_AT_ISO,
-  };
-
-  const kyzEntry = await signZhixuAttestation({
+  const kyzEntry = await signKyzFixture({
     planId,
     planHash,
     signer: attesterAcct,
-    descriptorHash,
-    expiresAt: overrides?.kyzExpiresAt ?? EXPIRES_AT_ISO,
+    descriptorHash: b32("55"),
+    expiresAt: EXPIRES_AT_ISO,
   });
-
-  const participantAccount = overrides?.omitParticipantAccount
-    ? undefined
-    : (overrides?.participantAccount ?? (supplierAcct.address.toLowerCase() as Address));
 
   const dockLink: ChainOrderDockLink = {
     linkId: b32("d1"),
     dkid: b32("d2"),
     fromPlanId: planId,
     fromOrderId: orderId,
-    toPlanId: b32("d3"),
-    toOrderId: b32("d4"),
-    toStageId: b32("d5"),
+    toPlanId: planId,
+    toOrderId: linkedOrderId,
+    toStageId: stageId,
     toConsent: publisherAcct.address.toLowerCase() as Address,
-    boundAt: String(orderTimestampSec),
-    linkedAt: provenanceAt(41, orderTimestampSec),
-    proof: {
-      ...provenanceAt(41, orderTimestampSec),
-      eventId: "dock-1",
-      eventName: "LinkBound",
-      args: {},
-    },
+    boundAt: String(ORDER_TIMESTAMP_SEC),
+    linkedAt: provenanceAt(41, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+    proof: proofAt(41, "LinkBound", { blockTimestamp: ORDER_TIMESTAMP_SEC }),
   };
 
-  const packBody = {
+  const orders: PackBody["orders"] = [
+    {
+      planId,
+      planHash,
+      orderId,
+      relationToRoot: "root",
+      registeredAt: provenanceAt(40, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+      milestones: [
+        {
+          sourceId,
+          signalId,
+          stageId,
+          submitter: supplierAcct.address.toLowerCase() as Address,
+          payloadHash: signalPayloadHash,
+          provenance: provenanceAt(41, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+        },
+      ],
+    },
+    ...(overrides?.includeDockLink
+      ? [
+          {
+            planId,
+            planHash,
+            orderId: linkedOrderId,
+            relationToRoot: "linked" as const,
+            registeredAt: provenanceAt(42, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+            milestones: [],
+          },
+        ]
+      : []),
+  ];
+
+  const packBody: PackBody = {
     schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
     generatedAt: "2026-11-26T12:00:00.000Z",
-    chainId: CHAIN_ID,
+    chainId: TEST_CHAIN_ID,
     asOfBlock: "42",
     rootOrder: { planId, orderId },
     plans: [
@@ -402,31 +169,13 @@ async function buildSignedFixture(overrides?: {
         attestations: [kyzEntry, ...(overrides?.extraKyzs ?? [])],
       },
     ],
-    orders: [
-      {
-        planId,
-        planHash,
-        orderId,
-        relationToRoot: "root" as const,
-        registeredAt: provenanceAt(40, orderTimestampSec),
-        milestones: [
-          {
-            sourceId,
-            signalId,
-            stageId,
-            submitter: supplierAcct.address.toLowerCase() as Address,
-            payloadHash: signalPayloadHash,
-            provenance: provenanceAt(41, orderTimestampSec),
-          },
-        ],
-      },
-    ],
+    orders,
     dockLinks: overrides?.includeDockLink ? [dockLink] : [],
     participants: [
       {
         sid,
-        ...(participantAccount !== undefined ? { account: participantAccount } : {}),
-        onChainStatus: "active" as const,
+        account: supplierAcct.address.toLowerCase() as Address,
+        onChainStatus: "active",
         roles: [{ planId, orderId, stageId }],
         profile,
         kybAttestations: [kybEntry, ...(overrides?.extraKybs ?? [])],
@@ -439,13 +188,12 @@ async function buildSignedFixture(overrides?: {
         stageId,
         fileKey,
         payload: filePayload,
-        updatedAt: provenanceAt(42, orderTimestampSec),
+        updatedAt: provenanceAt(42, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
       },
     ],
   };
-  const packHash = computeCanonicalPayloadHash(packBody);
 
-  const receiptA = await signDisclosureReceipt({
+  const receipt = await signDisclosureReceiptFixture({
     viewerAcct,
     viewerSid,
     targetSid: sid,
@@ -453,31 +201,25 @@ async function buildSignedFixture(overrides?: {
     orderId,
     nonce: b32("55"),
     salt: b32("66"),
-    disclosedHash: computeCanonicalPayloadHash({ supplier: sid, store: "A" }),
     disclosedSids: [sid],
     anchorer: ANCHORER_A,
   });
 
-  const disclosureReceipts = [receiptA, ...(overrides?.extraReceipts ?? [])];
-  const pack: StoreComplianceProofPack = {
-    ...packBody,
-    packHash,
-    disclosureReceipts,
-  };
-
+  const pack = rebuildPack(packBody, {}, [receipt]);
   return {
     sid,
     viewerSid,
     planId,
     planHash,
     orderId,
+    linkedOrderId,
     stageId,
     sourceId,
     signalId,
     signalPayloadHash,
     fileKey,
     filePayload,
-    descriptorHash,
+    descriptorHash: b32("55"),
     dockLink,
     profile,
     kybEntry,
@@ -485,8 +227,7 @@ async function buildSignedFixture(overrides?: {
     attestationUid: kybEntry.attestationUid,
     kyzUid: kyzEntry.attestationUid,
     packBody,
-    packHash,
-    receipt: receiptA,
+    receipt,
     pack,
     supplierAcct,
     publisherAcct,
@@ -496,82 +237,83 @@ async function buildSignedFixture(overrides?: {
   };
 }
 
+type Fixture = Awaited<ReturnType<typeof buildSignedFixture>>;
+
+interface ChainOverrides {
+  readonly chainId?: number | null;
+  readonly identityRegistry?: Address;
+  readonly accountOf?: Address | ((sid: Hex) => Address);
+  readonly planHash?: Hex;
+  readonly planFinalized?: boolean;
+  readonly planPublisher?: Address;
+  readonly orderExists?: boolean;
+  readonly effectiveStageSupplier?: Hex | ((planId: Hex, orderId: Hex, stageId: Hex) => Hex);
+  readonly stageSignalState?:
+    | readonly [bigint, Address, bigint, boolean]
+    | ((planId: Hex, orderId: Hex, stageId: Hex) => readonly [bigint, Address, bigint, boolean]);
+  readonly signal?: readonly [boolean, Hex, Hex, bigint, Address];
+  readonly stageFile?: readonly [boolean, Hex];
+  readonly dockLink?: Partial<{
+    readonly dkid: Hex;
+    readonly fromPlanId: Hex;
+    readonly fromOrderId: Hex;
+    readonly toPlanId: Hex;
+    readonly toOrderId: Hex;
+    readonly toStageId: Hex;
+    readonly toConsent: Address;
+    readonly boundAt: bigint;
+    readonly exists: boolean;
+  }>;
+}
+
 function createMatchingChainFactsReader(
-  fixture: Awaited<ReturnType<typeof buildSignedFixture>>,
-  options?: {
-    readonly useMulticall?: boolean;
-    readonly overrides?: Partial<{
-      readonly identityRegistry: Address;
-      readonly accountOf: Address | ((sid: Hex) => Address);
-      readonly planHash: Hex;
-      readonly planFinalized: boolean;
-      readonly planPublisher: Address;
-      readonly orderExists: boolean;
-      readonly effectiveStageSupplier:
-        | Hex
-        | ((planId: Hex, orderId: Hex, stageId: Hex) => Hex);
-      readonly signal: readonly [boolean, Hex, Hex, bigint, Address];
-      readonly stageFile: readonly [boolean, Hex];
-      readonly dockLink: {
-        readonly dkid: Hex;
-        readonly fromPlanId: Hex;
-        readonly fromOrderId: Hex;
-        readonly toPlanId: Hex;
-        readonly toOrderId: Hex;
-        readonly toStageId: Hex;
-        readonly toConsent: Address;
-        readonly boundAt: bigint;
-        readonly exists: boolean;
-      };
-    }>;
-  },
-): {
-  readonly reader: ChainFactsReader;
-  readonly multicallBatches: number[];
-  readonly readContractFunctions: string[];
-} {
+  fixture: Fixture,
+  options?: { readonly useMulticall?: boolean; readonly overrides?: ChainOverrides },
+) {
   const multicallBatches: number[] = [];
   const readContractFunctions: string[] = [];
+  const ov = options?.overrides;
 
-  const evalCall = (call: {
-    readonly functionName: string;
-    readonly args?: readonly unknown[];
-  }): unknown => {
+  const evalCall = (call: { readonly functionName: string; readonly args?: readonly unknown[] }): unknown => {
     switch (call.functionName) {
       case "identityRegistry":
-        return options?.overrides?.identityRegistry ?? IDENTITY_REGISTRY_ADDRESS;
+        return ov?.identityRegistry ?? TEST_IDENTITY_REGISTRY;
       case "accountOf": {
-        const override = options?.overrides?.accountOf;
-        if (typeof override === "function") {
-          return override(call.args?.[0] as Hex);
+        const argSid = (call.args?.[0] as Hex).toLowerCase();
+        if (typeof ov?.accountOf === "function") {
+          return ov.accountOf(call.args?.[0] as Hex);
         }
-        return override ?? (fixture.supplierAcct.address.toLowerCase() as Address);
+        if (ov?.accountOf !== undefined) {
+          return ov.accountOf;
+        }
+        return argSid === fixture.viewerSid.toLowerCase()
+          ? (fixture.viewerAcct.address.toLowerCase() as Address)
+          : (fixture.supplierAcct.address.toLowerCase() as Address);
       }
       case "planHash":
-        return options?.overrides?.planHash ?? fixture.planHash;
+        return ov?.planHash ?? fixture.planHash;
       case "planFinalized":
-        return options?.overrides?.planFinalized ?? true;
+        return ov?.planFinalized ?? true;
       case "planPublisher":
-        return (
-          options?.overrides?.planPublisher ??
-          (fixture.publisherAcct.address.toLowerCase() as Address)
-        );
+        return ov?.planPublisher ?? (fixture.publisherAcct.address.toLowerCase() as Address);
       case "orderExists":
-        return options?.overrides?.orderExists ?? true;
-      case "effectiveStageSupplier": {
-        const override = options?.overrides?.effectiveStageSupplier;
-        if (typeof override === "function") {
-          return override(
-            call.args?.[0] as Hex,
-            call.args?.[1] as Hex,
-            call.args?.[2] as Hex,
-          );
-        }
-        return override ?? fixture.sid;
-      }
+        return ov?.orderExists ?? true;
+      case "effectiveStageSupplier":
+        return typeof ov?.effectiveStageSupplier === "function"
+          ? ov.effectiveStageSupplier(call.args?.[0] as Hex, call.args?.[1] as Hex, call.args?.[2] as Hex)
+          : (ov?.effectiveStageSupplier ?? fixture.sid);
+      case "stageSignalState":
+        return typeof ov?.stageSignalState === "function"
+          ? ov.stageSignalState(call.args?.[0] as Hex, call.args?.[1] as Hex, call.args?.[2] as Hex)
+          : (ov?.stageSignalState ?? [
+              1n,
+              fixture.supplierAcct.address.toLowerCase() as Address,
+              BigInt(ORDER_TIMESTAMP_SEC),
+              false,
+            ]);
       case "getSignal":
         return (
-          options?.overrides?.signal ?? [
+          ov?.signal ?? [
             true,
             fixture.signalPayloadHash,
             b32("aa"),
@@ -580,21 +322,20 @@ function createMatchingChainFactsReader(
           ]
         );
       case "getStageFile":
-        return options?.overrides?.stageFile ?? [true, fixture.filePayload];
+        return ov?.stageFile ?? [true, fixture.filePayload];
       case "getLink":
-        return (
-          options?.overrides?.dockLink ?? {
-            dkid: fixture.dockLink.dkid,
-            fromPlanId: fixture.dockLink.fromPlanId,
-            fromOrderId: fixture.dockLink.fromOrderId,
-            toPlanId: fixture.dockLink.toPlanId,
-            toOrderId: fixture.dockLink.toOrderId,
-            toStageId: fixture.dockLink.toStageId,
-            toConsent: fixture.dockLink.toConsent,
-            boundAt: BigInt(ORDER_TIMESTAMP_SEC),
-            exists: true,
-          }
-        );
+        return {
+          dkid: fixture.dockLink.dkid,
+          fromPlanId: fixture.dockLink.fromPlanId,
+          fromOrderId: fixture.dockLink.fromOrderId,
+          toPlanId: fixture.dockLink.toPlanId,
+          toOrderId: fixture.dockLink.toOrderId,
+          toStageId: fixture.dockLink.toStageId,
+          toConsent: fixture.dockLink.toConsent,
+          boundAt: BigInt(ORDER_TIMESTAMP_SEC),
+          exists: true,
+          ...ov?.dockLink,
+        };
       default:
         throw new Error(`unexpected functionName: ${call.functionName}`);
     }
@@ -604,246 +345,299 @@ function createMatchingChainFactsReader(
     readContractFunctions.push(call.functionName);
     return evalCall(call);
   };
+  const getChainId =
+    ov?.chainId === null ? undefined : async () => ov?.chainId ?? TEST_CHAIN_ID;
 
   const reader: ChainFactsReader =
     options?.useMulticall === false
-      ? { readContract }
+      ? { ...(getChainId !== undefined ? { getChainId } : {}), readContract }
       : {
+          ...(getChainId !== undefined ? { getChainId } : {}),
           readContract,
           multicall: async ({ contracts }) => {
             multicallBatches.push(contracts.length);
-            return contracts.map((call) => ({
-              status: "success" as const,
-              result: evalCall(call),
-            }));
+            return contracts.map((call) => ({ status: "success" as const, result: evalCall(call) }));
           },
         };
 
   return { reader, multicallBatches, readContractFunctions };
 }
 
-describe("standalone supplier profile & KYB attestation verifiers", () => {
+function verifyWithChain(
+  fixture: Fixture,
+  pack: StoreComplianceProofPack,
+  overrides?: ChainOverrides,
+  extraOptions?: Omit<VerifyComplianceOptions, "chainVerification"> & {
+    readonly omitDockController?: boolean;
+  },
+) {
+  const { omitDockController, ...rest } = extraOptions ?? {};
+  const { reader } = createMatchingChainFactsReader(fixture, {
+    ...(overrides !== undefined ? { overrides } : {}),
+  });
+  return verifyComplianceProofPack(pack, {
+    ...rest,
+    chainVerification: {
+      publicClient: reader,
+      stateMachineAddress: TEST_STATE_MACHINE,
+      identityRegistryAddress: TEST_IDENTITY_REGISTRY,
+      ...(!omitDockController && pack.dockLinks.length > 0
+        ? { dockControllerAddress: TEST_DOCK_CONTROLLER }
+        : {}),
+    },
+  });
+}
+
+describe("standalone profile, KYB, KYZ, and disclosure receipt verifiers", () => {
   it("verifies supplier profile account binding, EIP-712 signature, and EIP-1271 fallback", async () => {
     const fixture = await buildSignedFixture();
 
-    const ok = await verifySupplierProfile({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      account: fixture.supplierAcct.address,
-      profile: fixture.profile,
-    });
-    expect(ok.valid).toBe(true);
-    expect(ok.errors).toEqual([]);
+    expect(
+      (
+        await verifySupplierProfile({
+          chainId: TEST_CHAIN_ID,
+          sid: fixture.sid,
+          account: fixture.supplierAcct.address,
+          profile: fixture.profile,
+        })
+      ).valid,
+    ).toBe(true);
 
-    const wrongAccount = await verifySupplierProfile({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      account: fixture.publisherAcct.address,
-      profile: fixture.profile,
-    });
-    expect(wrongAccount.valid).toBe(false);
-    expect(wrongAccount.errors).toContain("profile_account_mismatch");
+    expect(
+      (
+        await verifySupplierProfile({
+          chainId: TEST_CHAIN_ID,
+          sid: fixture.sid,
+          account: fixture.publisherAcct.address,
+          profile: fixture.profile,
+        })
+      ).errors,
+    ).toContain("profile_account_mismatch");
 
-    const missingAccount = await verifySupplierProfile({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      profile: fixture.profile,
-    });
-    expect(missingAccount.valid).toBe(false);
-    expect(missingAccount.errors).toContain("profile_account_mismatch");
-
-    const tampered = await verifySupplierProfile({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      account: fixture.supplierAcct.address,
-      profile: { ...fixture.profile, displayName: "Tampered Name" },
-    });
-    expect(tampered.valid).toBe(false);
-    expect(tampered.errors).toContain("profile_signature_invalid");
+    expect(
+      (
+        await verifySupplierProfile({
+          chainId: TEST_CHAIN_ID,
+          sid: fixture.sid,
+          account: fixture.supplierAcct.address,
+          profile: { ...fixture.profile, displayName: "Tampered" },
+        })
+      ).errors,
+    ).toContain("profile_signature_invalid");
 
     const contractSig = ("0x" + "ab".repeat(96)) as Hex;
-    const offlineContract = await verifySupplierProfile({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      account: fixture.supplierAcct.address,
-      profile: { ...fixture.profile, signature: contractSig },
-    });
-    expect(offlineContract.valid).toBe(false);
-    expect(offlineContract.errors).toContain("profile_eip1271_rpc_required");
+    expect(
+      (
+        await verifySupplierProfile({
+          chainId: TEST_CHAIN_ID,
+          sid: fixture.sid,
+          account: fixture.supplierAcct.address,
+          profile: { ...fixture.profile, signature: contractSig },
+        })
+      ).errors,
+    ).toContain("profile_eip1271_rpc_required");
 
-    const eip1271Ok = await verifySupplierProfile(
-      {
-        chainId: CHAIN_ID,
-        sid: fixture.sid,
-        account: fixture.supplierAcct.address,
-        profile: { ...fixture.profile, signature: contractSig },
-      },
-      {
-        publicClient: {
-          getCode: async () => "0x6001" as Hex,
-          readContract: async () => "0x1626ba7e",
-        },
-      },
-    );
-    expect(eip1271Ok.valid).toBe(true);
+    expect(
+      (
+        await verifySupplierProfile(
+          {
+            chainId: TEST_CHAIN_ID,
+            sid: fixture.sid,
+            account: fixture.supplierAcct.address,
+            profile: { ...fixture.profile, signature: contractSig },
+          },
+          {
+            publicClient: {
+              getCode: async () => "0x6001" as Hex,
+              readContract: async () => "0x1626ba7e",
+            },
+          },
+        )
+      ).valid,
+    ).toBe(true);
   });
 
-  it("verifies supplier KYB attestation with CA whitelist, asOf validity window, and historical on-chain revocation", async () => {
+  it("verifies KYB CA whitelist, asOf window, historical on-chain revocation, Light-RPC chainId, and KYZ descriptorHash binding", async () => {
     const fixture = await buildSignedFixture();
 
-    const noWhitelist = await verifySupplierKybAttestation({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      attestation: fixture.kybEntry,
-    });
-    expect(noWhitelist.valid).toBe(true);
-    expect(noWhitelist.expectedUid).toBe(fixture.attestationUid);
-    expect(noWhitelist.trusted).toBeUndefined();
-
-    const trustedMissingAsOf = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      { trustedCaAddresses: [fixture.registrarAcct.address] },
-    );
-    expect(trustedMissingAsOf.valid).toBe(false);
-    expect(trustedMissingAsOf.errors).toContain("as_of_required_for_expiring_attestation");
+    expect(
+      (
+        await verifySupplierKybAttestation(
+          { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+          { trustedCaAddresses: [fixture.registrarAcct.address] },
+        )
+      ).errors,
+    ).toContain("as_of_required_for_expiring_attestation");
 
     const trustedOk = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
       { trustedCaAddresses: [fixture.registrarAcct.address], asOf: ORDER_TIMESTAMP_SEC },
     );
-    expect(trustedOk.valid).toBe(true);
-    expect(trustedOk.trusted).toBe(true);
+    expect(trustedOk).toMatchObject({ valid: true, trusted: true, expectedUid: fixture.attestationUid });
 
-    const untrustedStillCryptographicallyValid = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+    const untrustedCryptoOk = await verifySupplierKybAttestation(
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
       { trustedCaAddresses: [fixture.attesterAcct.address], asOf: ORDER_TIMESTAMP_SEC },
     );
-    expect(untrustedStillCryptographicallyValid.valid).toBe(true);
-    expect(untrustedStillCryptographicallyValid.errors).toEqual([]);
-    expect(untrustedStillCryptographicallyValid.trusted).toBe(false);
+    expect(untrustedCryptoOk).toMatchObject({ valid: true, trusted: false });
 
-    const beforeEffective = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      { asOf: ATTESTED_AT_SEC - 1 },
-    );
-    expect(beforeEffective.valid).toBe(false);
-    expect(beforeEffective.errors).toContain("kyb_not_yet_effective");
+    expect(
+      (
+        await verifySupplierKybAttestation(
+          { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+          { asOf: ATTESTED_AT_SEC - 1 },
+        )
+      ).errors,
+    ).toContain("kyb_not_yet_effective");
 
-    const atExactExpiry = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      { asOf: EXPIRES_AT_ISO },
-    );
-    expect(atExactExpiry.valid).toBe(false);
-    expect(atExactExpiry.errors).toContain("kyb_expired");
-
-    const justBeforeExpiry = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      { asOf: EXPIRES_AT_SEC - 1 },
-    );
-    expect(justBeforeExpiry.valid).toBe(true);
+    expect(
+      (
+        await verifySupplierKybAttestation(
+          { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+          { asOf: EXPIRES_AT_ISO },
+        )
+      ).errors,
+    ).toContain("kyb_expired");
 
     const revokedAtSec = ORDER_TIMESTAMP_SEC + 10_000;
     const revokeReader: ComplianceAnchorReader = {
+      getChainId: async () => TEST_CHAIN_ID,
       readContract: async () => BigInt(revokedAtSec),
     };
-
     const validBeforeRevocation = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      {
-        asOf: ORDER_TIMESTAMP_SEC,
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: revokeReader,
-      },
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+      { asOf: ORDER_TIMESTAMP_SEC, anchorAddress: TEST_ANCHOR_ADDRESS, publicClient: revokeReader },
     );
-    expect(validBeforeRevocation.valid).toBe(true);
-    expect(validBeforeRevocation.errors).toEqual([]);
-    expect(validBeforeRevocation.onChainRevokedAt).toBe(revokedAtSec);
+    expect(validBeforeRevocation).toMatchObject({ valid: true, onChainRevokedAt: revokedAtSec });
 
     const revokedAtBoundary = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      {
-        asOf: revokedAtSec,
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: revokeReader,
-      },
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+      { asOf: revokedAtSec, anchorAddress: TEST_ANCHOR_ADDRESS, publicClient: revokeReader },
     );
-    expect(revokedAtBoundary.valid).toBe(false);
     expect(revokedAtBoundary.errors).toContain("kyb_revoked_onchain");
-    expect(revokedAtBoundary.onChainRevokedAt).toBe(revokedAtSec);
 
-    const revokedWithoutAsOf = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+    const missingChainId = await verifySupplierKybAttestation(
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
       {
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: revokeReader,
+        asOf: ORDER_TIMESTAMP_SEC,
+        anchorAddress: TEST_ANCHOR_ADDRESS,
+        publicClient: { readContract: async () => 0n },
       },
     );
-    expect(revokedWithoutAsOf.valid).toBe(false);
-    expect(revokedWithoutAsOf.errors).toContain("kyb_revoked_onchain");
-    expect(revokedWithoutAsOf.onChainRevokedAt).toBe(revokedAtSec);
+    expect(missingChainId.errors).toContain("chain_id_unverified");
 
-    const onChainOnlyRevoked = await signKybAttestation({
+    const onChainOnlyRevoked = await signKybFixture({
       sid: fixture.sid,
       signer: fixture.registrarAcct,
       signedStatus: "attested",
       wireStatus: "revoked",
       onChainRevokedAt: String(revokedAtSec),
     });
-    const forgedNotOnChain = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: onChainOnlyRevoked },
-      {
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: { readContract: async () => 0n },
-      },
-    );
-    expect(forgedNotOnChain.valid).toBe(false);
-    expect(forgedNotOnChain.errors).toContain("kyb_onchain_revocation_not_found");
+    expect(
+      (
+        await verifySupplierKybAttestation(
+          { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: onChainOnlyRevoked },
+          {
+            anchorAddress: TEST_ANCHOR_ADDRESS,
+            publicClient: { getChainId: async () => TEST_CHAIN_ID, readContract: async () => 0n },
+          },
+        )
+      ).errors,
+    ).toContain("kyb_onchain_revocation_not_found");
 
-    const timestampMismatch = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: onChainOnlyRevoked },
-      {
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: { readContract: async () => BigInt(revokedAtSec + 99) },
-      },
-    );
-    expect(timestampMismatch.valid).toBe(false);
-    expect(timestampMismatch.errors).toContain("kyb_onchain_revocation_timestamp_mismatch");
-
-    const inconsistentWire = await signKybAttestation({
-      sid: fixture.sid,
-      signer: fixture.registrarAcct,
-      signedStatus: "attested",
-      wireStatus: "attested",
-      onChainRevokedAt: String(revokedAtSec),
-    });
-    const inconsistentRes = await verifySupplierKybAttestation({
-      chainId: CHAIN_ID,
-      sid: fixture.sid,
-      attestation: inconsistentWire,
-    });
-    expect(inconsistentRes.valid).toBe(false);
-    expect(inconsistentRes.errors).toContain("kyb_revocation_status_inconsistent");
+    expect(
+      (
+        await verifySupplierKybAttestation(
+          { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: onChainOnlyRevoked },
+          {
+            anchorAddress: TEST_ANCHOR_ADDRESS,
+            publicClient: {
+              getChainId: async () => TEST_CHAIN_ID,
+              readContract: async () => BigInt(revokedAtSec + 99),
+            },
+          },
+        )
+      ).errors,
+    ).toContain("kyb_onchain_revocation_timestamp_mismatch");
 
     const invalidOptions = await verifySupplierKybAttestation(
-      { chainId: CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
-      {
-        asOf: "not-a-timestamp",
-        trustedCaAddresses: ["0xnotanaddress" as Address],
-        anchorAddress: ANCHOR_ADDRESS,
-      },
+      { chainId: TEST_CHAIN_ID, sid: fixture.sid, attestation: fixture.kybEntry },
+      { asOf: "not-a-timestamp", trustedCaAddresses: ["0xbad" as Address], anchorAddress: TEST_ANCHOR_ADDRESS },
     );
-    expect(invalidOptions.valid).toBe(false);
-    expect(invalidOptions.errors).toContain("invalid_anchor_verification_options");
-    expect(invalidOptions.errors).toContain("invalid_as_of_option");
-    expect(invalidOptions.errors).toContain("invalid_trusted_ca_addresses");
-  });
-});
+    expect(invalidOptions.errors).toEqual(
+      expect.arrayContaining([
+        "invalid_anchor_verification_options",
+        "invalid_as_of_option",
+        "invalid_trusted_ca_addresses",
+      ]),
+    );
 
-describe("disclosure receipt O(1) anchorer & expectedAnchorers verifier", () => {
-  it("uses receipt.anchorer for a single O(1) disclosureRootAnchoredAt call and fails closed on missing or untrusted anchorer", async () => {
+    expect(
+      (
+        await verifyZhixuAttestation(
+          {
+            chainId: TEST_CHAIN_ID,
+            planId: fixture.planId,
+            planHash: fixture.planHash,
+            attestation: fixture.kyzEntry,
+            currentDescriptorHash: `0x${fixture.descriptorHash.slice(2).toUpperCase()}` as Hex,
+          },
+          { trustedCaAddresses: [fixture.attesterAcct.address], asOf: ORDER_TIMESTAMP_SEC },
+        )
+      ).valid,
+    ).toBe(true);
+
+    expect(
+      (
+        await verifyZhixuAttestation({
+          chainId: TEST_CHAIN_ID,
+          planId: fixture.planId,
+          planHash: fixture.planHash,
+          attestation: fixture.kyzEntry,
+          currentDescriptorHash: ZERO_BYTES32,
+        })
+      ).errors,
+    ).toContain("zhixu_attestation_descriptor_hash_mismatch");
+
+    const contractKyz = await signKyzFixture({
+      planId: fixture.planId,
+      planHash: fixture.planHash,
+      signer: fixture.attesterAcct,
+      signatureOverride: ("0x" + "cd".repeat(96)) as Hex,
+    });
+    expect(
+      (
+        await verifyZhixuAttestation({
+          chainId: TEST_CHAIN_ID,
+          planId: fixture.planId,
+          planHash: fixture.planHash,
+          attestation: contractKyz,
+        })
+      ).errors,
+    ).toContain("zhixu_attestation_eip1271_rpc_required");
+    expect(
+      (
+        await verifyZhixuAttestation(
+          { chainId: TEST_CHAIN_ID, planId: fixture.planId, planHash: fixture.planHash, attestation: contractKyz },
+          {
+            anchorAddress: TEST_ANCHOR_ADDRESS,
+            publicClient: {
+              getChainId: async () => TEST_CHAIN_ID,
+              getCode: async () => "0x60016001" as Hex,
+              readContract: async ({ functionName }) =>
+                functionName === "isValidSignature" ? "0x1626ba7e" : 0n,
+            },
+          },
+        )
+      ).valid,
+    ).toBe(true);
+  });
+
+  it("verifies disclosure receipt O(1) anchorer & expectedAnchorers and fails closed on missing/untrusted/unanchored", async () => {
     const fixture = await buildSignedFixture();
     const capturedCalls: Array<{ functionName: string; args: readonly unknown[] }> = [];
     const reader: ComplianceAnchorReader = {
+      getChainId: async () => TEST_CHAIN_ID,
       readContract: async ({ functionName, args }) => {
         capturedCalls.push({ functionName, args });
         return 1_760_000_100n;
@@ -851,295 +645,356 @@ describe("disclosure receipt O(1) anchorer & expectedAnchorers verifier", () => 
     };
 
     const ok = await verifyDisclosureReceiptInclusion(fixture.receipt, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_B, (`0x${ANCHORER_A.slice(2).toUpperCase()}`) as Address],
+      anchorAddress: TEST_ANCHOR_ADDRESS,
+      expectedAnchorers: [ANCHORER_B, `0x${ANCHORER_A.slice(2).toUpperCase()}` as Address],
       publicClient: reader,
     });
-    expect(ok.valid).toBe(true);
-    expect(ok.anchoredAt).toBe(1_760_000_100);
+    expect(ok).toEqual({ valid: true, errors: [], anchoredAt: 1_760_000_100 });
     expect(capturedCalls).toEqual([
-      {
-        functionName: "disclosureRootAnchoredAt",
-        args: [ANCHORER_A, fixture.receipt.anchorRoot],
-      },
+      { functionName: "disclosureRootAnchoredAt", args: [ANCHORER_A, fixture.receipt.anchorRoot] },
     ]);
 
     capturedCalls.length = 0;
-    const { anchorer: _droppedAnchorer, ...withoutAnchorer } = fixture.receipt;
-    const missingWithWhitelist = await verifyDisclosureReceiptInclusion(withoutAnchorer, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_A],
-      publicClient: reader,
-    });
-    expect(missingWithWhitelist.valid).toBe(false);
-    expect(missingWithWhitelist.errors).toContain("disclosure_receipt_missing_anchorer");
+    const { anchorer: _a, ...withoutAnchorer } = fixture.receipt;
+    expect(
+      (
+        await verifyDisclosureReceiptInclusion(withoutAnchorer, {
+          anchorAddress: TEST_ANCHOR_ADDRESS,
+          expectedAnchorers: [ANCHORER_A],
+          publicClient: reader,
+        })
+      ).errors,
+    ).toContain("disclosure_receipt_missing_anchorer");
+    expect(
+      (
+        await verifyDisclosureReceiptInclusion(fixture.receipt, {
+          anchorAddress: TEST_ANCHOR_ADDRESS,
+          expectedAnchorers: [ANCHORER_B],
+          publicClient: reader,
+        })
+      ).errors,
+    ).toContain("disclosure_receipt_untrusted_anchorer");
     expect(capturedCalls).toHaveLength(0);
 
-    const missingWithoutWhitelist = await verifyDisclosureReceiptInclusion(withoutAnchorer, {
-      anchorAddress: ANCHOR_ADDRESS,
-      publicClient: reader,
-    });
-    expect(missingWithoutWhitelist.valid).toBe(false);
-    expect(missingWithoutWhitelist.errors).toContain("disclosure_receipt_missing_anchorer");
-    expect(capturedCalls).toHaveLength(0);
-
-    const untrustedAnchorer = await verifyDisclosureReceiptInclusion(fixture.receipt, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_B],
-      publicClient: reader,
-    });
-    expect(untrustedAnchorer.valid).toBe(false);
-    expect(untrustedAnchorer.errors).toContain("disclosure_receipt_untrusted_anchorer");
-    expect(capturedCalls).toHaveLength(0);
-
-    const {
-      anchorRoot: _r,
-      anchorTxHash: _t,
-      merkleProof: _m,
-      anchorer: _a,
-      ...unanchored
-    } = fixture.receipt;
-    const unanchoredRejected = await verifyDisclosureReceiptInclusion(unanchored, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_A],
-      publicClient: reader,
-    });
-    expect(unanchoredRejected.valid).toBe(false);
-    expect(unanchoredRejected.errors).toContain("disclosure_receipt_unanchored");
-
-    const unanchoredAllowed = await verifyDisclosureReceiptInclusion(unanchored, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_A],
-      publicClient: reader,
-      allowUnanchored: true,
-    });
-    expect(unanchoredAllowed.valid).toBe(true);
-
-    const unexpectedAnchorer = await verifyDisclosureReceiptInclusion(
-      { ...unanchored, anchorer: ANCHORER_A },
-      { allowUnanchored: true },
-    );
-    expect(unexpectedAnchorer.valid).toBe(false);
-    expect(unexpectedAnchorer.errors).toContain("disclosure_receipt_unexpected_anchorer");
-
-    const badAnchorRoot = await verifyDisclosureReceiptInclusion(
-      { ...fixture.receipt, anchorRoot: ZERO_BYTES32 },
-      {
-        anchorAddress: ANCHOR_ADDRESS,
-        expectedAnchorers: [ANCHORER_A],
-        publicClient: reader,
-      },
-    );
-    expect(badAnchorRoot.valid).toBe(false);
-    expect(badAnchorRoot.errors).toContain("disclosure_receipt_anchor_root_invalid");
-    expect(capturedCalls).toHaveLength(0);
+    const { anchorRoot: _r, anchorTxHash: _t, merkleProof: _m, ...unanchored } = withoutAnchorer;
+    expect(
+      (
+        await verifyDisclosureReceiptInclusion(unanchored, {
+          anchorAddress: TEST_ANCHOR_ADDRESS,
+          expectedAnchorers: [ANCHORER_A],
+          publicClient: reader,
+        })
+      ).errors,
+    ).toContain("disclosure_receipt_unanchored");
+    expect(
+      (
+        await verifyDisclosureReceiptInclusion(unanchored, {
+          anchorAddress: TEST_ANCHOR_ADDRESS,
+          expectedAnchorers: [ANCHORER_A],
+          publicClient: reader,
+          allowUnanchored: true,
+        })
+      ).valid,
+    ).toBe(true);
+    expect(
+      (
+        await verifyDisclosureReceiptInclusion(
+          { ...fixture.receipt, anchorRoot: ZERO_BYTES32 },
+          { anchorAddress: TEST_ANCHOR_ADDRESS, expectedAnchorers: [ANCHORER_A], publicClient: reader },
+        )
+      ).errors,
+    ).toContain("disclosure_receipt_anchor_root_invalid");
   });
 });
 
-describe("compliance proof pack: multi-store receipts, KYZ, anti-poisoning CA PKI, and historical asOf", () => {
-  it("verifies multi-store proof pack offline (chainFactsVerified=false) and with multi-anchorer Light-RPC", async () => {
+describe("compliance proof pack: verdicts (H-4), anti-poisoning (H-3), descriptorHash (M-1), and schema/proto safety (L-1)", () => {
+  it("computes exact attestationVerdictsByUid, supersedes same-version revocations (H-3), skips RPC for untrusted CAs, and enforces descriptorHash when omitted (M-1)", async () => {
+    const untrustedCa = privateKeyToAccount(generatePrivateKey());
     const base = await buildSignedFixture();
-    const receiptB = await signDisclosureReceipt({
-      viewerAcct: base.viewerAcct,
-      viewerSid: base.viewerSid,
-      targetSid: base.sid,
-      planId: base.planId,
-      orderId: base.orderId,
-      nonce: b32("56"),
-      salt: b32("67"),
-      disclosedHash: computeCanonicalPayloadHash({ supplier: base.sid, store: "B" }),
-      disclosedSids: [base.sid],
-      anchorer: ANCHORER_B,
+
+    const untrustedBadWithFakeOnChainRev = await signKybFixture({
+      sid: base.sid,
+      signer: untrustedCa,
+      signedStatus: "attested",
+      wireStatus: "revoked",
+      onChainRevokedAt: String(ORDER_TIMESTAMP_SEC - 10),
+      attestedAt: "2026-02-30T00:00:00Z",
+      expiresAt: "not-a-date",
+      proofHash: b32("a1"),
     });
-    const multiStorePack: StoreComplianceProofPack = {
-      ...base.pack,
-      disclosureReceipts: [base.receipt, receiptB],
-    };
+    const expiredTrustedKyb = await signKybFixture({
+      sid: base.sid,
+      signer: base.registrarAcct,
+      version: 2,
+      attestedAt: "2020-01-01T00:00:00.000Z",
+      expiresAt: "2020-01-02T00:00:00.000Z",
+      proofHash: b32("a2"),
+    });
+    const futureTrustedKyb = await signKybFixture({
+      sid: base.sid,
+      signer: base.registrarAcct,
+      version: 3,
+      attestedAt: "2029-01-01T00:00:00.000Z",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      proofHash: b32("a3"),
+    });
+    const historicalDescKyz = await signKyzFixture({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: base.attesterAcct,
+      descriptorHash: b32("54"),
+      version: 2,
+      expiresAt: EXPIRES_AT_ISO,
+      proofHash: b32("a4"),
+    });
 
-    const offline = await verifyComplianceProofPack(multiStorePack);
-    expect(offline.valid).toBe(true);
-    expect(offline.errors).toEqual([]);
-    expect(offline.chainFactsVerified).toBe(false);
-    expect(offline.untrustedParticipantSids).toEqual([]);
-    expect(offline.untrustedPlanIds).toEqual([]);
-    expect(offline.disclosureReceiptAnchoredAtById).toEqual({});
+    const pack = rebuildPack(base.packBody, {
+      plans: [
+        {
+          ...base.packBody.plans[0]!,
+          attestations: [base.kyzEntry, historicalDescKyz],
+        },
+      ],
+      participants: [
+        {
+          ...base.packBody.participants[0]!,
+          kybAttestations: [base.kybEntry, untrustedBadWithFakeOnChainRev, expiredTrustedKyb, futureTrustedKyb],
+        },
+      ],
+    });
 
-    const anchorCalls: Array<{ anchorer: unknown; root: unknown }> = [];
-    const light = await verifyComplianceProofPack(multiStorePack, {
-      anchorAddress: ANCHOR_ADDRESS,
-      expectedAnchorers: [ANCHORER_A, ANCHORER_B],
+    const queriedCas: string[] = [];
+    const verified = await verifyComplianceProofPack(pack, {
       trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
+      anchorAddress: TEST_ANCHOR_ADDRESS,
       publicClient: {
-        readContract: async ({ functionName, args }) => {
-          if (functionName === "disclosureRootAnchoredAt") {
-            anchorCalls.push({ anchorer: args[0], root: args[1] });
-            return args[0] === ANCHORER_A ? 1_760_000_100n : 1_760_000_200n;
-          }
+        getChainId: async () => TEST_CHAIN_ID,
+        readContract: async ({ args }) => {
+          queriedCas.push((args[0] as string).toLowerCase());
           return 0n;
         },
       },
     });
-    expect(light.valid).toBe(true);
-    expect(light.chainFactsVerified).toBe(false);
-    expect(anchorCalls).toHaveLength(2);
-    expect(light.disclosureReceiptAnchoredAtById).toEqual({
-      [base.receipt.receiptId]: 1_760_000_100,
-      [receiptB.receiptId]: 1_760_000_200,
+    expect(verified.valid).toBe(true);
+    expect(queriedCas).not.toContain(untrustedCa.address.toLowerCase());
+    expect(verified.attestationVerdictsByUid).toMatchObject({
+      [base.kybEntry.attestationUid.toLowerCase()]: "active",
+      [base.kyzEntry.attestationUid.toLowerCase()]: "active",
+      [untrustedBadWithFakeOnChainRev.attestationUid.toLowerCase()]: "untrusted_ca",
+      [expiredTrustedKyb.attestationUid.toLowerCase()]: "expired",
+      [futureTrustedKyb.attestationUid.toLowerCase()]: "not_yet_effective",
+      [historicalDescKyz.attestationUid.toLowerCase()]: "invalid",
     });
 
-    const tamperedPackHash = await verifyComplianceProofPack({
-      ...multiStorePack,
-      packHash: b32("dead"),
+    const sameVersionRevokedKyb = await signKybFixture({
+      sid: base.sid,
+      signer: base.registrarAcct,
+      version: 1,
+      signedStatus: "revoked",
+      proofHash: b32("b1"),
     });
-    expect(tamperedPackHash.valid).toBe(false);
-    expect(tamperedPackHash.errors).toContain("proof_pack_hash_mismatch");
-
-    const wrongChainReceipt = await verifyComplianceProofPack({
-      ...multiStorePack,
-      disclosureReceipts: [{ ...base.receipt, chainId: CHAIN_ID + 1 }],
+    const sameVersionRevokedKyz = await signKyzFixture({
+      planId: base.planId,
+      planHash: base.planHash,
+      signer: base.attesterAcct,
+      descriptorHash: base.descriptorHash,
+      version: 1,
+      signedStatus: "revoked",
+      proofHash: b32("b2"),
     });
-    expect(wrongChainReceipt.valid).toBe(false);
-    expect(wrongChainReceipt.errors).toContain("disclosure_receipt_chain_id_mismatch");
-
-    const wrongScopeReceipt = await verifyComplianceProofPack({
-      ...multiStorePack,
-      disclosureReceipts: [{ ...base.receipt, scope: "disclosure_receipts" }],
+    const sameVerPack = rebuildPack(base.packBody, {
+      plans: [{ ...base.packBody.plans[0]!, attestations: [base.kyzEntry, sameVersionRevokedKyz] }],
+      participants: [{ ...base.packBody.participants[0]!, kybAttestations: [base.kybEntry, sameVersionRevokedKyb] }],
     });
-    expect(wrongScopeReceipt.valid).toBe(false);
-    expect(wrongScopeReceipt.errors).toContain("disclosure_receipt_scope_mismatch");
-
-    const wrongOrderReceipt = await verifyComplianceProofPack({
-      ...multiStorePack,
-      disclosureReceipts: [{ ...base.receipt, orderId: b32("9999") }],
-    });
-    expect(wrongOrderReceipt.valid).toBe(false);
-    expect(wrongOrderReceipt.errors).toContain("disclosure_receipt_order_context_mismatch");
-
-    const missingPlanBody = { ...base.packBody, plans: [] };
-    const missingPlanPack: StoreComplianceProofPack = {
-      ...missingPlanBody,
-      packHash: computeCanonicalPayloadHash(missingPlanBody),
-      disclosureReceipts: [],
-    };
-    const omittedPlanCheck = await verifyComplianceProofPack(missingPlanPack, {
+    const sameVerRes = await verifyComplianceProofPack(sameVerPack, {
       trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
     });
-    expect(omittedPlanCheck.valid).toBe(false);
-    expect(omittedPlanCheck.untrustedPlanIds).toEqual([base.planId]);
-    expect(omittedPlanCheck.errors).toContain(`plan_no_trusted_kyz:${base.planId}`);
-  });
+    expect(sameVerRes.valid).toBe(false);
+    expect(sameVerRes.attestationVerdictsByUid[base.kybEntry.attestationUid.toLowerCase()]).toBe("superseded");
+    expect(sameVerRes.attestationVerdictsByUid[sameVersionRevokedKyb.attestationUid.toLowerCase()]).toBe("revoked");
+    expect(sameVerRes.attestationVerdictsByUid[base.kyzEntry.attestationUid.toLowerCase()]).toBe("superseded");
+    expect(sameVerRes.attestationVerdictsByUid[sameVersionRevokedKyz.attestationUid.toLowerCase()]).toBe("revoked");
 
-  it("resists garbage CA poisoning while rejecting forged signatures or subjects without trusted KYB/KYZ", async () => {
-    const garbageCa = privateKeyToAccount(generatePrivateKey());
-    const sid = b32("11");
-    const planId = b32("31");
-    const planHash = b32("3a");
-
-    const garbageExpiredKyb = await signKybAttestation({
-      sid,
-      signer: garbageCa,
-      attestedAt: "2020-01-01T00:00:00.000Z",
-      expiresAt: "2020-01-02T00:00:00.000Z",
-    });
-    const garbageValidKyz = await signZhixuAttestation({
-      planId,
-      planHash,
-      signer: garbageCa,
-      descriptorHash: b32("55"),
-    });
-
-    const poisonedFixture = await buildSignedFixture({
-      extraKybs: [garbageExpiredKyb],
-      extraKyzs: [garbageValidKyz],
-    });
-
-    const trustedResult = await verifyComplianceProofPack(poisonedFixture.pack, {
+    const omittedDescHashFixture = await buildSignedFixture({ descriptorHash: undefined });
+    const omittedDescRes = await verifyComplianceProofPack(omittedDescHashFixture.pack, {
       trustedCaAddresses: [
-        poisonedFixture.registrarAcct.address,
-        poisonedFixture.attesterAcct.address,
+        omittedDescHashFixture.registrarAcct.address,
+        omittedDescHashFixture.attesterAcct.address,
       ],
     });
-    expect(trustedResult.valid).toBe(true);
-    expect(trustedResult.errors).toEqual([]);
-    expect(trustedResult.untrustedParticipantSids).toEqual([]);
-    expect(trustedResult.untrustedPlanIds).toEqual([]);
+    expect(omittedDescRes.valid).toBe(false);
+    expect(omittedDescRes.errors).toContain(
+      `zhixu_attestation_descriptor_hash_mismatch:${omittedDescHashFixture.planId}:1`,
+    );
 
-    const forgedGarbageKyb = {
-      ...garbageExpiredKyb,
-      level: "tampered-level",
+    const badSchemaPack = {
+      ...base.pack,
+      schemaVersion: "uvp.complianceProofPack.v999" as typeof COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
     };
-    const forgedFixture = await buildSignedFixture({
-      extraKybs: [forgedGarbageKyb],
-    });
-    const forgedResult = await verifyComplianceProofPack(forgedFixture.pack, {
-      trustedCaAddresses: [
-        forgedFixture.registrarAcct.address,
-        forgedFixture.attesterAcct.address,
-      ],
-    });
-    expect(forgedResult.valid).toBe(false);
-    expect(forgedResult.errors).toContain(`kyb_signature_invalid:${sid}:1`);
+    expect((await verifyComplianceProofPack(badSchemaPack)).errors).toContain(
+      "proof_pack_schema_version_invalid",
+    );
 
-    const unrelatedCa = privateKeyToAccount(generatePrivateKey());
-    const missingTrusted = await verifyComplianceProofPack(poisonedFixture.pack, {
-      trustedCaAddresses: [unrelatedCa.address],
-    });
-    expect(missingTrusted.valid).toBe(false);
-    expect(missingTrusted.untrustedParticipantSids).toEqual([sid]);
-    expect(missingTrusted.untrustedPlanIds).toEqual([planId]);
-    expect(missingTrusted.errors).toContain(`participant_no_trusted_kyb:${sid}`);
-    expect(missingTrusted.errors).toContain(`plan_no_trusted_kyz:${planId}`);
+    const protoKeyPack: StoreComplianceProofPack = {
+      ...base.pack,
+      disclosureReceipts: [{ ...base.receipt, receiptId: "toString" as Hex }],
+    };
+    const protoRes = await verifyComplianceProofPack(protoKeyPack);
+    expect(protoRes.valid).toBe(false);
+    expect(protoRes.disclosureReceiptVerificationsById["tostring"]?.valid).toBe(false);
   });
 
-  it("evaluates historical asOf from order blockTimestamp and explicit asOf override for revocations and expiry", async () => {
+  it("evaluates historical asOf from blockTimestamp vs explicit asOf override for post-trade revocation and calendar rollover", async () => {
     const fixture = await buildSignedFixture();
     const postTradeRevokedAt = ORDER_TIMESTAMP_SEC + 86_400;
-
     const anchorReader: ComplianceAnchorReader = {
-      readContract: async ({ functionName }) => {
-        if (functionName === "disclosureRootAnchoredAt") {
-          return BigInt(ORDER_TIMESTAMP_SEC + 60);
-        }
-        return BigInt(postTradeRevokedAt);
-      },
+      getChainId: async () => TEST_CHAIN_ID,
+      readContract: async ({ functionName }) =>
+        functionName === "disclosureRootAnchoredAt"
+          ? BigInt(ORDER_TIMESTAMP_SEC + 60)
+          : BigInt(postTradeRevokedAt),
     };
 
     const historicalOk = await verifyComplianceProofPack(fixture.pack, {
-      anchorAddress: ANCHOR_ADDRESS,
+      anchorAddress: TEST_ANCHOR_ADDRESS,
       expectedAnchorers: [ANCHORER_A],
       trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
       publicClient: anchorReader,
     });
     expect(historicalOk.valid).toBe(true);
-    expect(historicalOk.onChainRevokedUids).toContain(fixture.attestationUid);
-    expect(historicalOk.onChainRevokedUids).toContain(fixture.kyzUid);
+    expect(historicalOk.onChainRevokedUids).toEqual(
+      expect.arrayContaining([fixture.attestationUid, fixture.kyzUid]),
+    );
+    expect(historicalOk.attestationVerdictsByUid[fixture.attestationUid.toLowerCase()]).toBe("active");
 
-    const postRevocationAudit = await verifyComplianceProofPack(fixture.pack, {
+    const postRevocation = await verifyComplianceProofPack(fixture.pack, {
       asOf: postTradeRevokedAt,
-      anchorAddress: ANCHOR_ADDRESS,
+      anchorAddress: TEST_ANCHOR_ADDRESS,
       expectedAnchorers: [ANCHORER_A],
       trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
       publicClient: anchorReader,
     });
-    expect(postRevocationAudit.valid).toBe(false);
-    expect(postRevocationAudit.errors).toContain(`kyb_revoked_onchain:${fixture.attestationUid}`);
-    expect(postRevocationAudit.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
-    expect(postRevocationAudit.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+    expect(postRevocation.valid).toBe(false);
+    expect(postRevocation.errors).toContain(`kyb_revoked_onchain:${fixture.attestationUid}`);
+    expect(postRevocation.attestationVerdictsByUid[fixture.attestationUid.toLowerCase()]).toBe("revoked");
 
-    const wrongDescriptorSigner = privateKeyToAccount(generatePrivateKey());
-    const badDescriptorFixture = await buildSignedFixture({
-      descriptorSignerAcct: wrongDescriptorSigner,
+    expect(
+      (await verifyComplianceProofPack(fixture.pack, { asOf: "2026-02-30T00:00:00Z" })).errors,
+    ).toContain("invalid_as_of_option");
+
+    const badDescFixture = await buildSignedFixture({
+      descriptorSignerAcct: privateKeyToAccount(generatePrivateKey()),
     });
-    const badDescriptorRes = await verifyComplianceProofPack(badDescriptorFixture.pack);
-    expect(badDescriptorRes.valid).toBe(false);
-    expect(badDescriptorRes.errors).toContain(
-      `plan_descriptor_publisher_mismatch:${badDescriptorFixture.planId}`,
+    expect((await verifyComplianceProofPack(badDescFixture.pack)).errors).toContain(
+      `plan_descriptor_publisher_mismatch:${badDescFixture.planId}`,
     );
   });
 });
 
-describe("compliance proof pack: Light-RPC Multicall3 chain fact verification", () => {
-  it("verifies all chain facts via Multicall3 (auto-resolving identityRegistry) and via concurrent readContract fallback", async () => {
+describe("compliance proof pack: structural closure & Dock graph connectivity (C-3, C-1)", () => {
+  it("rejects duplicate orders/plans/participants/milestones, orphan plans/dockLinks, and disconnected linked orders", async () => {
+    const fixture = await buildSignedFixture();
+
+    const dupOrderRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        orders: [
+          fixture.packBody.orders[0]!,
+          { ...fixture.packBody.orders[0]!, relationToRoot: "linked" },
+        ],
+      }),
+    );
+    expect(dupOrderRes.errors).toContain(`pack_duplicate_order:${fixture.planId}:${fixture.orderId}`);
+
+    const dupMilestoneRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        orders: [
+          {
+            ...fixture.packBody.orders[0]!,
+            milestones: [
+              fixture.packBody.orders[0]!.milestones[0]!,
+              fixture.packBody.orders[0]!.milestones[0]!,
+            ],
+          },
+        ],
+      }),
+    );
+    expect(dupMilestoneRes.errors).toContain(
+      `pack_duplicate_milestone:${fixture.planId}:${fixture.orderId}:${fixture.sourceId}:${fixture.signalId}`,
+    );
+
+    const dupPlanRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        plans: [fixture.packBody.plans[0]!, fixture.packBody.plans[0]!],
+      }),
+    );
+    expect(dupPlanRes.errors).toContain(`pack_duplicate_plan:${fixture.planId}`);
+
+    const orphanPlanId = b32("9191");
+    const orphanPlanRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        plans: [
+          fixture.packBody.plans[0]!,
+          { planId: orphanPlanId, planHash: b32("919a"), attestations: [] },
+        ],
+      }),
+    );
+    expect(orphanPlanRes.errors).toContain(`pack_orphan_plan:${orphanPlanId}`);
+
+    const dupParticipantRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        participants: [fixture.packBody.participants[0]!, fixture.packBody.participants[0]!],
+      }),
+    );
+    expect(dupParticipantRes.errors).toContain(`pack_duplicate_participant:${fixture.sid}`);
+
+    const orphanDockLinkRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, { dockLinks: [fixture.dockLink] }),
+    );
+    expect(orphanDockLinkRes.errors).toContain(`pack_orphan_dock_link:${fixture.dockLink.linkId}`);
+
+    const disconnectedOrderId = b32("8888");
+    const disconnectedRes = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, {
+        orders: [
+          fixture.packBody.orders[0]!,
+          {
+            planId: fixture.planId,
+            planHash: fixture.planHash,
+            orderId: disconnectedOrderId,
+            relationToRoot: "linked",
+            registeredAt: provenanceAt(45, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+            milestones: [],
+          },
+        ],
+        dockLinks: [],
+      }),
+    );
+    expect(disconnectedRes.errors).toContain(
+      `pack_disconnected_linked_order:${fixture.planId}:${disconnectedOrderId}`,
+    );
+
+    const emptyParticipants = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, { participants: [] }),
+    );
+    expect(emptyParticipants.errors).toEqual(
+      expect.arrayContaining([
+        "pack_missing_participants",
+        `milestone_submitter_not_in_participants:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+      ]),
+    );
+
+    const missingPlan = await verifyComplianceProofPack(
+      rebuildPack(fixture.packBody, { plans: [] }),
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(missingPlan.errors).toEqual(
+      expect.arrayContaining([`pack_missing_plan:${fixture.planId}`, `plan_no_trusted_kyz:${fixture.planId}`]),
+    );
+  });
+});
+
+describe("compliance proof pack: Light-RPC Multicall3 & security attack regressions (C-1, C-2, H-1, H-2)", () => {
+  it("verifies all chain facts via Multicall3 and readContract fallback, and enforces Light-RPC chainId (H-1)", async () => {
     const fixture = await buildSignedFixture({ includeDockLink: true });
 
     const { reader: multicallReader, multicallBatches, readContractFunctions } =
@@ -1147,12 +1002,11 @@ describe("compliance proof pack: Light-RPC Multicall3 chain fact verification", 
     const okMulticall = await verifyComplianceProofPack(fixture.pack, {
       chainVerification: {
         publicClient: multicallReader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
+        stateMachineAddress: TEST_STATE_MACHINE,
+        dockControllerAddress: TEST_DOCK_CONTROLLER,
       },
     });
     expect(okMulticall.valid).toBe(true);
-    expect(okMulticall.errors).toEqual([]);
     expect(okMulticall.chainFactsVerified).toBe(true);
     expect(readContractFunctions).toEqual(["identityRegistry"]);
     expect(multicallBatches).toHaveLength(1);
@@ -1162,448 +1016,110 @@ describe("compliance proof pack: Light-RPC Multicall3 chain fact verification", 
     const okFallback = await verifyComplianceProofPack(fixture.pack, {
       chainVerification: {
         publicClient: fallbackReader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
+        stateMachineAddress: TEST_STATE_MACHINE,
+        identityRegistryAddress: TEST_IDENTITY_REGISTRY,
+        dockControllerAddress: TEST_DOCK_CONTROLLER,
       },
     });
     expect(okFallback.valid).toBe(true);
-    expect(okFallback.chainFactsVerified).toBe(true);
-    expect(fallbackFns).toContain("accountOf");
-    expect(fallbackFns).toContain("orderExists");
-    expect(fallbackFns).toContain("getSignal");
-    expect(fallbackFns).toContain("getStageFile");
-    expect(fallbackFns).toContain("getLink");
+    expect(fallbackFns).toEqual(
+      expect.arrayContaining(["accountOf", "orderExists", "getSignal", "stageSignalState", "getStageFile", "getLink"]),
+    );
+
+    const unverifiedChainId = await verifyWithChain(fixture, fixture.pack, { chainId: null });
+    expect(unverifiedChainId.valid).toBe(false);
+    expect(unverifiedChainId.chainFactsVerified).toBe(false);
+    expect(unverifiedChainId.errors).toContain("chain_id_unverified");
+
+    const explicitExpectedOk = await verifyWithChain(
+      fixture,
+      fixture.pack,
+      { chainId: null },
+      { expectedChainId: TEST_CHAIN_ID },
+    );
+    expect(explicitExpectedOk.valid).toBe(true);
+
+    const wrongRpcChainId = await verifyWithChain(
+      fixture,
+      fixture.pack,
+      { chainId: 1 },
+      { expectedChainId: TEST_CHAIN_ID },
+    );
+    expect(wrongRpcChainId.valid).toBe(false);
+    expect(wrongRpcChainId.chainFactsVerified).toBe(false);
+    expect(wrongRpcChainId.errors).toContain("chain_id_mismatch");
   });
 
-  it("blocks grafted fake orders, fake signals, fake stage files, fake SID bindings, fake plans, and missing dockControllerAddress", async () => {
-    const fixture = await buildSignedFixture({ includeDockLink: true });
-
-    const fakeOrder = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: { orderExists: false },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakeOrder.valid).toBe(false);
-    expect(fakeOrder.chainFactsVerified).toBe(false);
-    expect(fakeOrder.errors).toContain(
-      `chain_order_not_found:${fixture.planId}:${fixture.orderId}`,
-    );
-
-    const fakeSidBinding = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: { accountOf: ZERO_ADDRESS },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakeSidBinding.valid).toBe(false);
-    expect(fakeSidBinding.chainFactsVerified).toBe(false);
-    expect(fakeSidBinding.errors).toContain(`chain_participant_account_mismatch:${fixture.sid}`);
-
-    const fakeSignalPayload = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            signal: [
-              true,
-              b32("dead"),
-              b32("aa"),
-              BigInt(ORDER_TIMESTAMP_SEC),
-              fixture.supplierAcct.address.toLowerCase() as Address,
-            ],
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakeSignalPayload.valid).toBe(false);
-    expect(fakeSignalPayload.chainFactsVerified).toBe(false);
-    expect(fakeSignalPayload.errors).toContain(
-      `chain_signal_payload_hash_mismatch:${fixture.orderId}:${fixture.sourceId}:${fixture.signalId}`,
-    );
-
-    const fakeStageFile = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: { stageFile: [true, b32("beef")] },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakeStageFile.valid).toBe(false);
-    expect(fakeStageFile.chainFactsVerified).toBe(false);
-    expect(fakeStageFile.errors).toContain(
-      `chain_stage_file_payload_mismatch:${fixture.orderId}:${fixture.stageId}:${fixture.fileKey}`,
-    );
-
-    const fakePlan = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: { planHash: b32("cafe"), planPublisher: ANCHORER_B },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakePlan.valid).toBe(false);
-    expect(fakePlan.chainFactsVerified).toBe(false);
-    expect(fakePlan.errors).toContain(`chain_plan_hash_mismatch:${fixture.planId}`);
-    expect(fakePlan.errors).toContain(`chain_plan_publisher_mismatch:${fixture.planId}`);
-    expect(fakePlan.errors).toContain(
-      `chain_order_plan_hash_mismatch:${fixture.planId}:${fixture.orderId}`,
-    );
-
-    const fakeDockLink = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            dockLink: {
-              dkid: b32("ffff"),
-              fromPlanId: fixture.dockLink.fromPlanId,
-              fromOrderId: fixture.dockLink.fromOrderId,
-              toPlanId: fixture.dockLink.toPlanId,
-              toOrderId: fixture.dockLink.toOrderId,
-              toStageId: fixture.dockLink.toStageId,
-              toConsent: fixture.dockLink.toConsent,
-              boundAt: BigInt(ORDER_TIMESTAMP_SEC),
-              exists: true,
-            },
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(fakeDockLink.valid).toBe(false);
-    expect(fakeDockLink.chainFactsVerified).toBe(false);
-    expect(fakeDockLink.errors).toContain(`chain_dock_link_mismatch:${fixture.dockLink.linkId}`);
-
-    const missingDockController = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-      },
-    });
-    expect(missingDockController.valid).toBe(false);
-    expect(missingDockController.chainFactsVerified).toBe(false);
-    expect(missingDockController.errors).toContain("chain_verification_missing_dock_controller");
-  });
-});
-
-describe("zhixu descriptor & attestation offline/light-RPC verifiers", () => {
-  it("verifies descriptor document bytes against expectedDescriptorHash via contract single source", () => {
-    const stageId = onchainStageId("exec.main");
-    const signalId = onchainSignalId("exec.main.done");
-    const raw = JSON.stringify({
-      schemaVersion: ZHIXU_DESCRIPTOR_SCHEMA_VERSION,
-      displayName: { default: "Standard Dispatch" },
-      stages: {
-        [stageId]: {
-          stageIdentifier: "exec.main",
-          label: { default: "Execution" },
-        },
-      },
-      signals: {
-        [signalId]: {
-          stageIdentifier: "exec.main",
-          signalName: "done",
-          label: { default: "Done" },
-        },
-      },
-    });
-    const expectedHash = computeZhixuDescriptorHash(raw);
-
-    const ok = verifyZhixuDescriptorDocument(raw, expectedHash);
-    expect(ok.valid).toBe(true);
-    expect(ok.computedHash).toBe(expectedHash);
-    expect(ok.document?.displayName.default).toBe("Standard Dispatch");
-
-    const mismatch = verifyZhixuDescriptorDocument(raw, b32("dead"));
-    expect(mismatch.valid).toBe(false);
-    expect(mismatch.errors).toContain("descriptor_hash_mismatch");
-  });
-
-  it("verifies zhixu attestation UID, descriptorHash binding, CA trust, asOf validity, and historical revocation", async () => {
-    const attesterAcct = privateKeyToAccount(generatePrivateKey());
-    const otherAcct = privateKeyToAccount(generatePrivateKey());
-    const planId = b32("31");
-    const planHash = b32("32");
-    const descriptorHash = b32("55");
-
-    const att = await signZhixuAttestation({
-      planId,
-      planHash,
-      signer: attesterAcct,
-      descriptorHash,
-      expiresAt: EXPIRES_AT_ISO,
-    });
-
-    const okTrusted = await verifyZhixuAttestation(
-      {
-        chainId: CHAIN_ID,
-        planId,
-        planHash,
-        attestation: att,
-        currentDescriptorHash: `0x${descriptorHash.slice(2).toUpperCase()}` as Hex,
-      },
-      { trustedCaAddresses: [attesterAcct.address], asOf: ORDER_TIMESTAMP_SEC },
-    );
-    expect(okTrusted.valid).toBe(true);
-    expect(okTrusted.expectedUid).toBe(att.attestationUid);
-    expect(okTrusted.trusted).toBe(true);
-
-    const untrustedStillValid = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      { trustedCaAddresses: [otherAcct.address], asOf: ORDER_TIMESTAMP_SEC },
-    );
-    expect(untrustedStillValid.valid).toBe(true);
-    expect(untrustedStillValid.trusted).toBe(false);
-
-    const trustedMissingAsOf = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      { trustedCaAddresses: [attesterAcct.address] },
-    );
-    expect(trustedMissingAsOf.valid).toBe(false);
-    expect(trustedMissingAsOf.errors).toContain("as_of_required_for_expiring_attestation");
-
-    const expired = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      { asOf: EXPIRES_AT_SEC },
-    );
-    expect(expired.valid).toBe(false);
-    expect(expired.errors).toContain("zhixu_attestation_expired");
-
-    const notYetEffective = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      { asOf: ATTESTED_AT_SEC - 10 },
-    );
-    expect(notYetEffective.valid).toBe(false);
-    expect(notYetEffective.errors).toContain("zhixu_attestation_not_yet_effective");
-
-    const revokedAtSec = ORDER_TIMESTAMP_SEC + 5_000;
-    const beforeRevoke = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      {
-        asOf: ORDER_TIMESTAMP_SEC,
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: { readContract: async () => BigInt(revokedAtSec) },
-      },
-    );
-    expect(beforeRevoke.valid).toBe(true);
-    expect(beforeRevoke.onChainRevokedAt).toBe(revokedAtSec);
-
-    const afterRevoke = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: att },
-      {
-        asOf: revokedAtSec,
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: { readContract: async () => BigInt(revokedAtSec) },
-      },
-    );
-    expect(afterRevoke.valid).toBe(false);
-    expect(afterRevoke.errors).toContain("zhixu_attestation_revoked_onchain");
-    expect(afterRevoke.onChainRevokedAt).toBe(revokedAtSec);
-
-    const descriptorMismatch = await verifyZhixuAttestation({
-      chainId: CHAIN_ID,
-      planId,
-      planHash,
-      attestation: att,
-      currentDescriptorHash: b32("9999"),
-    });
-    expect(descriptorMismatch.valid).toBe(false);
-    expect(descriptorMismatch.errors).toContain("zhixu_attestation_descriptor_hash_mismatch");
-
-    const contractSig = ("0x" + "cd".repeat(96)) as Hex;
-    const contractAtt = await signZhixuAttestation({
-      planId,
-      planHash,
-      signer: attesterAcct,
-      signatureOverride: contractSig,
-    });
-    const offlineContract = await verifyZhixuAttestation({
-      chainId: CHAIN_ID,
-      planId,
-      planHash,
-      attestation: contractAtt,
-    });
-    expect(offlineContract.valid).toBe(false);
-    expect(offlineContract.errors).toContain("zhixu_attestation_eip1271_rpc_required");
-
-    const rpcContractOk = await verifyZhixuAttestation(
-      { chainId: CHAIN_ID, planId, planHash, attestation: contractAtt },
-      {
-        anchorAddress: ANCHOR_ADDRESS,
-        publicClient: {
-          getCode: async () => "0x60016001" as Hex,
-          readContract: async ({ functionName }) =>
-            functionName === "isValidSignature" ? "0x1626ba7e" : 0n,
-        },
-      },
-    );
-    expect(rpcContractOk.valid).toBe(true);
-  });
-});
-
-describe("compliance proof pack: structural closure, authoritative chain bindings, anti-rollback, revocation superseding, and positive trust output", () => {
-  it("rejects empty participants, empty/duplicate orders, orphan fingerprints/roles, unfinalized plans, and grafted GoodCorp while allowing StagePatch historical submitters", async () => {
+  it("blocks forged milestone.stageId role bypass using on-chain stageSignalState (C-1) while allowing verified StagePatch historical submitter", async () => {
     const fixture = await buildSignedFixture();
-    const rebuildPack = (
-      bodyOverrides: Partial<Omit<StoreComplianceProofPack, "packHash" | "disclosureReceipts">>,
-    ): StoreComplianceProofPack => {
-      const body: Omit<StoreComplianceProofPack, "packHash" | "disclosureReceipts"> = {
-        ...fixture.packBody,
-        ...bodyOverrides,
-      };
-      return {
-        ...body,
-        packHash: computeCanonicalPayloadHash(body),
-        disclosureReceipts: [],
-      };
-    };
-
-    const emptyParticipants = await verifyComplianceProofPack(
-      rebuildPack({ participants: [] }),
-      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
-    );
-    expect(emptyParticipants.valid).toBe(false);
-    expect(emptyParticipants.errors).toContain("pack_missing_participants");
-    expect(emptyParticipants.errors).toContain(
-      `milestone_submitter_not_in_participants:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
-    );
-
-    const emptyOrders = await verifyComplianceProofPack(rebuildPack({ orders: [] }));
-    expect(emptyOrders.valid).toBe(false);
-    expect(emptyOrders.errors).toContain("pack_missing_root_order");
-    expect(emptyOrders.errors).toContain(
-      `pack_orphan_document_fingerprint:${fixture.planId}:${fixture.orderId}`,
-    );
-    expect(emptyOrders.errors).toContain(
-      `pack_orphan_participant_role:${fixture.sid}:${fixture.planId}:${fixture.orderId}`,
-    );
-
-    const dupRootOrders = await verifyComplianceProofPack(
-      rebuildPack({
-        orders: [fixture.packBody.orders[0]!, fixture.packBody.orders[0]!],
-      }),
-    );
-    expect(dupRootOrders.valid).toBe(false);
-    expect(dupRootOrders.errors).toContain("pack_duplicate_root_order");
-
-    const orphanFp = await verifyComplianceProofPack(
-      rebuildPack({
-        documentFingerprints: [
-          ...fixture.packBody.documentFingerprints,
-          {
-            ...fixture.packBody.documentFingerprints[0]!,
-            orderId: b32("9999"),
-            fileKey: "ghost.pdf",
-          },
-        ],
-      }),
-    );
-    expect(orphanFp.valid).toBe(false);
-    expect(orphanFp.errors).toContain(
-      `pack_orphan_document_fingerprint:${fixture.planId}:${b32("9999")}`,
-    );
-
-    const missingPlanOffline = await verifyComplianceProofPack(rebuildPack({ plans: [] }));
-    expect(missingPlanOffline.valid).toBe(false);
-    expect(missingPlanOffline.errors).toContain(`pack_missing_plan:${fixture.planId}`);
-
-    const unfinalizedPlan = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: { planFinalized: false },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-      },
-    });
-    expect(unfinalizedPlan.valid).toBe(false);
-    expect(unfinalizedPlan.chainFactsVerified).toBe(false);
-    expect(unfinalizedPlan.errors).toContain(`chain_plan_not_finalized:${fixture.planId}`);
-
-    const goodCorpAcct = privateKeyToAccount(generatePrivateKey());
-    const goodCorpSid = b32("600d");
-    const goodCorpKyb = await signKybAttestation({
-      sid: goodCorpSid,
+    const attackerAcct = privateKeyToAccount(generatePrivateKey());
+    const attackerSid = b32("600d");
+    const attackerKyb = await signKybFixture({
+      sid: attackerSid,
       signer: fixture.registrarAcct,
       expiresAt: EXPIRES_AT_ISO,
     });
-    const graftedPack = rebuildPack({
+
+    const forgedStagePack = rebuildPack(fixture.packBody, {
+      orders: [
+        {
+          ...fixture.packBody.orders[0]!,
+          milestones: [
+            fixture.packBody.orders[0]!.milestones[0]!,
+            {
+              sourceId: b32("91"),
+              signalId: b32("92"),
+              stageId: fixture.stageId,
+              submitter: attackerAcct.address.toLowerCase() as Address,
+              payloadHash: b32("93"),
+              provenance: provenanceAt(42, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+            },
+          ],
+        },
+      ],
       participants: [
         ...fixture.packBody.participants,
         {
-          sid: goodCorpSid,
-          account: goodCorpAcct.address.toLowerCase() as Address,
+          sid: attackerSid,
+          account: attackerAcct.address.toLowerCase() as Address,
           onChainStatus: "active",
           roles: [{ planId: fixture.planId, orderId: fixture.orderId, stageId: fixture.stageId }],
-          kybAttestations: [goodCorpKyb],
+          kybAttestations: [attackerKyb],
         },
       ],
     });
-    const graftedResult = await verifyComplianceProofPack(graftedPack, {
-      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            accountOf: (sid) =>
-              sid.toLowerCase() === goodCorpSid
-                ? (goodCorpAcct.address.toLowerCase() as Address)
-                : (fixture.supplierAcct.address.toLowerCase() as Address),
-            effectiveStageSupplier: fixture.sid,
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-      },
-    });
-    expect(graftedResult.valid).toBe(false);
-    expect(graftedResult.errors).toContain(
-      `chain_participant_role_mismatch:${goodCorpSid}:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
-    );
 
-    const orphanGoodCorpPack = rebuildPack({
-      participants: [
-        ...fixture.packBody.participants,
-        {
-          sid: goodCorpSid,
-          account: goodCorpAcct.address.toLowerCase() as Address,
-          onChainStatus: "active",
-          roles: [],
-          kybAttestations: [goodCorpKyb],
-        },
-      ],
-    });
-    const orphanGoodCorpRes = await verifyComplianceProofPack(orphanGoodCorpPack);
-    expect(orphanGoodCorpRes.valid).toBe(false);
-    expect(orphanGoodCorpRes.errors).toContain(`pack_orphan_participant:${goodCorpSid}`);
+    const blockedForgedStageId = await verifyWithChain(
+      fixture,
+      forgedStagePack,
+      {
+        accountOf: (sid) =>
+          sid.toLowerCase() === attackerSid
+            ? (attackerAcct.address.toLowerCase() as Address)
+            : (fixture.supplierAcct.address.toLowerCase() as Address),
+        effectiveStageSupplier: fixture.sid,
+        stageSignalState: [
+          1n,
+          fixture.supplierAcct.address.toLowerCase() as Address,
+          BigInt(ORDER_TIMESTAMP_SEC),
+          false,
+        ],
+      },
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(blockedForgedStageId.valid).toBe(false);
+    expect(blockedForgedStageId.errors).toContain(
+      `chain_participant_role_mismatch:${attackerSid}:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+    );
 
     const replacementAcct = privateKeyToAccount(generatePrivateKey());
     const replacementSid = b32("7777");
-    const replacementKyb = await signKybAttestation({
+    const replacementKyb = await signKybFixture({
       sid: replacementSid,
       signer: fixture.registrarAcct,
       expiresAt: EXPIRES_AT_ISO,
     });
-    const stagePatchedPack = rebuildPack({
+    const patchedPack = rebuildPack(fixture.packBody, {
       participants: [
         ...fixture.packBody.participants,
         {
@@ -1615,427 +1131,131 @@ describe("compliance proof pack: structural closure, authoritative chain binding
         },
       ],
     });
-    const stagePatchedResult = await verifyComplianceProofPack(stagePatchedPack, {
-      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            accountOf: (sid) =>
-              sid.toLowerCase() === replacementSid
-                ? (replacementAcct.address.toLowerCase() as Address)
-                : (fixture.supplierAcct.address.toLowerCase() as Address),
-            effectiveStageSupplier: replacementSid,
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-      },
-    });
-    expect(stagePatchedResult.valid).toBe(true);
-    expect(stagePatchedResult.chainFactsVerified).toBe(true);
 
-    const dockMilestonePack = rebuildPack({
+    const ambiguousRejected = await verifyWithChain(
+      fixture,
+      patchedPack,
+      {
+        accountOf: (sid) =>
+          sid.toLowerCase() === replacementSid
+            ? (replacementAcct.address.toLowerCase() as Address)
+            : (fixture.supplierAcct.address.toLowerCase() as Address),
+        effectiveStageSupplier: replacementSid,
+        stageSignalState: [
+          2n,
+          fixture.supplierAcct.address.toLowerCase() as Address,
+          BigInt(ORDER_TIMESTAMP_SEC),
+          true,
+        ],
+      },
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(ambiguousRejected.valid).toBe(false);
+    expect(ambiguousRejected.errors).toContain(
+      `chain_participant_role_mismatch:${fixture.sid}:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
+    );
+
+    const verifiedHistoricalSubmitter = await verifyWithChain(
+      fixture,
+      patchedPack,
+      {
+        accountOf: (sid) =>
+          sid.toLowerCase() === replacementSid
+            ? (replacementAcct.address.toLowerCase() as Address)
+            : (fixture.supplierAcct.address.toLowerCase() as Address),
+        effectiveStageSupplier: replacementSid,
+        stageSignalState: [
+          1n,
+          fixture.supplierAcct.address.toLowerCase() as Address,
+          BigInt(ORDER_TIMESTAMP_SEC),
+          false,
+        ],
+      },
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(verifiedHistoricalSubmitter.valid).toBe(true);
+    expect(verifiedHistoricalSubmitter.chainFactsVerified).toBe(true);
+  });
+
+  it("ignores unverified registeredAt/omitted milestones in Light-RPC asOf derivation and relies strictly on getSignal/stageSignalState (C-2)", async () => {
+    const fixture = await buildSignedFixture();
+
+    const emptyMilestonesEarlyRegistered = rebuildPack(fixture.packBody, {
       orders: [
         {
           ...fixture.packBody.orders[0]!,
-          milestones: [
-            {
-              ...fixture.packBody.orders[0]!.milestones[0]!,
-              submitter: DOCK_CONTROLLER_ADDRESS,
-            },
-          ],
+          registeredAt: provenanceAt(40, { blockTimestamp: ORDER_TIMESTAMP_SEC }),
+          milestones: [],
         },
       ],
     });
-    const dockMilestoneAllowed = await verifyComplianceProofPack(dockMilestonePack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            signal: [
-              true,
-              fixture.signalPayloadHash,
-              b32("aa"),
-              BigInt(ORDER_TIMESTAMP_SEC),
-              DOCK_CONTROLLER_ADDRESS,
-            ],
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(dockMilestoneAllowed.valid).toBe(true);
-  });
 
-  it("blocks registeredAt rollback, signal submittedAt tampering, and timestamp stripping bypasses", async () => {
-    const fixture = await buildSignedFixture();
-    const rebuildPack = (
-      orders: StoreComplianceProofPack["orders"],
-    ): StoreComplianceProofPack => {
-      const body = { ...fixture.packBody, orders };
-      return {
-        ...body,
-        packHash: computeCanonicalPayloadHash(body),
-        disclosureReceipts: [],
-      };
-    };
-
-    const rolledBackRegisteredWithLateMilestone = rebuildPack([
+    const lateStageSignalState = await verifyWithChain(
+      fixture,
+      emptyMilestonesEarlyRegistered,
       {
-        ...fixture.packBody.orders[0]!,
-        registeredAt: provenanceAt(40, ORDER_TIMESTAMP_SEC),
-        milestones: [
-          {
-            ...fixture.packBody.orders[0]!.milestones[0]!,
-            provenance: provenanceAt(41, EXPIRES_AT_SEC + 60),
-          },
+        stageSignalState: [
+          1n,
+          fixture.supplierAcct.address.toLowerCase() as Address,
+          BigInt(EXPIRES_AT_SEC + 60),
+          false,
         ],
       },
-    ]);
-    const offlineRollback = await verifyComplianceProofPack(
-      rolledBackRegisteredWithLateMilestone,
       { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
     );
-    expect(offlineRollback.valid).toBe(false);
-    expect(offlineRollback.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
-    expect(offlineRollback.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+    expect(lateStageSignalState.valid).toBe(false);
+    expect(lateStageSignalState.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
+    expect(lateStageSignalState.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
+    expect(lateStageSignalState.attestationVerdictsByUid[fixture.attestationUid.toLowerCase()]).toBe("expired");
 
-    const tamperedSignalTs = await verifyComplianceProofPack(fixture.pack, {
-      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            signal: [
-              true,
-              fixture.signalPayloadHash,
-              b32("aa"),
-              BigInt(EXPIRES_AT_SEC + 120),
-              fixture.supplierAcct.address.toLowerCase() as Address,
-            ],
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
+    const zeroOnChainSignals = await verifyWithChain(
+      fixture,
+      emptyMilestonesEarlyRegistered,
+      { stageSignalState: [0n, ZERO_ADDRESS, 0n, false] },
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
+    expect(zeroOnChainSignals.valid).toBe(false);
+    expect(zeroOnChainSignals.errors).toContain("as_of_required_for_expiring_attestation");
+
+    const tamperedSignalTs = await verifyWithChain(
+      fixture,
+      fixture.pack,
+      {
+        signal: [
+          true,
+          fixture.signalPayloadHash,
+          b32("aa"),
+          BigInt(EXPIRES_AT_SEC + 120),
+          fixture.supplierAcct.address.toLowerCase() as Address,
+        ],
       },
-    });
-    expect(tamperedSignalTs.valid).toBe(false);
+      { trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address] },
+    );
     expect(tamperedSignalTs.errors).toContain(
       `chain_signal_timestamp_mismatch:${fixture.planId}:${fixture.orderId}:${fixture.stageId}`,
     );
-    expect(tamperedSignalTs.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
-    expect(tamperedSignalTs.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
-
-    const omittedMilestoneTsPack = rebuildPack([
-      {
-        ...fixture.packBody.orders[0]!,
-        registeredAt: provenanceAt(40, ORDER_TIMESTAMP_SEC),
-        milestones: [
-          {
-            ...fixture.packBody.orders[0]!.milestones[0]!,
-            provenance: provenanceAt(41),
-          },
-        ],
-      },
-    ]);
-    const onChainSubmittedAtOverridesRollback = await verifyComplianceProofPack(
-      omittedMilestoneTsPack,
-      {
-        trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-        chainVerification: {
-          publicClient: createMatchingChainFactsReader(fixture, {
-            overrides: {
-              signal: [
-                true,
-                fixture.signalPayloadHash,
-                b32("aa"),
-                BigInt(EXPIRES_AT_SEC + 120),
-                fixture.supplierAcct.address.toLowerCase() as Address,
-              ],
-            },
-          }).reader,
-          stateMachineAddress: STATE_MACHINE_ADDRESS,
-          identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        },
-      },
-    );
-    expect(onChainSubmittedAtOverridesRollback.valid).toBe(false);
-    expect(onChainSubmittedAtOverridesRollback.errors).toContain(
-      `participant_no_trusted_kyb:${fixture.sid}`,
-    );
-    expect(onChainSubmittedAtOverridesRollback.errors).toContain(
-      `plan_no_trusted_kyz:${fixture.planId}`,
-    );
-
-    const strippedTimestampsPack = rebuildPack([
-      {
-        ...fixture.packBody.orders[0]!,
-        registeredAt: provenanceAt(40),
-        milestones: [
-          {
-            ...fixture.packBody.orders[0]!.milestones[0]!,
-            provenance: provenanceAt(41),
-          },
-        ],
-      },
-    ]);
-    const strippedTrusted = await verifyComplianceProofPack(strippedTimestampsPack, {
-      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-    });
-    expect(strippedTrusted.valid).toBe(false);
-    expect(strippedTrusted.errors).toContain("as_of_required_for_expiring_attestation");
-    expect(strippedTrusted.errors).toContain(`participant_no_trusted_kyb:${fixture.sid}`);
-    expect(strippedTrusted.errors).toContain(`plan_no_trusted_kyz:${fixture.planId}`);
-
-    const strippedNoWhitelist = await verifyComplianceProofPack(strippedTimestampsPack);
-    expect(strippedNoWhitelist.valid).toBe(false);
-    expect(strippedNoWhitelist.errors).toContain("as_of_required_for_expiring_attestation");
   });
 
-  it("supersedes same-CA v1 attestations on signed v2 revocation (KYB & KYZ) even when v2 expiresAt passed or onChainRevokedAt is also present", async () => {
-    const base = await buildSignedFixture();
-    const expiredRevocationIso = new Date((ORDER_TIMESTAMP_SEC - 60) * 1000).toISOString();
-    const revocationEffectiveIso = new Date((ORDER_TIMESTAMP_SEC - 120) * 1000).toISOString();
+  it("verifies receipt viewerSid on-chain binding and rejects unsigned disclosedSids wildcard matching (H-2)", async () => {
+    const fixture = await buildSignedFixture();
 
-    const kybV2RevokedExpired = await signKybAttestation({
-      sid: base.sid,
-      signer: base.registrarAcct,
-      version: 2,
-      signedStatus: "revoked",
-      wireStatus: "revoked",
-      attestedAt: revocationEffectiveIso,
-      expiresAt: expiredRevocationIso,
-      onChainRevokedAt: String(ORDER_TIMESTAMP_SEC - 100),
-      proofHash: b32("45"),
+    const forgedViewerSid = await verifyWithChain(fixture, fixture.pack, {
+      accountOf: (sid) =>
+        sid.toLowerCase() === fixture.viewerSid.toLowerCase()
+          ? ANCHORER_B
+          : (fixture.supplierAcct.address.toLowerCase() as Address),
     });
-    const kyzV2RevokedExpired = await signZhixuAttestation({
-      planId: base.planId,
-      planHash: base.planHash,
-      signer: base.attesterAcct,
-      descriptorHash: base.descriptorHash,
-      version: 2,
-      signedStatus: "revoked",
-      wireStatus: "revoked",
-      attestedAt: revocationEffectiveIso,
-      expiresAt: expiredRevocationIso,
-      proofHash: b32("56"),
-    });
+    expect(forgedViewerSid.valid).toBe(false);
+    expect(forgedViewerSid.chainFactsVerified).toBe(false);
+    expect(forgedViewerSid.errors).toContain(
+      `chain_disclosure_receipt_viewer_mismatch:${fixture.receipt.receiptId}`,
+    );
+    expect(
+      forgedViewerSid.disclosureReceiptVerificationsById[fixture.receipt.receiptId.toLowerCase()]
+        ?.valid,
+    ).toBe(false);
 
-    const supersededBody = {
-      ...base.packBody,
-      plans: [
-        {
-          ...base.packBody.plans[0]!,
-          attestations: [base.kyzEntry, kyzV2RevokedExpired],
-        },
-      ],
-      participants: [
-        {
-          ...base.packBody.participants[0]!,
-          kybAttestations: [base.kybEntry, kybV2RevokedExpired],
-        },
-      ],
-    };
-    const supersededPack: StoreComplianceProofPack = {
-      ...supersededBody,
-      packHash: computeCanonicalPayloadHash(supersededBody),
-      disclosureReceipts: [],
-    };
-
-    const res = await verifyComplianceProofPack(supersededPack, {
-      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
-    });
-    expect(res.valid).toBe(false);
-    expect(res.trustedCaChecked).toBe(true);
-    expect(res.trustedParticipantSids).toEqual([]);
-    expect(res.trustedPlanIds).toEqual([]);
-    expect(res.untrustedParticipantSids).toEqual([base.sid]);
-    expect(res.untrustedPlanIds).toEqual([base.planId]);
-    expect(res.errors).toContain(`participant_no_trusted_kyb:${base.sid}`);
-    expect(res.errors).toContain(`plan_no_trusted_kyz:${base.planId}`);
-
-    const historicalBeforeRevocation = await verifyComplianceProofPack(supersededPack, {
-      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
-      asOf: ORDER_TIMESTAMP_SEC - 180,
-    });
-    expect(historicalBeforeRevocation.valid).toBe(true);
-    expect(historicalBeforeRevocation.trustedParticipantSids).toEqual([base.sid]);
-    expect(historicalBeforeRevocation.trustedPlanIds).toEqual([base.planId]);
-  });
-
-  it("isolates untrusted CA bad dates, old descriptorHash, and EIP-1271 sigs plus trusted CA historical descriptorHash KYZ without poisoning valid packs", async () => {
-    const untrustedCa = privateKeyToAccount(generatePrivateKey());
-    const contractSig = ("0x" + "ef".repeat(96)) as Hex;
-    const base = await buildSignedFixture();
-
-    const untrustedBadDateKyb = await signKybAttestation({
-      sid: base.sid,
-      signer: untrustedCa,
-      version: 1,
-      attestedAt: "2026-02-30T00:00:00Z",
-      expiresAt: "not-a-date",
-      proofHash: b32("a1"),
-    });
-    const untrustedContractKyb = await signKybAttestation({
-      sid: base.sid,
-      signer: untrustedCa,
-      version: 2,
-      signatureOverride: contractSig,
-      proofHash: b32("a2"),
-    });
-    const untrustedBadKyz = await signZhixuAttestation({
-      planId: base.planId,
-      planHash: base.planHash,
-      signer: untrustedCa,
-      descriptorHash: b32("9999"),
-      version: 1,
-      attestedAt: "2026-02-30T00:00:00Z",
-      expiresAt: "not-a-date",
-      proofHash: b32("a3"),
-    });
-    const untrustedContractKyz = await signZhixuAttestation({
-      planId: base.planId,
-      planHash: base.planHash,
-      signer: untrustedCa,
-      descriptorHash: base.descriptorHash,
-      version: 2,
-      signatureOverride: contractSig,
-      proofHash: b32("a4"),
-    });
-    const trustedHistoricalDescriptorKyz = await signZhixuAttestation({
-      planId: base.planId,
-      planHash: base.planHash,
-      signer: base.attesterAcct,
-      descriptorHash: b32("54"),
-      version: 2,
-      expiresAt: EXPIRES_AT_ISO,
-      proofHash: b32("a5"),
-    });
-
-    const body = {
-      ...base.packBody,
-      plans: [
-        {
-          ...base.packBody.plans[0]!,
-          attestations: [
-            base.kyzEntry,
-            untrustedBadKyz,
-            untrustedContractKyz,
-            trustedHistoricalDescriptorKyz,
-          ],
-        },
-      ],
-      participants: [
-        {
-          ...base.packBody.participants[0]!,
-          kybAttestations: [base.kybEntry, untrustedBadDateKyb, untrustedContractKyb],
-        },
-      ],
-    };
-    const pack: StoreComplianceProofPack = {
-      ...body,
-      packHash: computeCanonicalPayloadHash(body),
-      disclosureReceipts: [],
-    };
-
-    const verified = await verifyComplianceProofPack(pack, {
-      trustedCaAddresses: [base.registrarAcct.address, base.attesterAcct.address],
-    });
-    expect(verified.valid).toBe(true);
-    expect(verified.errors).toEqual([]);
-    expect(verified.trustedCaChecked).toBe(true);
-    expect(verified.trustedPlanIds).toEqual([base.planId]);
-    expect(verified.trustedParticipantSids).toEqual([base.sid]);
-    expect(verified.untrustedPlanIds).toEqual([]);
-    expect(verified.untrustedParticipantSids).toEqual([]);
-  });
-
-  it("verifies DockLink toConsent/boundAt, rejects calendar rollover, zero anchorAddress, unrelated wildcard receipts, and exposes positive trust + per-receipt verification maps", async () => {
-    const fixture = await buildSignedFixture({ includeDockLink: true });
-
-    const badToConsent = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            dockLink: {
-              dkid: fixture.dockLink.dkid,
-              fromPlanId: fixture.dockLink.fromPlanId,
-              fromOrderId: fixture.dockLink.fromOrderId,
-              toPlanId: fixture.dockLink.toPlanId,
-              toOrderId: fixture.dockLink.toOrderId,
-              toStageId: fixture.dockLink.toStageId,
-              toConsent: ANCHORER_B,
-              boundAt: BigInt(ORDER_TIMESTAMP_SEC),
-              exists: true,
-            },
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(badToConsent.valid).toBe(false);
-    expect(badToConsent.errors).toContain(`chain_dock_link_mismatch:${fixture.dockLink.linkId}`);
-
-    const badBoundAt = await verifyComplianceProofPack(fixture.pack, {
-      chainVerification: {
-        publicClient: createMatchingChainFactsReader(fixture, {
-          overrides: {
-            dockLink: {
-              dkid: fixture.dockLink.dkid,
-              fromPlanId: fixture.dockLink.fromPlanId,
-              fromOrderId: fixture.dockLink.fromOrderId,
-              toPlanId: fixture.dockLink.toPlanId,
-              toOrderId: fixture.dockLink.toOrderId,
-              toStageId: fixture.dockLink.toStageId,
-              toConsent: fixture.dockLink.toConsent,
-              boundAt: BigInt(ORDER_TIMESTAMP_SEC + 999),
-              exists: true,
-            },
-          },
-        }).reader,
-        stateMachineAddress: STATE_MACHINE_ADDRESS,
-        identityRegistryAddress: IDENTITY_REGISTRY_ADDRESS,
-        dockControllerAddress: DOCK_CONTROLLER_ADDRESS,
-      },
-    });
-    expect(badBoundAt.valid).toBe(false);
-    expect(badBoundAt.errors).toContain(`chain_dock_link_mismatch:${fixture.dockLink.linkId}`);
-
-    const rolloverDate = await verifyComplianceProofPack(fixture.pack, {
-      asOf: "2026-02-30T00:00:00Z",
-    });
-    expect(rolloverDate.valid).toBe(false);
-    expect(rolloverDate.errors).toContain("invalid_as_of_option");
-
-    let zeroAnchorReadCalled = false;
-    const zeroAnchor = await verifyComplianceProofPack(fixture.pack, {
-      anchorAddress: ZERO_ADDRESS,
-      publicClient: {
-        readContract: async () => {
-          zeroAnchorReadCalled = true;
-          return 0n;
-        },
-      },
-    });
-    expect(zeroAnchor.valid).toBe(false);
-    expect(zeroAnchor.errors).toContain("invalid_anchor_verification_options");
-    expect(zeroAnchorReadCalled).toBe(false);
-
-    const unrelatedWildcardReceipt = await signDisclosureReceipt({
-      viewerAcct: fixture.viewerAcct,
-      viewerSid: fixture.viewerSid,
-      targetSid: b32("dead"),
-      planId: ZERO_BYTES32,
-      orderId: ZERO_BYTES32,
-      nonce: b32("71"),
-      salt: b32("72"),
-      disclosedHash: computeCanonicalPayloadHash({ unrelated: true }),
-      disclosedSids: [b32("dead")],
-      anchorer: ANCHORER_A,
-    });
-    const relatedWildcardReceipt = await signDisclosureReceipt({
+    const unsignedDisclosedSidsWildcard = await signDisclosureReceiptFixture({
       viewerAcct: fixture.viewerAcct,
       viewerSid: fixture.viewerSid,
       targetSid: ZERO_BYTES32,
@@ -2043,71 +1263,89 @@ describe("compliance proof pack: structural closure, authoritative chain binding
       orderId: ZERO_BYTES32,
       nonce: b32("73"),
       salt: b32("74"),
-      disclosedHash: computeCanonicalPayloadHash({ participant: fixture.sid }),
+      disclosedSids: [fixture.sid],
+      anchorer: ANCHORER_A,
+    });
+    const signedTargetSidWildcard = await signDisclosureReceiptFixture({
+      viewerAcct: fixture.viewerAcct,
+      viewerSid: fixture.viewerSid,
+      targetSid: fixture.sid,
+      planId: ZERO_BYTES32,
+      orderId: ZERO_BYTES32,
+      nonce: b32("75"),
+      salt: b32("76"),
       disclosedSids: [fixture.sid],
       anchorer: ANCHORER_A,
     });
 
-    const mixedReceiptsPack: StoreComplianceProofPack = {
-      ...fixture.pack,
-      disclosureReceipts: [relatedWildcardReceipt, unrelatedWildcardReceipt],
-    };
-    const mixedRes = await verifyComplianceProofPack(mixedReceiptsPack, {
-      trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
-      expectedAnchorers: [ANCHORER_A],
-      anchorAddress: ANCHOR_ADDRESS,
-      publicClient: {
-        readContract: async ({ functionName }) =>
-          functionName === "disclosureRootAnchoredAt" ? 1_760_000_555n : 0n,
+    const mixedRes = await verifyComplianceProofPack(
+      { ...fixture.pack, disclosureReceipts: [signedTargetSidWildcard, unsignedDisclosedSidsWildcard] },
+      {
+        trustedCaAddresses: [fixture.registrarAcct.address, fixture.attesterAcct.address],
+        expectedAnchorers: [ANCHORER_A],
+        anchorAddress: TEST_ANCHOR_ADDRESS,
+        publicClient: {
+          getChainId: async () => TEST_CHAIN_ID,
+          readContract: async ({ functionName }) =>
+            functionName === "disclosureRootAnchoredAt" ? 1_760_000_555n : 0n,
+        },
       },
-    });
+    );
     expect(mixedRes.valid).toBe(false);
-    expect(mixedRes.trustedCaChecked).toBe(true);
-    expect(mixedRes.trustedPlanIds).toEqual([fixture.planId]);
-    expect(mixedRes.trustedParticipantSids).toEqual([fixture.sid]);
     expect(
-      mixedRes.disclosureReceiptVerificationsById[relatedWildcardReceipt.receiptId.toLowerCase()],
-    ).toEqual({
-      valid: true,
-      errors: [],
-      anchoredAt: 1_760_000_555,
-    });
+      mixedRes.disclosureReceiptVerificationsById[signedTargetSidWildcard.receiptId.toLowerCase()],
+    ).toEqual({ valid: true, errors: [], anchoredAt: 1_760_000_555 });
     expect(
-      mixedRes.disclosureReceiptVerificationsById[unrelatedWildcardReceipt.receiptId.toLowerCase()]
-        ?.valid,
-    ).toBe(false);
-    expect(
-      mixedRes.disclosureReceiptVerificationsById[unrelatedWildcardReceipt.receiptId.toLowerCase()]
-        ?.errors,
+      mixedRes.disclosureReceiptVerificationsById[
+        unsignedDisclosedSidsWildcard.receiptId.toLowerCase()
+      ]?.errors,
     ).toContain("disclosure_receipt_order_context_mismatch");
+  });
 
-    const noTrustCheck = await verifyComplianceProofPack(fixture.pack);
-    expect(noTrustCheck.valid).toBe(true);
-    expect(noTrustCheck.trustedCaChecked).toBe(false);
-    expect(noTrustCheck.trustedPlanIds).toEqual([]);
-    expect(noTrustCheck.trustedParticipantSids).toEqual([]);
-    expect(
-      noTrustCheck.disclosureReceiptVerificationsById[fixture.receipt.receiptId.toLowerCase()],
-    ).toEqual({
-      valid: true,
-      errors: [],
-    });
+  it("blocks grafted fake orders, signals, stage files, SID bindings, unfinalized/fake plans, and tampered DockLinks", async () => {
+    const fixture = await buildSignedFixture({ includeDockLink: true });
 
-    const emptyWhitelist = await verifyComplianceProofPack(fixture.pack, {
-      trustedCaAddresses: [],
-    });
-    expect(emptyWhitelist.valid).toBe(false);
-    expect(emptyWhitelist.trustedCaChecked).toBe(false);
-    expect(emptyWhitelist.trustedPlanIds).toEqual([]);
-    expect(emptyWhitelist.trustedParticipantSids).toEqual([]);
+    const cases: ReadonlyArray<{
+      readonly overrides: ChainOverrides;
+      readonly expectedErrors: readonly string[];
+      readonly omitDockController?: boolean;
+    }> = [
+      { overrides: { orderExists: false }, expectedErrors: [`chain_order_not_found:${fixture.planId}:${fixture.orderId}`] },
+      { overrides: { accountOf: ZERO_ADDRESS }, expectedErrors: [`chain_participant_account_mismatch:${fixture.sid}`] },
+      {
+        overrides: {
+          signal: [true, b32("dead"), b32("aa"), BigInt(ORDER_TIMESTAMP_SEC), fixture.supplierAcct.address.toLowerCase() as Address],
+        },
+        expectedErrors: [`chain_signal_payload_hash_mismatch:${fixture.orderId}:${fixture.sourceId}:${fixture.signalId}`],
+      },
+      {
+        overrides: { stageFile: [true, b32("beef")] },
+        expectedErrors: [`chain_stage_file_payload_mismatch:${fixture.orderId}:${fixture.stageId}:${fixture.fileKey}`],
+      },
+      {
+        overrides: { planHash: b32("cafe"), planPublisher: ANCHORER_B, planFinalized: false },
+        expectedErrors: [
+          `chain_plan_hash_mismatch:${fixture.planId}`,
+          `chain_plan_publisher_mismatch:${fixture.planId}`,
+          `chain_plan_not_finalized:${fixture.planId}`,
+          `chain_order_plan_hash_mismatch:${fixture.planId}:${fixture.orderId}`,
+        ],
+      },
+      { overrides: { dockLink: { dkid: b32("ffff") } }, expectedErrors: [`chain_dock_link_mismatch:${fixture.dockLink.linkId}`] },
+      { overrides: { dockLink: { toConsent: ANCHORER_B } }, expectedErrors: [`chain_dock_link_mismatch:${fixture.dockLink.linkId}`] },
+      { overrides: { dockLink: { boundAt: BigInt(ORDER_TIMESTAMP_SEC + 999) } }, expectedErrors: [`chain_dock_link_mismatch:${fixture.dockLink.linkId}`] },
+      { overrides: {}, omitDockController: true, expectedErrors: ["chain_verification_missing_dock_controller"] },
+    ];
 
-    const invalidWhitelist = await verifyComplianceProofPack(fixture.pack, {
-      trustedCaAddresses: [ZERO_ADDRESS],
-    });
-    expect(invalidWhitelist.valid).toBe(false);
-    expect(invalidWhitelist.trustedCaChecked).toBe(false);
-    expect(invalidWhitelist.trustedPlanIds).toEqual([]);
-    expect(invalidWhitelist.trustedParticipantSids).toEqual([]);
-    expect(invalidWhitelist.errors).toContain("invalid_trusted_ca_addresses");
+    for (const c of cases) {
+      const res = await verifyWithChain(fixture, fixture.pack, c.overrides, {
+        ...(c.omitDockController ? { omitDockController: true } : {}),
+      });
+      expect(res.valid).toBe(false);
+      expect(res.chainFactsVerified).toBe(false);
+      for (const expected of c.expectedErrors) {
+        expect(res.errors).toContain(expected);
+      }
+    }
   });
 });

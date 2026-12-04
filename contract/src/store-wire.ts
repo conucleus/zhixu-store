@@ -36,9 +36,6 @@ export type DeepReadonly<T> = T extends readonly (infer U)[]
     ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
     : T;
 
-export type StoreSupplierProfileVisibility = SupplierProfileVisibility;
-export type StoreDisclosureScope = DisclosureScope;
-
 export const UVP_DISCLOSURE_REQUEST_HEADER = "x-uvp-disclosure-request" as const;
 export const ZHIXU_ADMIN_TOKEN_HEADER = "x-zhixu-admin-token" as const;
 export const COMPLIANCE_PROOF_PACK_SCHEMA_VERSION = "uvp.complianceProofPack.v1" as const;
@@ -59,6 +56,9 @@ const NonZeroBytes32Schema = Type.Unsafe<Hex>(
   Type.String({ pattern: "^0x(?!0{64}$)[0-9a-fA-F]{64}$" }),
 );
 const AddressSchema = Type.Unsafe<Address>(Type.String({ pattern: "^0x[0-9a-fA-F]{40}$" }));
+const NonZeroAddressSchema = Type.Unsafe<Address>(
+  Type.String({ pattern: "^0x(?!0{40}$)[0-9a-fA-F]{40}$" }),
+);
 const EvenHexBytesSchema = Type.Unsafe<Hex>(
   Type.String({ pattern: "^0x(?:[0-9a-fA-F]{2})*$" }),
 );
@@ -79,11 +79,11 @@ const ChainReadMetaSchema = Type.Unsafe<ChainReadMeta>(Type.Unknown());
 const SupplierProfileEntityTypeSchema = literalUnion<SupplierProfileEntityType>(
   SUPPLIER_PROFILE_ENTITY_TYPES,
 );
-const SupplierProfileVisibilitySchema = literalUnion<StoreSupplierProfileVisibility>(
+const SupplierProfileVisibilitySchema = literalUnion<SupplierProfileVisibility>(
   SUPPLIER_PROFILE_VISIBILITIES,
 );
 const AttestationStatusSchema = literalUnion<AttestationStatus>(ATTESTATION_STATUSES);
-const DisclosureScopeSchema = literalUnion<StoreDisclosureScope>(DISCLOSURE_SCOPES);
+const DisclosureScopeSchema = literalUnion<DisclosureScope>(DISCLOSURE_SCOPES);
 const SupplierOnChainStatusSchema = literalUnion<ChainSupplierOnChainStatus>(
   SUPPLIER_ON_CHAIN_STATUSES,
 );
@@ -91,7 +91,7 @@ const ComplianceProofOrderRelationSchema = literalUnion<
   (typeof COMPLIANCE_PROOF_ORDER_RELATIONS)[number]
 >(COMPLIANCE_PROOF_ORDER_RELATIONS);
 
-export const StoreSupplierProfileSchema = Type.Object(
+const StoreSupplierProfileSchema = Type.Object(
   {
     version: PositiveSafeIntSchema,
     entityType: SupplierProfileEntityTypeSchema,
@@ -112,7 +112,7 @@ export const StoreSupplierProfileSchema = Type.Object(
 export interface StoreSupplierProfile
   extends DeepReadonly<Static<typeof StoreSupplierProfileSchema>> {}
 
-export const StoreSupplierKybAttestationSchema = Type.Object(
+const StoreSupplierKybAttestationSchema = Type.Object(
   {
     attestationUid: Bytes32Schema,
     version: PositiveSafeIntSchema,
@@ -137,7 +137,7 @@ export interface StoreSupplierKybAttestation
 export const StoreDisclosureRequestTokenSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
-    viewer: AddressSchema,
+    viewer: NonZeroAddressSchema,
     targetSid: Type.Optional(Bytes32Schema),
     planId: Type.Optional(Bytes32Schema),
     orderId: Type.Optional(Bytes32Schema),
@@ -178,11 +178,11 @@ export function encodeDisclosureRequestHeader(token: StoreDisclosureRequestToken
   return encodeBase64Url(new TextEncoder().encode(json));
 }
 
-export const StoreDisclosureReceiptSchema = Type.Object(
+const StoreDisclosureReceiptSchema = Type.Object(
   {
     receiptId: NonZeroBytes32Schema,
     chainId: PositiveSafeIntSchema,
-    viewerAccount: AddressSchema,
+    viewerAccount: NonZeroAddressSchema,
     viewerSid: NonZeroBytes32Schema,
     targetSid: Bytes32Schema,
     planId: Bytes32Schema,
@@ -200,7 +200,7 @@ export const StoreDisclosureReceiptSchema = Type.Object(
     asOfBlock: Type.Optional(DecimalStringSchema),
     commitmentTxHash: Type.Optional(NonZeroBytes32Schema),
     anchorRoot: Type.Optional(NonZeroBytes32Schema),
-    anchorer: Type.Optional(AddressSchema),
+    anchorer: Type.Optional(NonZeroAddressSchema),
     anchorTxHash: Type.Optional(NonZeroBytes32Schema),
     merkleProof: Type.Optional(Type.Array(Bytes32Schema)),
     createdAt: NonBlankStringSchema,
@@ -221,7 +221,7 @@ export type StoreDisclosureReceiptsResponse = DeepReadonly<
   Static<typeof StoreDisclosureReceiptsResponseSchema>
 >;
 
-export const StoreSupplierProjectionSchema = Type.Object(
+const StoreSupplierProjectionSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     registryAddress: Type.Optional(AddressSchema),
@@ -229,7 +229,6 @@ export const StoreSupplierProjectionSchema = Type.Object(
     account: Type.Optional(AddressSchema),
     onChainStatus: SupplierOnChainStatusSchema,
     registeredAt: Type.Optional(ChainProvenanceSchema),
-    updatedAt: Type.Optional(ChainProvenanceSchema),
     profile: Type.Optional(ref<StoreSupplierProfile>(StoreSupplierProfileSchema)),
     kybAttestations: Type.Array(
       ref<StoreSupplierKybAttestation>(StoreSupplierKybAttestationSchema),
@@ -260,7 +259,7 @@ export const StoreSuppliersResponseSchema = Type.Object(
 );
 export type StoreSuppliersResponse = DeepReadonly<Static<typeof StoreSuppliersResponseSchema>>;
 
-export const StoreZhixuDescriptorSchema = Type.Object(
+const StoreZhixuDescriptorSchema = Type.Object(
   {
     version: PositiveSafeIntSchema,
     displayName: NonBlankStringSchema,
@@ -278,7 +277,7 @@ export const StoreZhixuDescriptorSchema = Type.Object(
 export interface StoreZhixuDescriptor
   extends DeepReadonly<Static<typeof StoreZhixuDescriptorSchema>> {}
 
-export const StoreZhixuAttestationSchema = Type.Object(
+const StoreZhixuAttestationSchema = Type.Object(
   {
     attestationUid: Bytes32Schema,
     version: PositiveSafeIntSchema,
@@ -302,7 +301,7 @@ export const StoreZhixuAttestationSchema = Type.Object(
 export interface StoreZhixuAttestation
   extends DeepReadonly<Static<typeof StoreZhixuAttestationSchema>> {}
 
-export const StoreComplianceProofPlanSchema = Type.Object(
+const StoreComplianceProofPlanSchema = Type.Object(
   {
     planId: Bytes32Schema,
     planHash: Bytes32Schema,
@@ -315,7 +314,7 @@ export const StoreComplianceProofPlanSchema = Type.Object(
 export interface StoreComplianceProofPlan
   extends DeepReadonly<Static<typeof StoreComplianceProofPlanSchema>> {}
 
-export const StoreComplianceProofMilestoneSchema = Type.Object(
+const StoreComplianceProofMilestoneSchema = Type.Object(
   {
     sourceId: Bytes32Schema,
     signalId: Bytes32Schema,
@@ -329,7 +328,7 @@ export const StoreComplianceProofMilestoneSchema = Type.Object(
 export interface StoreComplianceProofMilestone
   extends DeepReadonly<Static<typeof StoreComplianceProofMilestoneSchema>> {}
 
-export const StoreComplianceProofOrderSchema = Type.Object(
+const StoreComplianceProofOrderSchema = Type.Object(
   {
     planId: Bytes32Schema,
     planHash: Type.Optional(Bytes32Schema),
@@ -343,7 +342,7 @@ export const StoreComplianceProofOrderSchema = Type.Object(
 export interface StoreComplianceProofOrder
   extends DeepReadonly<Static<typeof StoreComplianceProofOrderSchema>> {}
 
-export const StoreComplianceProofParticipantRoleSchema = Type.Object(
+const StoreComplianceProofParticipantRoleSchema = Type.Object(
   {
     planId: Bytes32Schema,
     orderId: Bytes32Schema,
@@ -354,7 +353,7 @@ export const StoreComplianceProofParticipantRoleSchema = Type.Object(
 export interface StoreComplianceProofParticipantRole
   extends DeepReadonly<Static<typeof StoreComplianceProofParticipantRoleSchema>> {}
 
-export const StoreComplianceProofParticipantSchema = Type.Object(
+const StoreComplianceProofParticipantSchema = Type.Object(
   {
     sid: NonZeroBytes32Schema,
     account: Type.Optional(AddressSchema),
@@ -372,7 +371,7 @@ export const StoreComplianceProofParticipantSchema = Type.Object(
 export interface StoreComplianceProofParticipant
   extends DeepReadonly<Static<typeof StoreComplianceProofParticipantSchema>> {}
 
-export const StoreComplianceProofDocumentFingerprintSchema = Type.Object(
+const StoreComplianceProofDocumentFingerprintSchema = Type.Object(
   {
     planId: Bytes32Schema,
     orderId: Bytes32Schema,
@@ -483,7 +482,7 @@ const StoreVisibilityPolicyRuleSchema = Type.Object(
   { additionalProperties: false },
 );
 
-export const StoreAdminZhixuRecordSchema = Type.Object(
+const StoreAdminZhixuRecordSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     planId: Bytes32Schema,
@@ -514,7 +513,7 @@ export type StoreAdminZhixuRecordResponse = DeepReadonly<
   Static<typeof StoreAdminZhixuRecordResponseSchema>
 >;
 
-export const StoreAdminZhixuAttestationRecordSchema = Type.Object(
+const StoreAdminZhixuAttestationRecordSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     planId: Bytes32Schema,
@@ -548,7 +547,7 @@ export type StoreAdminZhixuAttestationRecordResponse = DeepReadonly<
   Static<typeof StoreAdminZhixuAttestationRecordResponseSchema>
 >;
 
-export const StoreAdminVisibilityPolicyRecordSchema = Type.Object(
+const StoreAdminVisibilityPolicyRecordSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     planId: Bytes32Schema,
@@ -574,7 +573,6 @@ export const StoreAdminVisibilityPolicyRecordResponseSchema = Type.Object(
 export type StoreAdminVisibilityPolicyRecordResponse = DeepReadonly<
   Static<typeof StoreAdminVisibilityPolicyRecordResponseSchema>
 >;
-export type StoreVisibilityPolicyWriteResponse = StoreAdminVisibilityPolicyRecordResponse;
 
 export const StoreVisibilityPolicyResponseSchema = Type.Object(
   {
@@ -587,7 +585,7 @@ export type StoreVisibilityPolicyResponse = DeepReadonly<
   Static<typeof StoreVisibilityPolicyResponseSchema>
 >;
 
-export const StoreAdminSupplierProfileRecordSchema = Type.Object(
+const StoreAdminSupplierProfileRecordSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     sid: Bytes32Schema,
@@ -620,7 +618,7 @@ export type StoreAdminSupplierProfileRecordResponse = DeepReadonly<
   Static<typeof StoreAdminSupplierProfileRecordResponseSchema>
 >;
 
-export const StoreAdminSupplierKybAttestationRecordSchema = Type.Object(
+const StoreAdminSupplierKybAttestationRecordSchema = Type.Object(
   {
     chainId: PositiveSafeIntSchema,
     sid: Bytes32Schema,

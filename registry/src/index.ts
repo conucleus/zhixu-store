@@ -1,17 +1,16 @@
-// Library entrypoint: append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord, SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord store; no HTTP/UI, no identity registry, and no Dock topology/attestation.
+// Library entrypoint: append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord,
+// SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord store;
+// no HTTP/UI, no identity registry, and no Dock topology/attestation.
 
 export * from "./types.js";
 export * from "./errors.js";
-export * from "./canonical.js";
 export {
-  EIP1271_ABI,
-  EIP1271_MAGIC_VALUE,
-  assertDisclosureRequestSignature,
-  assertSupplierKybAttestationRecordSignature,
-  assertSupplierProfileRecordSignature,
-  assertVisibilityPolicyRecordSignature,
-  assertZhixuAttestationSignature,
-  assertZhixuRecordSignature,
+  REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+  REGISTRY_MAX_QUERY_LIMIT,
+  validateVisibilityPolicyRecordInput,
+  type ValidatedVisibilityPolicyRecordInput
+} from "./canonical.js";
+export {
   createViemEip1271Verifier,
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,

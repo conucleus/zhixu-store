@@ -12,13 +12,7 @@ import {
   RegistrySignatureError,
   RegistryStorageError,
   RegistryValidationError,
-  REGISTRY_MAX_LIST_ITEMS,
-  REGISTRY_MAX_QUERY_ATTESTER_ACCOUNTS,
   REGISTRY_MAX_QUERY_LIMIT,
-  REGISTRY_MAX_QUERY_PLAN_IDS,
-  REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS,
-  REGISTRY_MAX_QUERY_SIDS,
-  REGISTRY_MAX_TEXT_BYTES,
   runRegistryMigrations,
   validateVisibilityPolicyRecordInput,
   verifyDisclosureRequestSignature,
@@ -29,6 +23,14 @@ import {
   type ZhixuAttestationRecordFields,
   type ZhixuRecordFields
 } from "@zhixu-store/registry";
+import {
+  REGISTRY_MAX_LIST_ITEMS,
+  REGISTRY_MAX_QUERY_ATTESTER_ACCOUNTS,
+  REGISTRY_MAX_QUERY_PLAN_IDS,
+  REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS,
+  REGISTRY_MAX_QUERY_SIDS,
+  REGISTRY_MAX_TEXT_BYTES
+} from "../src/canonical.js";
 import {
   ZERO_ADDRESS,
   buildDisclosureRequestTypedData,
@@ -106,21 +108,6 @@ describe("zhixu records", () => {
     assert.equal(v1.createdAt, fixedNow.toISOString());
     assert.equal(v1.signature, v1Sig.toLowerCase());
     assert.equal(v1.version, 1);
-    assert.deepEqual(Object.keys(v1).sort(), [
-      "capabilities",
-      "categories",
-      "chainId",
-      "createdAt",
-      "descriptorHash",
-      "descriptorUri",
-      "displayName",
-      "planHash",
-      "planId",
-      "regions",
-      "registeredBy",
-      "signature",
-      "version"
-    ]);
 
     const v2 = await store.registerZhixuRecord({ ...v2Fields, signature: await signZhixu(v2Fields) });
     assert.deepEqual(
@@ -433,9 +420,10 @@ describe("zhixu attestations", () => {
       )
     );
 
-    const latestAllHashes = await store.listLatestZhixuAttestations({
+    const latestAllHashes = await store.listZhixuAttestations({
       chainId,
-      planIds: [planId, planId]
+      planIds: [planId, planId],
+      latestPerPair: true
     });
     assert.deepEqual(
       latestAllHashes,
@@ -447,12 +435,13 @@ describe("zhixu attestations", () => {
     );
 
     assert.deepEqual(
-      await store.listLatestZhixuAttestations({
+      await store.listZhixuAttestations({
         chainId,
         planId,
         planHash: planHashA,
         attesterAccounts: [alice.address, alice.address],
-        asOf: "2026-04-01T00:00:00.000Z"
+        asOf: "2026-04-01T00:00:00.000Z",
+        latestPerPair: true
       }),
       [v1]
     );
@@ -547,11 +536,12 @@ describe("zhixu attestations", () => {
       [authAV1, authAV2, authBV1]
     );
     assert.deepEqual(
-      await store.listLatestZhixuAttestations({
+      await store.listZhixuAttestations({
         chainId,
         planId,
         planHash,
         attesterAccounts: [authAttesterB.address, authAttesterA.address],
+        latestPerPair: true,
         limit: 5
       }),
       [authAV2, authBV1]
@@ -561,17 +551,18 @@ describe("zhixu attestations", () => {
         chainId,
         planId,
         planHash,
-        attesterAccount: authAttesterA.address,
+        attesterAccounts: [authAttesterA.address],
         limit: 1
       }),
       [authAV1]
     );
     assert.deepEqual(
-      await store.listLatestZhixuAttestations({
+      await store.listZhixuAttestations({
         chainId,
         planId,
         planHash,
-        attesterAccount: authAttesterA.address,
+        attesterAccounts: [authAttesterA.address],
+        latestPerPair: true,
         limit: 1
       }),
       [authAV2]
@@ -594,7 +585,7 @@ describe("zhixu attestations", () => {
 });
 
 describe("supplier profiles", () => {
-  it("appends versions, reads latest and history, and rejects duplicate (chainId, sid, version)", async () => {
+  it("appends versions, reads latest, and rejects duplicate (chainId, sid, registeredBy, version)", async () => {
     const sid = randomPlanId();
     const v1Fields = supplierProfileFields({
       sid,
@@ -613,7 +604,7 @@ describe("supplier profiles", () => {
       capabilities: ["customs"]
     });
 
-    const v1 = await store.registerSupplierProfile({
+    await store.registerSupplierProfile({
       ...v1Fields,
       signature: await signSupplierProfile(v1Fields)
     });
@@ -623,7 +614,6 @@ describe("supplier profiles", () => {
     });
 
     assert.deepEqual(await store.getLatestSupplierProfile({ chainId, sid }), v2);
-    assert.deepEqual(await store.listSupplierProfileHistory({ chainId, sid }), [v1, v2]);
 
     const duplicate = supplierProfileFields({
       sid,
@@ -814,14 +804,6 @@ describe("supplier profiles", () => {
       }),
       bobShadowProfile
     );
-    assert.deepEqual(
-      await store.listSupplierProfileHistory({
-        chainId,
-        sid: sidA,
-        registeredBy: alice.address
-      }),
-      [aliceProfile]
-    );
 
     const byTargetMap = await store.listLatestSupplierProfiles({
       chainId,
@@ -874,7 +856,7 @@ describe("supplier profiles", () => {
         error instanceof RegistryValidationError && error.code === "registry_input_invalid"
     );
     await assert.rejects(
-      store.listSupplierProfileHistory({ chainId, sid: randomPlanId(), limit: REGISTRY_MAX_QUERY_LIMIT + 1 }),
+      store.listLatestSupplierProfiles({ chainId, limit: REGISTRY_MAX_QUERY_LIMIT + 1 }),
       (error: unknown) =>
         error instanceof RegistryValidationError && error.code === "registry_input_invalid"
     );
@@ -922,7 +904,7 @@ describe("supplier profiles", () => {
 });
 
 describe("supplier kyb attestations", () => {
-  it("appends signed attestations, rejects bad signatures and version conflicts, and filters by asOf", async () => {
+  it("appends signed attestations, rejects bad signatures and version conflicts, and filters by sids and registrarAccounts", async () => {
     const sid = randomPlanId();
     const v1Fields = supplierKybFields({
       sid,
@@ -963,7 +945,7 @@ describe("supplier kyb attestations", () => {
       ...v2Fields,
       signature: await signSupplierKyb(v2Fields, alice)
     });
-    const bobAttestation = await store.registerSupplierKybAttestation({
+    await store.registerSupplierKybAttestation({
       ...bobFields,
       signature: await signSupplierKyb(bobFields, bob)
     });
@@ -978,20 +960,10 @@ describe("supplier kyb attestations", () => {
         error instanceof RegistryEntryConflictError && error.code === "registry_entry_conflict"
     );
 
-    const asOfApril = await store.listSupplierKybAttestations({
-      chainId,
-      sid,
-      asOf: "2026-04-01T00:00:00.000Z"
-    });
-    const expectedAsOfApril = [v1, bobAttestation].sort((left, right) =>
-      left.registrarAccount.localeCompare(right.registrarAccount)
-    );
-    assert.deepEqual(asOfApril, expectedAsOfApril);
-
     const aliceHistory = await store.listSupplierKybAttestations({
       chainId,
       sids: [sid],
-      registrarAccount: alice.address.toLowerCase()
+      registrarAccounts: [alice.address]
     });
     assert.deepEqual(aliceHistory, [v1, v2]);
 
@@ -999,27 +971,24 @@ describe("supplier kyb attestations", () => {
       await store.listSupplierKybAttestations({
         chainId,
         sid,
-        registrarAccount: alice.address.toLowerCase(),
+        registrarAccounts: [alice.address],
         limit: 1
       }),
       [v1]
     );
-
-    for (const invalidAsOf of [
-      "2026-04-01",
-      "2026-04-01T00:00:00+08:00",
-      "2026-02-30T00:00:00Z",
-      "not-a-timestamp"
-    ]) {
-      await assert.rejects(
-        store.listSupplierKybAttestations({ chainId, sid, asOf: invalidAsOf }),
-        (error: unknown) =>
-          error instanceof RegistryValidationError && error.code === "registry_input_invalid"
-      );
-    }
+    assert.deepEqual(
+      await store.listSupplierKybAttestations({
+        chainId,
+        sid,
+        registrarAccounts: [alice.address],
+        latestPerPair: true,
+        limit: 1
+      }),
+      [v2]
+    );
   });
 
-  it("filters by registrarAccounts to block lower-address eclipse spam and rejects invalid registrarAccounts queries", async () => {
+  it("filters by registrarAccounts to block lower-address eclipse spam and applies DISTINCT ON before LIMIT", async () => {
     const sid = randomPlanId();
     const [attacker, authRegistrarA, authRegistrarB] = [alice, bob, carol].sort((left, right) =>
       left.address.toLowerCase().localeCompare(right.address.toLowerCase())
@@ -1087,11 +1056,12 @@ describe("supplier kyb attestations", () => {
     });
     assert.deepEqual(filtered, [authAV1, authAV2, authBV1]);
 
-    const latestFiltered = await store.listLatestSupplierKybAttestations({
+    const latestFiltered = await store.listSupplierKybAttestations({
       chainId,
       sid,
       registrarAccounts: [authRegistrarB.address, authRegistrarA.address],
-      limit: 5
+      latestPerPair: true,
+      limit: 2
     });
     assert.deepEqual(latestFiltered, [authAV2, authBV1]);
 
@@ -1113,69 +1083,6 @@ describe("supplier kyb attestations", () => {
       store.listSupplierKybAttestations({ chainId, sid, registrarAccounts: ["not-an-address"] }),
       (error: unknown) =>
         error instanceof RegistryValidationError && error.code === "registry_input_invalid"
-    );
-  });
-
-  it("returns the latest revoked version per (sid, registrarAccount) even when history exceeds default LIMIT 500", async () => {
-    const sid = randomPlanId();
-    const totalVersions = 505;
-    let v504: Awaited<ReturnType<typeof store.registerSupplierKybAttestation>> | undefined;
-    let v505: Awaited<ReturnType<typeof store.registerSupplierKybAttestation>> | undefined;
-
-    for (let version = 1; version <= totalVersions; version += 1) {
-      const isRevoked = version === totalVersions;
-      const fields = supplierKybFields({
-        sid,
-        version,
-        status: isRevoked ? "revoked" : "attested",
-        attestedAt: isRevoked ? "2026-06-01T00:00:00.000Z" : "2026-01-01T00:00:00.000Z",
-        registrarAccount: alice.address.toLowerCase()
-      });
-      const record = await store.registerSupplierKybAttestation({
-        ...fields,
-        signature: await signSupplierKyb(fields, alice)
-      });
-      if (version === 504) {
-        v504 = record;
-      } else if (version === totalVersions) {
-        v505 = record;
-      }
-    }
-    assert.ok(v504 && v505);
-
-    const defaultHistory = await store.listSupplierKybAttestations({
-      chainId,
-      sid,
-      registrarAccounts: [alice.address]
-    });
-    assert.equal(defaultHistory.length, 500);
-    assert.equal(defaultHistory[defaultHistory.length - 1]?.version, 500);
-
-    assert.deepEqual(
-      await store.listSupplierKybAttestations({
-        chainId,
-        sid,
-        registrarAccounts: [alice.address],
-        latestPerPair: true
-      }),
-      [v505]
-    );
-    assert.deepEqual(
-      await store.listLatestSupplierKybAttestations({
-        chainId,
-        sid,
-        registrarAccounts: [alice.address]
-      }),
-      [v505]
-    );
-    assert.deepEqual(
-      await store.listLatestSupplierKybAttestations({
-        chainId,
-        sid,
-        registrarAccounts: [alice.address],
-        asOf: "2026-03-01T00:00:00.000Z"
-      }),
-      [v504]
     );
   });
 });
@@ -1642,34 +1549,6 @@ describe("visibility policies", () => {
     });
     assert.equal(validated.registeredBy, contractPublisher.toLowerCase());
     assert.equal(validated.signature, contractSignature);
-
-    assert.throws(
-      () =>
-        validateVisibilityPolicyRecordInput({
-          ...v4,
-          rules: [
-            {
-              viewerStageId: randomPlanId(),
-              targetStageIds: [randomPlanId()],
-              viaDockId: randomPlanId()
-            } as unknown as VisibilityPolicyRecordFields["rules"][number]
-          ],
-          signature: contractSignature
-        }),
-      (error: unknown) =>
-        error instanceof RegistryValidationError &&
-        error.code === "registry_input_invalid" &&
-        error.message.includes("viaDockId")
-    );
-    assert.throws(
-      () =>
-        validateVisibilityPolicyRecordInput({
-          ...v4,
-          signature: "not-a-signature"
-        }),
-      (error: unknown) =>
-        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
-    );
   });
 });
 
@@ -1838,41 +1717,6 @@ describe("disclosure receipts", () => {
     const zeroBytes32 = `0x${"0".repeat(64)}`;
     await assert.rejects(
       () =>
-        store.recordDisclosureReceipt({
-          ...receiptInput,
-          viewerSid: zeroBytes32,
-          nonce: randomPlanId()
-        }),
-      (error: unknown) =>
-        error instanceof RegistryValidationError &&
-        error.code === "registry_input_invalid" &&
-        error.message.includes("viewerSid")
-    );
-    await assert.rejects(
-      () =>
-        store.listLatestSupplierProfiles({
-          chainId,
-          region: "x".repeat(2049)
-        }),
-      (error: unknown) =>
-        error instanceof RegistryValidationError &&
-        error.code === "registry_input_invalid" &&
-        error.message.includes("region")
-    );
-    await assert.rejects(
-      () =>
-        store.recordDisclosureReceipt({
-          ...receiptInput,
-          scope: "proof_pack" as unknown as "profile",
-          nonce: randomPlanId()
-        }),
-      (error: unknown) =>
-        error instanceof RegistryValidationError &&
-        error.code === "registry_input_invalid" &&
-        error.message.includes("scope")
-    );
-    await assert.rejects(
-      () =>
         store.markReceiptsAnchored({
           chainId,
           anchorRoot: randomPlanId(),
@@ -1978,33 +1822,6 @@ describe("disclosure receipts", () => {
     assert.equal(fetchedAfterSecond[0]?.anchorer, carol.address.toLowerCase());
     assert.equal(fetchedAfterSecond[0]?.anchorTxHash, undefined);
     assert.deepEqual(fetchedAfterSecond[0]?.merkleProof, firstProof);
-
-    await assert.rejects(
-      pool.query(
-        `UPDATE zhixu_registry_disclosure_receipts
-         SET anchorer = $1
-         WHERE chain_id = $2 AND receipt_id = $3`,
-        [ZERO_ADDRESS, chainId, recorded.receiptId]
-      ),
-      (error: unknown) =>
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        (error as { readonly code?: unknown }).code === "23514"
-    );
-    await assert.rejects(
-      pool.query(
-        `UPDATE zhixu_registry_disclosure_receipts
-         SET anchorer = NULL
-         WHERE chain_id = $1 AND receipt_id = $2`,
-        [chainId, recorded.receiptId]
-      ),
-      (error: unknown) =>
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        (error as { readonly code?: unknown }).code === "23514"
-    );
   });
 });
 

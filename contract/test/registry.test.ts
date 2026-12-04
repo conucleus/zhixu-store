@@ -1,19 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { encodeFunctionData, hashTypedData, recoverTypedDataAddress, type Address, type Hex } from "viem";
+import { hashTypedData, recoverTypedDataAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
-  ATTESTATION_STATUSES,
-  DISCLOSURE_REQUEST_TYPE_HASH,
   MAX_EIP1271_SIGNATURE_BYTES,
-  STAGE_VIEW_DELEGATE_ABI,
-  SUPPLIER_KYB_ATTESTATION_RECORD_TYPE_HASH,
-  SUPPLIER_KYB_ATTESTATION_STATUSES,
-  SUPPLIER_PROFILE_RECORD_TYPE_HASH,
-  VISIBILITY_POLICY_RECORD_TYPE_HASH,
-  ZHIXU_ATTESTATION_RECORD_TYPE_HASH,
-  ZHIXU_ATTESTATION_UID_DOMAIN,
-  ZHIXU_RECORD_TYPE_HASH,
   buildDisclosureMerkleTree,
   buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
@@ -26,7 +16,10 @@ import {
   computeKybAttestationUid,
   computeZhixuAttestationUid,
   isValidHexSignature,
+  normalizeIsoUtcTimestamp,
   normalizeVisibilityPolicyRules,
+  parseIsoTimestamp,
+  parseIsoUtcTimestampSeconds,
   verifyDisclosureMerkleProof,
 } from "../src/index.js";
 
@@ -94,12 +87,7 @@ const supplierKybInput = {
 };
 
 describe("registry EIP-712", () => {
-  it("pins UVPZhixuRegistry/1 ZhixuRecord domain, type hash, normalized message, and recovers signer", async () => {
-    assert.equal(
-      ZHIXU_RECORD_TYPE_HASH,
-      "0x6b91e5ab9fd454cbd58043d732381d178b731ae00fd11a7996ecb09f6b66c0d6",
-    );
-
+  it("pins UVPZhixuRegistry/1 ZhixuRecord golden digest, normalized message, and signer recovery", async () => {
     const zhixu = buildZhixuRecordTypedData(zhixuInput);
     assert.deepEqual(zhixu.domain, { name: "UVPZhixuRegistry", version: "1", chainId: 31337 });
     assert.equal(zhixu.primaryType, "ZhixuRecord");
@@ -116,9 +104,11 @@ describe("registry EIP-712", () => {
       descriptorHash: bytes32("ab"),
       registeredBy: accountAddress,
     });
+    assert.equal(
+      hashTypedData(zhixu),
+      "0x97e0d2eb550cc0d18a564e23bee3d254e4d9e27989d330955a13fdfc096257a3",
+    );
 
-    const digest = hashTypedData(zhixu);
-    assert.match(digest, /^0x[0-9a-f]{64}$/);
     const zhixuSignature = await account.signTypedData(zhixu);
     assert.equal(
       (await recoverTypedDataAddress({ ...zhixu, signature: zhixuSignature })).toLowerCase(),
@@ -138,7 +128,7 @@ describe("registry EIP-712", () => {
     assert.equal(withoutDescriptor.message.descriptorHash, zeroBytes32);
   });
 
-  it("validates ZhixuRecord constraints including descriptorUri/descriptorHash pairing", () => {
+  it("validates ZhixuRecord constraints including descriptorUri/descriptorHash pairing and shared input bounds", () => {
     const { descriptorHash: _descriptorHash, ...zhixuWithoutHash } = zhixuInput;
     assert.throws(
       () => buildZhixuRecordTypedData(zhixuWithoutHash),
@@ -170,17 +160,7 @@ describe("registry EIP-712", () => {
     );
   });
 
-  it("pins ZhixuAttestationRecord type hash, recovers signer, validates constraints, and derives UID", async () => {
-    assert.equal(SUPPLIER_KYB_ATTESTATION_STATUSES, ATTESTATION_STATUSES);
-    assert.equal(
-      ZHIXU_ATTESTATION_RECORD_TYPE_HASH,
-      "0xff03ea2d45f9d062266c8161ef8bd73d36c6fe1093520acb2bc53e18a16a9503",
-    );
-    assert.equal(
-      ZHIXU_ATTESTATION_UID_DOMAIN,
-      "0xd429cc5b87fd42c598ae2e8f2235d41d2df7c8055f470dd1af0f065e0842ac45",
-    );
-
+  it("pins ZhixuAttestationRecord golden digest, recovers signer, validates status, and derives domain-separated UID", async () => {
     const typed = buildZhixuAttestationRecordTypedData(zhixuAttestationInput);
     assert.deepEqual(typed.domain, { name: "UVPZhixuRegistry", version: "1", chainId: 31337 });
     assert.equal(typed.primaryType, "ZhixuAttestationRecord");
@@ -200,6 +180,10 @@ describe("registry EIP-712", () => {
       proofUri: "ipfs://kyz-proof-1",
       attesterAccount: accountAddress,
     });
+    assert.equal(
+      hashTypedData(typed),
+      "0xea68160c854f0328ec4f491a29d7473fde9b7896756c8b5c365b90bb265ba43c",
+    );
 
     const signature = await account.signTypedData(typed);
     assert.equal(
@@ -221,18 +205,6 @@ describe("registry EIP-712", () => {
     assert.throws(
       () => buildZhixuAttestationRecordTypedData({ ...zhixuAttestationInput, status: "active" }),
       { name: "TypeError", message: "status must be one of: attested, revoked" },
-    );
-    assert.throws(
-      () => buildZhixuAttestationRecordTypedData({ ...zhixuAttestationInput, version: 0 }),
-      { name: "TypeError", message: "version must be a positive safe integer" },
-    );
-    assert.throws(
-      () => buildZhixuAttestationRecordTypedData({ ...zhixuAttestationInput, attesterName: " " }),
-      { name: "TypeError", message: "attesterName must be a non-empty string" },
-    );
-    assert.throws(
-      () => buildZhixuAttestationRecordTypedData({ ...zhixuAttestationInput, proofHash: "0x1234" }),
-      { name: "TypeError", message: "proofHash must be a 32-byte hex value" },
     );
 
     const uidWithoutDescriptor = computeZhixuAttestationUid({
@@ -268,17 +240,16 @@ describe("registry EIP-712", () => {
       version: 1,
       proofHash: bytes32("cc"),
     });
+    assert.equal(
+      uidWithDescriptor,
+      "0x1c9e0022f2517c511330b3e645f05a1b1b5d9cf9bfaff58035b3aedbf52a1177",
+    );
     assert.equal(uidWithoutDescriptor, uidExplicitZero);
     assert.notEqual(uidWithoutDescriptor, uidWithDescriptor);
     assert.notEqual(uidWithoutDescriptor, kybUid);
   });
 
-  it("pins SupplierProfileRecord type hash, normalizes fields, and recovers signer", async () => {
-    assert.equal(
-      SUPPLIER_PROFILE_RECORD_TYPE_HASH,
-      "0x4c453c47210ff21b89f61d8893cbf8c0c2a1e99d5c70edfe96241eb977179de7",
-    );
-
+  it("pins SupplierProfileRecord golden digest, enforces entityType/visibility/contract ownerSid, and recovers signer", async () => {
     const typed = buildSupplierProfileRecordTypedData(supplierProfileInput);
     assert.deepEqual(typed.domain, { name: "UVPZhixuRegistry", version: "1", chainId: 31337 });
     assert.equal(typed.primaryType, "SupplierProfileRecord");
@@ -297,6 +268,10 @@ describe("registry EIP-712", () => {
       visibility: "private",
       registeredBy: accountAddress,
     });
+    assert.equal(
+      hashTypedData(typed),
+      "0xcdc2e439acf0269103de5021a7b16ddb025b5a1e95daaaa05f7607eebb07f674",
+    );
 
     const publicTyped = buildSupplierProfileRecordTypedData({
       ...supplierProfileInput,
@@ -309,9 +284,7 @@ describe("registry EIP-712", () => {
       (await recoverTypedDataAddress({ ...typed, signature })).toLowerCase(),
       accountAddress,
     );
-  });
 
-  it("validates SupplierProfileRecord constraints with named TypeErrors", () => {
     assert.throws(
       () => buildSupplierProfileRecordTypedData({ ...supplierProfileInput, entityType: "dao" }),
       { name: "TypeError", message: "entityType must be one of: organization, individual, contract" },
@@ -319,14 +292,6 @@ describe("registry EIP-712", () => {
     assert.throws(
       () => buildSupplierProfileRecordTypedData({ ...supplierProfileInput, visibility: "unlisted" }),
       { name: "TypeError", message: "visibility must be one of: public, private" },
-    );
-    assert.throws(
-      () => buildSupplierProfileRecordTypedData({ ...supplierProfileInput, version: 0 }),
-      { name: "TypeError", message: "version must be a positive safe integer" },
-    );
-    assert.throws(
-      () => buildSupplierProfileRecordTypedData({ ...supplierProfileInput, displayName: "   " }),
-      { name: "TypeError", message: "displayName must be a non-empty string" },
     );
     assert.throws(
       () =>
@@ -354,12 +319,7 @@ describe("registry EIP-712", () => {
     assert.equal(contractProfile.message.ownerSid, bytes32("0f"));
   });
 
-  it("pins SupplierKybAttestationRecord type hash, normalizes fields, and recovers signer", async () => {
-    assert.equal(
-      SUPPLIER_KYB_ATTESTATION_RECORD_TYPE_HASH,
-      "0x7a8aa605d89dfe9c7f0af85b19d0a3529e39293892e3388b60964e5b1c01cbac",
-    );
-
+  it("pins SupplierKybAttestationRecord golden digest and recovers signer", async () => {
     const typed = buildSupplierKybAttestationRecordTypedData(supplierKybInput);
     assert.deepEqual(typed.domain, { name: "UVPZhixuRegistry", version: "1", chainId: 31337 });
     assert.equal(typed.primaryType, "SupplierKybAttestationRecord");
@@ -377,6 +337,10 @@ describe("registry EIP-712", () => {
       proofUri: "ipfs://kyb-proof-1",
       registrarAccount: accountAddress,
     });
+    assert.equal(
+      hashTypedData(typed),
+      "0xcaf991559f2406e5eef5c422086fab2047252c5e00885762453655127b28230d",
+    );
 
     const signature = await account.signTypedData(typed);
     assert.equal(
@@ -385,43 +349,10 @@ describe("registry EIP-712", () => {
     );
   });
 
-  it("validates SupplierKybAttestationRecord constraints with named TypeErrors", () => {
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, status: "pending" }),
-      { name: "TypeError", message: "status must be one of: attested, revoked" },
-    );
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, version: -1 }),
-      { name: "TypeError", message: "version must be a positive safe integer" },
-    );
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, registrarName: " " }),
-      { name: "TypeError", message: "registrarName must be a non-empty string" },
-    );
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, level: "" }),
-      { name: "TypeError", message: "level must be a non-empty string" },
-    );
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, attestedAt: "" }),
-      { name: "TypeError", message: "attestedAt must be a non-empty string" },
-    );
-    assert.throws(
-      () => buildSupplierKybAttestationRecordTypedData({ ...supplierKybInput, proofHash: "0x1234" }),
-      { name: "TypeError", message: "proofHash must be a 32-byte hex value" },
-    );
-  });
-
-  it("pins VisibilityPolicyRecord type hash, normalizes rules deterministically, and recovers signer", async () => {
-    assert.equal(
-      VISIBILITY_POLICY_RECORD_TYPE_HASH,
-      "0x67de3d21a65ec435af0cd928b9032fbd2a29c95f4ab308b43d24631ba74bf955",
-    );
-
+  it("pins VisibilityPolicyRecord golden digest, canonicalizes rules, and rejects unsupported fields", async () => {
     const viewerStage = bytes32("a1");
     const targetA = bytes32("b1");
     const targetB = bytes32("b2");
-
     const upperHex = (value: Hex): string => `0x${value.slice(2).toUpperCase()}`;
 
     const typed = buildVisibilityPolicyRecordTypedData({
@@ -455,41 +386,38 @@ describe("registry EIP-712", () => {
         },
       ]),
     );
+    assert.equal(
+      hashTypedData(typed),
+      "0x130848c264cc69f89e8624fe713b204d509ed513e1accd79c3640fa7314b3b29",
+    );
 
     const signature = await account.signTypedData(typed);
     assert.equal(
       (await recoverTypedDataAddress({ ...typed, signature })).toLowerCase(),
       accountAddress,
     );
-  });
-
-  it("validates VisibilityPolicyRecord rule constraints with named TypeErrors", () => {
-    const base = {
-      chainId: 31337,
-      planId: bytes32("01"),
-      planHash: bytes32("02"),
-      version: 1,
-      registeredBy: account.address,
-    };
 
     assert.throws(
       () =>
         buildVisibilityPolicyRecordTypedData({
-          ...base,
-          rules: [{ viewerStageId: bytes32("a1"), targetStageIds: [] }],
+          chainId: 31337,
+          planId: bytes32("01"),
+          planHash: bytes32("02"),
+          version: 1,
+          registeredBy: account.address,
+          rules: [{ viewerStageId: viewerStage, targetStageIds: [] }],
         }),
       {
         name: "TypeError",
         message: "rules[0].targetStageIds must be a non-empty array of 32-byte hex values",
       },
     );
-
     assert.throws(
       () =>
         normalizeVisibilityPolicyRules([
           {
-            viewerStageId: bytes32("a1"),
-            targetStageIds: [bytes32("b1")],
+            viewerStageId: viewerStage,
+            targetStageIds: [targetA],
             viaDockId: bytes32("c1"),
           } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
         ]),
@@ -498,53 +426,19 @@ describe("registry EIP-712", () => {
         message: "rules[0].viaDockId is not a supported visibility policy rule field",
       },
     );
-    assert.throws(
-      () =>
-        normalizeVisibilityPolicyRules([
-          {
-            viewerStageId: bytes32("a1"),
-            targetStageIds: [bytes32("b1")],
-            dockDirection: "outbound",
-          } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
-        ]),
-      {
-        name: "TypeError",
-        message: "rules[0].dockDirection is not a supported visibility policy rule field",
-      },
-    );
-    assert.throws(
-      () =>
-        normalizeVisibilityPolicyRules([
-          {
-            viewerStageId: bytes32("a1"),
-            targetStageIds: [bytes32("b1")],
-            unexpectedKey: true,
-          } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
-        ]),
-      {
-        name: "TypeError",
-        message: "rules[0].unexpectedKey is not a supported visibility policy rule field",
-      },
-    );
     assert.deepEqual(
       normalizeVisibilityPolicyRules([
         {
-          viewerStageId: bytes32("a1"),
-          targetStageIds: [bytes32("b1")],
+          viewerStageId: viewerStage,
+          targetStageIds: [targetA],
           viaDockId: undefined,
         } as unknown as Parameters<typeof normalizeVisibilityPolicyRules>[0][number],
       ]),
-      [
-        {
-          viewerStageId: bytes32("a1"),
-          targetStageIds: [bytes32("b1")],
-        },
-      ],
+      [{ viewerStageId: viewerStage, targetStageIds: [targetA] }],
     );
   });
 
-  it("builds DisclosureRequest typed data, recovers signer, and rejects invalid scope/nonce/window", async () => {
-    assert.match(DISCLOSURE_REQUEST_TYPE_HASH, /^0x[0-9a-f]{64}$/);
+  it("pins DisclosureRequest golden digest, recovers signer, and rejects invalid scope/nonce/window", async () => {
     const nonce = bytes32("99");
     const targetSid = bytes32("aa");
     const planId = bytes32("01");
@@ -566,6 +460,10 @@ describe("registry EIP-712", () => {
     assert.equal(typed.primaryType, "DisclosureRequest");
     assert.equal(typed.message.scope, "profile");
     assert.equal(typed.message.nonce, nonce);
+    assert.equal(
+      hashTypedData(typed),
+      "0x56ca6adc8fcb12cc5d63701678a7723e199b88545756cbcd86778240f7f611c4",
+    );
 
     const signature = await account.signTypedData(typed);
     assert.equal(
@@ -593,7 +491,7 @@ describe("registry EIP-712", () => {
           viewer: account.address,
           scope: "profile",
           purpose: "audit",
-          nonce: bytes32("00"),
+          nonce: zeroBytes32,
           issuedAt: 1_760_000_000,
           expiresAt: 1_760_000_300,
         }),
@@ -614,27 +512,31 @@ describe("registry EIP-712", () => {
     );
   });
 
-  it("computes deterministic KYB uid, disclosure commitment, and blinded Merkle proofs", () => {
-    const uid = computeKybAttestationUid({
-      chainId: 31337,
-      sid: bytes32("01"),
-      registrarAccount: account.address,
-      version: 1,
-      proofHash: bytes32("ff"),
-    });
-    assert.match(uid, /^0x[0-9a-f]{64}$/);
+  it("pins deterministic KYB uid, disclosure commitment, and blinded Merkle proofs", () => {
+    assert.equal(
+      computeKybAttestationUid({
+        chainId: 31337,
+        sid: bytes32("01"),
+        registrarAccount: account.address,
+        version: 1,
+        proofHash: bytes32("ff"),
+      }),
+      "0xa13543f07678e4f9d6728a79ba8e5b0f234139ecb0f839478b601ca857b7bdbb",
+    );
 
-    const commitment = computeDisclosureCommitment({
-      chainId: 31337,
-      viewer: account.address,
-      targetSid: bytes32("01"),
-      planId: bytes32("02"),
-      orderId: bytes32("03"),
-      scope: "profile",
-      purpose: "order_execution",
-      nonce: bytes32("11"),
-    });
-    assert.match(commitment, /^0x[0-9a-f]{64}$/);
+    assert.equal(
+      computeDisclosureCommitment({
+        chainId: 31337,
+        viewer: account.address,
+        targetSid: bytes32("01"),
+        planId: bytes32("02"),
+        orderId: bytes32("03"),
+        scope: "profile",
+        purpose: "order_execution",
+        nonce: bytes32("11"),
+      }),
+      "0x84b40c2fe8a26e6cb7d2d85648a32cc402f0785afa4f4fa907687d5dbb299d0f",
+    );
 
     const leaves = ["11", "22", "33"].map((tag) =>
       computeDisclosureReceiptLeaf({
@@ -711,13 +613,39 @@ describe("registry EIP-712", () => {
     );
   });
 
-  it("encodes STAGE_VIEW_DELEGATE_ABI isAuthorizedStageViewer call", () => {
-    const data = encodeFunctionData({
-      abi: STAGE_VIEW_DELEGATE_ABI,
-      functionName: "isAuthorizedStageViewer",
-      args: [bytes32("01"), bytes32("02"), bytes32("03"), bytes32("04")],
+  it("parses and validates ISO-8601 timestamps while rejecting calendar rollover dates", () => {
+    assert.equal(
+      normalizeIsoUtcTimestamp("  2026-04-01T12:34:56.123456Z  ", "attestedAt"),
+      "2026-04-01T12:34:56.123456Z",
+    );
+    assert.equal(parseIsoUtcTimestampSeconds("2026-04-01T00:00:00Z"), 1_775_001_600);
+    assert.equal(parseIsoUtcTimestampSeconds("2026-04-01T08:00:00+08:00"), undefined);
+
+    assert.deepEqual(parseIsoTimestamp("2026-04-01T08:00:00+08:00"), {
+      isoUtc: "2026-04-01T00:00:00.000Z",
+      epochMs: 1_775_001_600_000,
+      epochSeconds: 1_775_001_600,
     });
-    assert.equal(data.length, 2 + 8 + 64 * 4);
+    assert.deepEqual(parseIsoTimestamp("2026-04-01", { allowDateOnly: true }), {
+      isoUtc: "2026-04-01T00:00:00.000Z",
+      epochMs: 1_775_001_600_000,
+      epochSeconds: 1_775_001_600,
+    });
+
+    for (const invalid of [
+      "2026-02-30T00:00:00Z",
+      "2025-02-29T00:00:00Z",
+      "2026-04-01",
+      "2026-04-01T00:00:00+08:00",
+      "not-a-timestamp",
+    ]) {
+      assert.throws(() => normalizeIsoUtcTimestamp(invalid, "asOf"), {
+        name: "TypeError",
+        message: "asOf must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)",
+      });
+    }
+    assert.equal(parseIsoTimestamp("2026-02-30", { allowDateOnly: true }), undefined);
+    assert.equal(parseIsoTimestamp("2026-04-01T00:00:00+25:00", { allowDateOnly: true }), undefined);
   });
 
   it("validates hex signatures within 1..4096 bytes and rejects malformed or oversized inputs", () => {

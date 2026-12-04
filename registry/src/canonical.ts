@@ -1,6 +1,6 @@
-// Registry input canonicalization: EIP-712 field/key normalization is single-sourced
-// in @zhixu-store/contract; this module translates registry error types,
-// enforces text byte bounds, and checks the ECDSA/EIP-1271 signature format.
+// Registry input canonicalization: EIP-712 field/key normalization and ISO-8601 UTC
+// validation are single-sourced in @zhixu-store/contract; this module translates registry
+// error types, enforces text byte bounds, and checks the ECDSA/EIP-1271 signature format.
 
 import type { Address, Hex } from "viem";
 import {
@@ -9,6 +9,7 @@ import {
   computeDisclosureReceiptLeaf,
   isValidHexSignature,
   normalizeDisclosureRequestTypedDataInput,
+  normalizeIsoUtcTimestamp,
   normalizeSupplierKybAttestationRecordTypedDataInput,
   normalizeSupplierProfileRecordTypedDataInput,
   normalizeSupplierProfileVisibility,
@@ -34,7 +35,6 @@ import type {
   ListLatestZhixuRecordsQuery,
   ListStoreSupplierSidsQuery,
   ListSupplierKybAttestationsQuery,
-  ListSupplierProfileHistoryQuery,
   ListUnanchoredDisclosureReceiptsQuery,
   ListZhixuAttestationsQuery,
   MarkDisclosureReceiptsAnchoredInput,
@@ -50,8 +50,6 @@ import type {
 } from "./types.js";
 
 const UNSIGNED_DECIMAL_PATTERN = /^\d+$/;
-const ISO_8601_UTC_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
 
 export const REGISTRY_MAX_TEXT_BYTES = 2_048;
 export const REGISTRY_MAX_RULES_JSON_BYTES = 65_536;
@@ -147,18 +145,17 @@ export function normalizeListLatestZhixuRecordsQuery(query: ListLatestZhixuRecor
 export function normalizeZhixuAttestationRecordFields(
   fields: ZhixuAttestationRecordFields
 ): NormalizedZhixuAttestationRecordTypedDataInput {
-  const normalized = asRegistryValidation(() =>
-    normalizeZhixuAttestationRecordTypedDataInput(fields)
-  );
+  const normalized = asRegistryValidation(() => {
+    const out = normalizeZhixuAttestationRecordTypedDataInput(fields);
+    normalizeIsoUtcTimestamp(out.attestedAt, "attestedAt");
+    if (out.expiresAt !== undefined) {
+      normalizeIsoUtcTimestamp(out.expiresAt, "expiresAt");
+    }
+    return out;
+  });
   assertTextBounds(normalized.attesterName, "attesterName");
   assertTextBounds(normalized.level, "level");
-  assertTextBounds(normalized.attestedAt, "attestedAt");
-  assertTextBounds(normalized.expiresAt, "expiresAt");
   assertTextBounds(normalized.proofUri, "proofUri");
-  normalizeOptionalIsoUtcTimestamp(normalized.attestedAt, "attestedAt");
-  if (normalized.expiresAt !== undefined) {
-    normalizeOptionalIsoUtcTimestamp(normalized.expiresAt, "expiresAt");
-  }
   return normalized;
 }
 
@@ -167,7 +164,6 @@ export function normalizeListZhixuAttestationsQuery(query: ListZhixuAttestations
   readonly planId?: Hex;
   readonly planIds?: readonly Hex[];
   readonly planHash?: Hex;
-  readonly attesterAccount?: Address;
   readonly attesterAccounts?: readonly Address[];
   readonly asOf?: string;
   readonly latestPerPair: boolean;
@@ -188,10 +184,6 @@ export function normalizeListZhixuAttestationsQuery(query: ListZhixuAttestations
       query.planHash !== undefined
         ? normalizeZhixuRegistryBytes32(query.planHash, "planHash")
         : undefined;
-    const attesterAccount =
-      query.attesterAccount !== undefined
-        ? normalizeZhixuRegistryAddress(query.attesterAccount, "attesterAccount")
-        : undefined;
     const attesterAccounts = normalizeOptionalAddressList(
       query.attesterAccounts,
       "attesterAccounts",
@@ -205,7 +197,6 @@ export function normalizeListZhixuAttestationsQuery(query: ListZhixuAttestations
       ...(planId !== undefined ? { planId } : {}),
       ...(planIds !== undefined ? { planIds } : {}),
       ...(planHash !== undefined ? { planHash } : {}),
-      ...(attesterAccount !== undefined ? { attesterAccount } : {}),
       ...(attesterAccounts !== undefined ? { attesterAccounts } : {}),
       ...(asOf !== undefined ? { asOf } : {}),
       latestPerPair,
@@ -249,22 +240,6 @@ export function normalizeSupplierProfileLookupKey(key: SupplierProfileLookupKey)
   });
 }
 
-export function normalizeListSupplierProfileHistoryQuery(
-  query: ListSupplierProfileHistoryQuery
-): {
-  readonly chainId: number;
-  readonly sid: Hex;
-  readonly registeredBy?: Address;
-  readonly limit: number;
-} {
-  const key = normalizeSupplierProfileLookupKey(query);
-  const limit = normalizeQueryLimit(query.limit);
-  return {
-    ...key,
-    limit,
-  };
-}
-
 export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSupplierProfilesQuery): {
   readonly chainId: number;
   readonly sids?: readonly Hex[];
@@ -278,7 +253,7 @@ export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSuppli
 } {
   return asRegistryValidation(() => {
     const chainId = normalizeZhixuRegistryChainId(query.chainId);
-    const sids = normalizeOptionalSidList(query.sids);
+    const sids = normalizeOptionalBytes32List(query.sids, "sids", REGISTRY_MAX_QUERY_SIDS);
     const registeredBy =
       query.registeredBy !== undefined
         ? normalizeZhixuRegistryAddress(query.registeredBy, "registeredBy")
@@ -323,7 +298,7 @@ export interface ValidatedVisibilityPolicyRecordInput
   readonly signature: Hex;
 }
 
-export function normalizeVisibilityPolicyRecordFields(
+function normalizeVisibilityPolicyRecordFields(
   fields: VisibilityPolicyRecordFields
 ): NormalizedVisibilityPolicyRecordTypedDataInput {
   if (fields === null || typeof fields !== "object" || Array.isArray(fields)) {
@@ -425,16 +400,7 @@ export function normalizeDisclosureReceiptRecordInput(input: DisclosureReceiptRe
     })
   );
   assertTextBounds(req.purpose, "purpose");
-  const viewerSid = asRegistryValidation(() =>
-    normalizeZhixuRegistryBytes32(input.viewerSid, "viewerSid")
-  );
-  const disclosedSids = asRegistryValidation(() =>
-    normalizeDisclosedSids(input.disclosedSids)
-  );
-  const disclosedHash = asRegistryValidation(() =>
-    normalizeZhixuRegistryBytes32(input.disclosedHash, "disclosedHash")
-  );
-  const salt = asRegistryValidation(() => normalizeZhixuRegistryBytes32(input.salt, "salt"));
+  const disclosedSids = asRegistryValidation(() => normalizeDisclosedSids(input.disclosedSids));
   const viewerSignature = requireSignature(input.viewerSignature);
   let policyVersion: number | undefined;
   if (input.policyVersion !== undefined) {
@@ -459,29 +425,29 @@ export function normalizeDisclosureReceiptRecordInput(input: DisclosureReceiptRe
   const receiptId = asRegistryValidation(() =>
     computeDisclosureReceiptLeaf({
       chainId: req.chainId,
-      viewerSid,
+      viewerSid: input.viewerSid,
       targetSid: req.targetSid,
       planId: req.planId,
       orderId: req.orderId,
       scope: req.scope,
-      disclosedHash,
+      disclosedHash: input.disclosedHash,
       nonce: req.nonce,
-      salt,
+      salt: input.salt,
     })
   );
   return {
     receiptId,
     chainId: req.chainId,
     viewerAccount: req.viewer,
-    viewerSid,
+    viewerSid: input.viewerSid.toLowerCase() as Hex,
     targetSid: req.targetSid,
     disclosedSids,
     planId: req.planId,
     orderId: req.orderId,
     scope: req.scope,
     purpose: req.purpose,
-    disclosedHash,
-    salt,
+    disclosedHash: input.disclosedHash.toLowerCase() as Hex,
+    salt: input.salt.toLowerCase() as Hex,
     nonce: req.nonce,
     issuedAt: req.issuedAt,
     expiresAt: req.expiresAt,
@@ -589,18 +555,17 @@ export function normalizeMarkDisclosureReceiptsAnchoredInput(
 export function normalizeSupplierKybAttestationRecordFields(
   fields: SupplierKybAttestationRecordFields
 ): NormalizedSupplierKybAttestationRecordTypedDataInput {
-  const normalized = asRegistryValidation(() =>
-    normalizeSupplierKybAttestationRecordTypedDataInput(fields)
-  );
+  const normalized = asRegistryValidation(() => {
+    const out = normalizeSupplierKybAttestationRecordTypedDataInput(fields);
+    normalizeIsoUtcTimestamp(out.attestedAt, "attestedAt");
+    if (out.expiresAt !== undefined) {
+      normalizeIsoUtcTimestamp(out.expiresAt, "expiresAt");
+    }
+    return out;
+  });
   assertTextBounds(normalized.registrarName, "registrarName");
   assertTextBounds(normalized.level, "level");
-  assertTextBounds(normalized.attestedAt, "attestedAt");
-  assertTextBounds(normalized.expiresAt, "expiresAt");
   assertTextBounds(normalized.proofUri, "proofUri");
-  normalizeOptionalIsoUtcTimestamp(normalized.attestedAt, "attestedAt");
-  if (normalized.expiresAt !== undefined) {
-    normalizeOptionalIsoUtcTimestamp(normalized.expiresAt, "expiresAt");
-  }
   return normalized;
 }
 
@@ -608,9 +573,7 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
   readonly chainId: number;
   readonly sid?: Hex;
   readonly sids?: readonly Hex[];
-  readonly registrarAccount?: Address;
   readonly registrarAccounts?: readonly Address[];
-  readonly asOf?: string;
   readonly latestPerPair: boolean;
   readonly limit: number;
 } {
@@ -618,29 +581,33 @@ export function normalizeListSupplierKybAttestationsQuery(query: ListSupplierKyb
     const chainId = normalizeZhixuRegistryChainId(query.chainId);
     const sid =
       query.sid !== undefined ? normalizeZhixuRegistryBytes32(query.sid, "sid") : undefined;
-    const sids = normalizeOptionalSidList(query.sids);
-    const registrarAccount =
-      query.registrarAccount !== undefined
-        ? normalizeZhixuRegistryAddress(query.registrarAccount, "registrarAccount")
-        : undefined;
-    const registrarAccounts = normalizeOptionalRegistrarAccountList(query.registrarAccounts);
-    const asOf = normalizeOptionalIsoUtcTimestamp(query.asOf, "asOf");
+    const sids = normalizeOptionalBytes32List(query.sids, "sids", REGISTRY_MAX_QUERY_SIDS);
+    const registrarAccounts = normalizeOptionalAddressList(
+      query.registrarAccounts,
+      "registrarAccounts",
+      REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS
+    );
     const latestPerPair = normalizeOptionalBoolean(query.latestPerPair, "latestPerPair");
     const limit = normalizeQueryLimit(query.limit);
     return {
       chainId,
       ...(sid !== undefined ? { sid } : {}),
       ...(sids !== undefined ? { sids } : {}),
-      ...(registrarAccount !== undefined ? { registrarAccount } : {}),
       ...(registrarAccounts !== undefined ? { registrarAccounts } : {}),
-      ...(asOf !== undefined ? { asOf } : {}),
       latestPerPair,
       limit,
     };
   });
 }
 
-export function normalizeQueryLimit(limit: number | undefined): number {
+export function requireSignature(value: string): Hex {
+  if (!isValidHexSignature(value)) {
+    throw new RegistrySignatureError("signature must be a valid hex signature");
+  }
+  return value.toLowerCase() as Hex;
+}
+
+function normalizeQueryLimit(limit: number | undefined): number {
   if (limit === undefined) {
     return REGISTRY_DEFAULT_QUERY_LIMIT;
   }
@@ -652,44 +619,9 @@ export function normalizeQueryLimit(limit: number | undefined): number {
   return limit;
 }
 
-export function requireSignature(value: string): Hex {
-  if (!isValidHexSignature(value)) {
-    throw new RegistrySignatureError("signature must be a valid hex signature");
-  }
-  return value.toLowerCase() as Hex;
-}
-
 function normalizeDisclosedSids(sids: readonly string[] | undefined): readonly Hex[] {
-  if (sids === undefined) {
-    return [];
-  }
-  if (!Array.isArray(sids)) {
-    throw new TypeError("disclosedSids must be an array of 32-byte hex values");
-  }
-  if (sids.length > REGISTRY_MAX_QUERY_SIDS) {
-    throw new RegistryValidationError(
-      `disclosedSids must contain at most ${REGISTRY_MAX_QUERY_SIDS} items`,
-    );
-  }
-  const unique = new Set<Hex>();
-  for (let i = 0; i < sids.length; i += 1) {
-    unique.add(normalizeZhixuRegistryBytes32(sids[i]!, `disclosedSids[${i}]`));
-  }
-  return [...unique].sort();
-}
-
-function normalizeOptionalSidList(sids: readonly string[] | undefined): readonly Hex[] | undefined {
-  return normalizeOptionalBytes32List(sids, "sids", REGISTRY_MAX_QUERY_SIDS);
-}
-
-function normalizeOptionalRegistrarAccountList(
-  accounts: readonly string[] | undefined
-): readonly Address[] | undefined {
-  return normalizeOptionalAddressList(
-    accounts,
-    "registrarAccounts",
-    REGISTRY_MAX_QUERY_REGISTRAR_ACCOUNTS
-  );
+  const list = normalizeOptionalBytes32List(sids, "disclosedSids", REGISTRY_MAX_QUERY_SIDS);
+  return list !== undefined ? [...list].sort() : [];
 }
 
 function normalizeOptionalBytes32List(
@@ -831,46 +763,7 @@ function normalizeOptionalIsoUtcTimestamp(
     throw new RegistryValidationError(`${field} must be an ISO-8601 UTC timestamp string`);
   }
   const trimmed = value.trim();
-  if (trimmed.length === 0) {
-    return undefined;
-  }
-  const match = ISO_8601_UTC_PATTERN.exec(trimmed);
-  if (!match) {
-    throw new RegistryValidationError(
-      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
-    );
-  }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = Number(match[6]);
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59
-  ) {
-    throw new RegistryValidationError(
-      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
-    );
-  }
-  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  if (
-    Number.isNaN(date.getTime()) ||
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    throw new RegistryValidationError(
-      `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
-    );
-  }
-  return trimmed;
+  return trimmed.length > 0 ? normalizeIsoUtcTimestamp(trimmed, field) : undefined;
 }
 
 function optionalFilterText(value: string | undefined, field: string): string | undefined {
@@ -907,7 +800,7 @@ function assertTextBounds(value: string | undefined, field: string): void {
 }
 
 function utf8Length(value: string): number {
-  return new TextEncoder().encode(value).length;
+  return Buffer.byteLength(value, "utf8");
 }
 
 function asRegistryValidation<T>(run: () => T): T {

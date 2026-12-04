@@ -15,6 +15,7 @@ import type {
   ChainReadFreshnessOptions,
 } from "@uvp-eth/uvp-client/chain-read";
 import {
+  MAX_DISCLOSURE_TTL_SECONDS,
   StoreReadContractError,
   UVP_DISCLOSURE_REQUEST_HEADER,
   ZERO_BYTES32,
@@ -28,7 +29,6 @@ import {
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,
   type VerifiedDisclosureRequest,
-  type VisibilityPolicyRecord,
 } from "@zhixu-store/registry";
 import {
   lookupSupplierByAccount,
@@ -36,12 +36,18 @@ import {
   type StageViewDelegateChecker,
   type StoreApiRequest,
   type StoreApiResponse,
+  type StoreRouteContext,
 } from "./route-context.js";
 
-export const MAX_DISCLOSURE_TTL_SECONDS = 3_600;
 const MAX_DISCLOSURE_PURPOSE_BYTES = 2_048;
 
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+={0,2}$/;
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+const EMPTY_VISIBILITY: ResolvedOrderVisibility = {
+  authorizedSids: EMPTY_SET,
+  commitmentRequiredSids: EMPTY_SET,
+};
 
 export interface AuthenticatedDisclosureRequest {
   readonly chainId: number;
@@ -190,7 +196,6 @@ export async function authenticateDisclosureRequestHeader(params: {
     params.freshness,
   );
   const requesterSid = requesterSupplier?.sid;
-  const requesterActive = requesterSupplier?.onChainStatus === "active";
 
   let verifiedRequest: VerifiedDisclosureRequest;
   try {
@@ -208,7 +213,7 @@ export async function authenticateDisclosureRequestHeader(params: {
         expiresAt: token.expiresAt,
       },
       token.signature,
-      requesterActive && params.eip1271Verifier !== undefined
+      requesterSupplier !== undefined && params.eip1271Verifier !== undefined
         ? { eip1271Verifier: params.eip1271Verifier }
         : undefined,
     );
@@ -241,7 +246,7 @@ export async function authenticateDisclosureRequestHeader(params: {
   };
 }
 
-export function planDefaultSupplierForStage(
+function planDefaultSupplierForStage(
   plan: ChainOnChainPlan | undefined,
   stageId: Hex,
 ): Hex | undefined {
@@ -259,7 +264,7 @@ export function planDefaultSupplierForStage(
   return supplierId;
 }
 
-export function planMatchesOrder(
+function planMatchesOrder(
   plan: ChainOnChainPlan | undefined,
   order: Pick<ChainOrderProjection, "planId" | "planHash">,
 ): plan is ChainOnChainPlan {
@@ -281,32 +286,32 @@ export interface ResolvedOrderVisibility {
   readonly policyVersion?: number;
 }
 
-export async function resolveAuthorizedSupplierSids(params: {
-  readonly order: ChainOrderProjection;
-  readonly plan: ChainOnChainPlan | undefined;
-  readonly requesterSupplier: ChainOnChainSupplier | undefined;
-  readonly policy: VisibilityPolicyRecord | undefined;
-  readonly chainReadClient: ChainReadClient;
-  readonly freshness?: ChainReadFreshnessOptions;
-  readonly stageViewDelegateChecker?: StageViewDelegateChecker;
-}): Promise<ResolvedOrderVisibility> {
+export async function resolveOrderVisibility(
+  context: StoreRouteContext,
+  requesterSupplier: ChainOnChainSupplier | undefined,
+  order: ChainOrderProjection | undefined,
+  freshness?: ChainReadFreshnessOptions,
+): Promise<ResolvedOrderVisibility> {
+  if (!requesterSupplier || !order) {
+    return EMPTY_VISIBILITY;
+  }
+  const plan = await context.chainReadClient.getPlan(order.planId, freshness);
+  if (!planMatchesOrder(plan, order) || !plan.publisher) {
+    return EMPTY_VISIBILITY;
+  }
+  const planHash = order.planHash ?? plan.planHash;
+  const policy = await context.registry.getLatestVisibilityPolicy({
+    chainId: order.chainId,
+    planId: order.planId,
+    planHash,
+    registeredBy: plan.publisher,
+  });
+  if (!policy || policy.registeredBy.toLowerCase() !== plan.publisher.toLowerCase()) {
+    return EMPTY_VISIBILITY;
+  }
+
   const authorized = new Set<string>();
   const commitmentRequired = new Set<string>();
-  const { order, plan, requesterSupplier, policy } = params;
-  if (
-    !requesterSupplier ||
-    requesterSupplier.onChainStatus !== "active" ||
-    !policy ||
-    !planMatchesOrder(plan, order)
-  ) {
-    return { authorizedSids: authorized, commitmentRequiredSids: commitmentRequired };
-  }
-
-  const planPublisher = plan.publisher;
-  if (!planPublisher || policy.registeredBy.toLowerCase() !== planPublisher.toLowerCase()) {
-    return { authorizedSids: authorized, commitmentRequiredSids: commitmentRequired };
-  }
-
   const requesterSid = requesterSupplier.sid;
   const normalizedRequesterSid = requesterSid.toLowerCase();
   const stageSupplierCache = new Map<string, ChainOnChainSupplier | undefined>();
@@ -318,11 +323,11 @@ export async function resolveAuthorizedSupplierSids(params: {
       viewerStageId: rule.viewerStageId,
       requesterSid,
       normalizedRequesterSid,
-      chainReadClient: params.chainReadClient,
-      ...(params.freshness ? { freshness: params.freshness } : {}),
+      chainReadClient: context.chainReadClient,
+      ...(freshness ? { freshness } : {}),
       stageSupplierCache,
-      ...(params.stageViewDelegateChecker
-        ? { stageViewDelegateChecker: params.stageViewDelegateChecker }
+      ...(context.stageViewDelegateChecker
+        ? { stageViewDelegateChecker: context.stageViewDelegateChecker }
         : {}),
     });
     if (!viewerMatched) {
@@ -342,13 +347,10 @@ export async function resolveAuthorizedSupplierSids(params: {
     }
   }
 
-  const policyVersion =
-    authorized.size > 0 && policy.version !== undefined ? policy.version : undefined;
-
   return {
     authorizedSids: authorized,
     commitmentRequiredSids: commitmentRequired,
-    ...(policyVersion !== undefined ? { policyVersion } : {}),
+    ...(authorized.size > 0 ? { policyVersion: policy.version } : {}),
   };
 }
 
@@ -404,7 +406,7 @@ async function isViewerAuthorizedForStage(params: {
     stageSupplier = await params.chainReadClient.getSupplier(supplierId, params.freshness);
     params.stageSupplierCache.set(cacheKey, stageSupplier);
   }
-  if (!stageSupplier || stageSupplier.onChainStatus !== "active") {
+  if (!stageSupplier) {
     return false;
   }
   try {

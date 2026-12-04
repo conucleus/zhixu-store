@@ -12,25 +12,31 @@ import {
   normalizeBytes32,
 } from "@uvp-eth/protocol-bindings";
 import {
-  ZERO_ADDRESS,
   ZERO_BYTES32,
   normalizeZhixuRegistryChainId,
   type StoreSupplierKybAttestation,
   type StoreSupplierProfile,
 } from "@zhixu-store/contract";
 import type { Address, Hex } from "viem";
+import { validateHttpBaseUrl } from "../shared/http-read.js";
 import {
   computeLatestSignedRevocationVersionByCa,
   isAttestationActiveAtAsOf,
   isSupersededBySignedRevocation,
-  verifySupplierKybAttestation,
+  parsePositiveDecimalBigInt,
+  resolveAnchorConfig,
   verifySupplierKybAttestationCrypto,
+  verifySupplierKybAttestationWithCrypto,
   verifySupplierProfile,
+  type AttestationCryptoVerificationResult,
   type SupplierKybAttestationVerificationResult,
   type SupplierProfileVerificationResult,
   type VerifyComplianceOptions,
 } from "../store-read/verify.js";
 import {
+  compareAttestations,
+  dedupeAndSortSignedRecords,
+  invalidStoreResponseError,
   resolveFederatedStores,
   toFederatedStoreError,
   type FederatedStoreError,
@@ -129,22 +135,6 @@ export interface OpenOnboardingFlowParams extends BuildOnboardingUrlParams {
   readonly onRefreshSignal?: () => void;
 }
 
-function parseHttpUrl(raw: string, errorCode: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw.trim());
-  } catch {
-    throw new TypeError(errorCode);
-  }
-  if (
-    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-    parsed.hostname.length === 0
-  ) {
-    throw new TypeError(errorCode);
-  }
-  return parsed;
-}
-
 export async function getSupplierOnboardingState(
   params: GetSupplierOnboardingStateParams,
 ): Promise<SupplierOnboardingState> {
@@ -166,42 +156,6 @@ export async function getSupplierOnboardingState(
   }
 
   return { account, sid, status: "registered" };
-}
-
-function compareProfilesDescending(
-  left: StoreSupplierProfile,
-  right: StoreSupplierProfile,
-): number {
-  if (left.version !== right.version) {
-    return right.version - left.version;
-  }
-  if (left.createdAt !== right.createdAt) {
-    return right.createdAt.localeCompare(left.createdAt);
-  }
-  return left.signature.toLowerCase().localeCompare(right.signature.toLowerCase());
-}
-
-const DECIMAL_RE = /^[0-9]+$/u;
-
-function kybDedupeKey(attestation: StoreSupplierKybAttestation): string {
-  return attestation.attestationUid.toLowerCase();
-}
-
-function hasPositiveOnChainRevokedAt(attestation: StoreSupplierKybAttestation): boolean {
-  return (
-    attestation.onChainRevokedAt !== undefined &&
-    DECIMAL_RE.test(attestation.onChainRevokedAt) &&
-    BigInt(attestation.onChainRevokedAt) > 0n
-  );
-}
-
-function profileDedupeKey(profile: StoreSupplierProfile): string {
-  return [
-    String(profile.version),
-    profile.registeredBy.toLowerCase(),
-    profile.createdAt,
-    profile.signature.toLowerCase(),
-  ].join(":");
 }
 
 export async function getSupplierKybTrustState(
@@ -236,7 +190,7 @@ export async function getSupplierKybTrustState(
   const storeErrors: FederatedStoreError[] = [];
   let reachableStoreCount = 0;
   const observedAccounts = new Set<Address>();
-  const profilesByKey = new Map<string, StoreSupplierProfile>();
+  const profileCandidates: StoreSupplierProfile[] = [];
   const kybCopiesByUid = new Map<string, StoreSupplierKybAttestation[]>();
 
   const readOptions =
@@ -273,26 +227,26 @@ export async function getSupplierKybTrustState(
     }
 
     if (projection.chainId !== chainId) {
-      storeErrors.push({
-        storeIndex: response.store.storeIndex,
-        storeId: response.store.storeId,
-        operation: "getSupplier",
-        sid,
-        code: "invalid_response",
-        message: `store returned supplier projection for chainId ${projection.chainId}, expected ${chainId}`,
-      });
+      storeErrors.push(
+        invalidStoreResponseError({
+          store: response.store,
+          operation: "getSupplier",
+          sid,
+          message: `store returned supplier projection for chainId ${projection.chainId}, expected ${chainId}`,
+        }),
+      );
       continue;
     }
 
     if (projection.sid.toLowerCase() !== sid) {
-      storeErrors.push({
-        storeIndex: response.store.storeIndex,
-        storeId: response.store.storeId,
-        operation: "getSupplier",
-        sid,
-        code: "invalid_response",
-        message: `store returned mismatched sid ${projection.sid}, expected ${sid}`,
-      });
+      storeErrors.push(
+        invalidStoreResponseError({
+          store: response.store,
+          operation: "getSupplier",
+          sid,
+          message: `store returned mismatched sid ${projection.sid}, expected ${sid}`,
+        }),
+      );
       continue;
     }
 
@@ -303,14 +257,11 @@ export async function getSupplierKybTrustState(
     }
 
     if (projection.profile !== undefined) {
-      const key = profileDedupeKey(projection.profile);
-      if (!profilesByKey.has(key)) {
-        profilesByKey.set(key, projection.profile);
-      }
+      profileCandidates.push(projection.profile);
     }
 
     for (const kyb of projection.kybAttestations) {
-      const uidKey = kybDedupeKey(kyb);
+      const uidKey = kyb.attestationUid.toLowerCase();
       const list = kybCopiesByUid.get(uidKey);
       if (list === undefined) {
         kybCopiesByUid.set(uidKey, [kyb]);
@@ -323,8 +274,7 @@ export async function getSupplierKybTrustState(
   const resolvedAccount: Address | undefined =
     explicitAccount ?? (observedAccounts.size === 1 ? [...observedAccounts][0] : undefined);
 
-  const profileVerifyOptions: VerifyComplianceOptions | undefined = params.verifyOptions;
-  const sortedProfiles = [...profilesByKey.values()].sort(compareProfilesDescending);
+  const sortedProfiles = dedupeAndSortSignedRecords(profileCandidates);
   let selectedProfile: StoreSupplierProfile | undefined;
   let selectedProfileVerification: SupplierProfileVerificationResult | undefined;
 
@@ -336,30 +286,28 @@ export async function getSupplierKybTrustState(
         ...(resolvedAccount !== undefined ? { account: resolvedAccount } : {}),
         profile: candidate,
       },
-      profileVerifyOptions,
+      params.verifyOptions,
     );
-    if (selectedProfileVerification === undefined) {
-      selectedProfileVerification = verification;
-    }
     if (verification.valid) {
       selectedProfile = candidate;
       selectedProfileVerification = verification;
       break;
     }
+    selectedProfileVerification ??= verification;
   }
 
-  const hasLightRpcAnchor = Boolean(
-    params.verifyOptions?.publicClient &&
-      params.verifyOptions?.anchorAddress !== undefined &&
-      params.verifyOptions.anchorAddress.toLowerCase() !== ZERO_ADDRESS,
-  );
-
+  const hasLightRpcAnchor = resolveAnchorConfig(params.verifyOptions) !== undefined;
   const sortedUidEntries = [...kybCopiesByUid.entries()].sort(([leftUid], [rightUid]) =>
     leftUid.localeCompare(rightUid),
   );
 
-  const mergedKybs: StoreSupplierKybAttestation[] = await Promise.all(
-    sortedUidEntries.map(async ([, copies]) => {
+  interface SelectedKybCopy {
+    readonly attestation: StoreSupplierKybAttestation;
+    readonly crypto: AttestationCryptoVerificationResult;
+  }
+
+  const mergedKybs: SelectedKybCopy[] = await Promise.all(
+    sortedUidEntries.map(async ([, copies]): Promise<SelectedKybCopy> => {
       const cryptoEvaluated = await Promise.all(
         copies.map(async (copy) => ({
           attestation: copy,
@@ -373,35 +321,38 @@ export async function getSupplierKybTrustState(
         ({ crypto }) => crypto.uidValid && crypto.signatureValid,
       );
       if (validCopies.length === 0) {
-        return copies[0]!;
+        return cryptoEvaluated[0]!;
       }
 
       const signedRevocation = validCopies.find(
         ({ crypto }) => crypto.signedStatus === "revoked",
       );
       if (signedRevocation !== undefined) {
-        return signedRevocation.attestation;
+        return signedRevocation;
       }
 
       if (hasLightRpcAnchor) {
-        const base = validCopies[0]!.attestation;
-        const { onChainRevokedAt: _ignored, ...rest } = base;
-        return { ...rest, status: "attested" as const };
+        const base = validCopies[0]!;
+        const { onChainRevokedAt: _ignored, ...rest } = base.attestation;
+        return {
+          attestation: { ...rest, status: "attested" as const },
+          crypto: base.crypto,
+        };
       }
 
-      let earliestRevokedCopy: StoreSupplierKybAttestation | undefined;
+      let earliestRevoked: SelectedKybCopy | undefined;
       let earliestRevokedAt: bigint | undefined;
-      for (const { attestation } of validCopies) {
-        if (!hasPositiveOnChainRevokedAt(attestation)) {
+      for (const entry of validCopies) {
+        const ts = parsePositiveDecimalBigInt(entry.attestation.onChainRevokedAt);
+        if (ts === undefined) {
           continue;
         }
-        const ts = BigInt(attestation.onChainRevokedAt!);
         if (earliestRevokedAt === undefined || ts < earliestRevokedAt) {
           earliestRevokedAt = ts;
-          earliestRevokedCopy = attestation;
+          earliestRevoked = entry;
         }
       }
-      return earliestRevokedCopy ?? validCopies[0]!.attestation;
+      return earliestRevoked ?? validCopies[0]!;
     }),
   );
 
@@ -411,42 +362,29 @@ export async function getSupplierKybTrustState(
     ...(params.asOf !== undefined ? { asOf: params.asOf } : {}),
   };
 
-  const sortedKybs = mergedKybs.sort((left, right) => {
-    const uidCmp = left.attestationUid.toLowerCase().localeCompare(right.attestationUid.toLowerCase());
-    if (uidCmp !== 0) {
-      return uidCmp;
-    }
-    if (left.version !== right.version) {
-      return left.version - right.version;
-    }
-    return left.registrarAccount.toLowerCase().localeCompare(right.registrarAccount.toLowerCase());
-  });
+  mergedKybs.sort((left, right) =>
+    compareAttestations(left.attestation, right.attestation, (item) => item.registrarAccount),
+  );
 
   const rawVerified = await Promise.all(
-    sortedKybs.map(async (attestation) => {
-      const verification = await verifySupplierKybAttestation(
-        {
-          chainId,
-          sid,
-          attestation,
-        },
+    mergedKybs.map(async ({ attestation, crypto }) => {
+      const verification = await verifySupplierKybAttestationWithCrypto(
+        { chainId, sid, attestation },
         kybVerifyOptions,
+        crypto,
       );
-      return { attestation, verification };
+      return { attestation, crypto, verification };
     }),
   );
 
   const latestSignedRevocationVersionByRegistrar = computeLatestSignedRevocationVersionByCa(
-    rawVerified.map(({ attestation, verification }) => ({
+    rawVerified.map(({ attestation, crypto }) => ({
       caAddress: attestation.registrarAccount,
       version: attestation.version,
       attestedAt: attestation.attestedAt,
-      signatureValid: verification.signedStatus !== undefined,
-      uidValid:
-        verification.expectedUid !== undefined &&
-        !verification.errors.includes("kyb_uid_mismatch") &&
-        !verification.errors.includes("kyb_uid_invalid"),
-      signedStatus: verification.signedStatus,
+      signatureValid: crypto.signatureValid,
+      uidValid: crypto.uidValid,
+      signedStatus: crypto.signedStatus,
     })),
     params.asOf,
   );
@@ -506,13 +444,10 @@ export async function getSupplierKybTrustState(
 }
 
 export function buildOnboardingUrl(params: BuildOnboardingUrlParams): string {
-  const storeUrl = parseHttpUrl(params.storeOrigin, "invalid_onboarding_store_origin");
-  if (
-    storeUrl.username.length > 0 ||
-    storeUrl.password.length > 0 ||
-    storeUrl.search.length > 0 ||
-    storeUrl.hash.length > 0
-  ) {
+  let storeOriginUrl: URL;
+  try {
+    storeOriginUrl = new URL(validateHttpBaseUrl(params.storeOrigin));
+  } catch {
     throw new TypeError("invalid_onboarding_store_origin");
   }
   if (!Number.isSafeInteger(params.chainId) || params.chainId <= 0) {
@@ -534,11 +469,22 @@ export function buildOnboardingUrl(params: BuildOnboardingUrlParams): string {
   }
 
   if (params.returnTo !== undefined) {
-    const returnUrl = parseHttpUrl(params.returnTo, "invalid_onboarding_return_to");
+    let returnUrl: URL;
+    try {
+      returnUrl = new URL(params.returnTo.trim());
+    } catch {
+      throw new TypeError("invalid_onboarding_return_to");
+    }
+    if (
+      (returnUrl.protocol !== "http:" && returnUrl.protocol !== "https:") ||
+      returnUrl.hostname.length === 0
+    ) {
+      throw new TypeError("invalid_onboarding_return_to");
+    }
     search.set("returnTo", returnUrl.toString());
   }
 
-  return `${storeUrl.origin}/onboarding?${search.toString()}`;
+  return `${storeOriginUrl.origin}/onboarding?${search.toString()}`;
 }
 
 export function openOnboardingFlow(params: OpenOnboardingFlowParams): () => void {

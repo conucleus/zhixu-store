@@ -3,8 +3,6 @@
 // clients for anchorDisclosureRoot and disclosureRootAnchoredAt, and drives
 // runDisclosureAnchorBatch in one-shot (--once) or polling (--interval-ms) mode.
 
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { createPublicClient, createWalletClient, defineChain, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -20,10 +18,15 @@ import {
   type Logger,
 } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@zhixu-store/contract";
-import { PostgresZhixuRegistryStore } from "@zhixu-store/registry";
 import {
+  PostgresZhixuRegistryStore,
+  REGISTRY_MAX_QUERY_LIMIT,
+} from "@zhixu-store/registry";
+import {
+  isDirectRun,
   optionalEnv,
   parseOptionalPositiveInteger,
+  parsePositiveSafeInteger,
   parseRequiredHttpUrl,
   parseRequiredPostgresUrl,
   parseRuntimeEnv,
@@ -38,7 +41,6 @@ import {
 } from "../disclosure-anchor-keeper.js";
 
 const DEFAULT_ANCHOR_INTERVAL_MS = 30_000;
-const MAX_BATCH_SIZE = 1_000;
 
 export interface AnchorKeeperCliConfig {
   readonly runtimeEnvironment: StoreServiceRuntimeEnv;
@@ -58,10 +60,7 @@ export function loadAnchorKeeperConfig(
 ): AnchorKeeperCliConfig {
   const runtimeEnvironment = parseRuntimeEnv(env);
   const registryDatabaseUrl = parseRequiredPostgresUrl(env, "ZHIXU_REGISTRY_DATABASE_URL");
-  const rpcUrl = parseRequiredHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment, {
-    forbidCredentialsAndQuery: false,
-    stripTrailingSlash: false,
-  });
+  const rpcUrl = parseRequiredHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment, false);
   const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
   if (!rawAnchorAddress) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS is required");
@@ -70,7 +69,7 @@ export function loadAnchorKeeperConfig(
     rawAnchorAddress,
     "UVP_COMPLIANCE_ANCHOR_ADDRESS",
   );
-  if (complianceAnchorAddress.toLowerCase() === ZERO_ADDRESS) {
+  if (complianceAnchorAddress === ZERO_ADDRESS) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS must not be the zero address");
   }
   const rawPrivateKey = optionalEnv(env, "ZHIXU_ANCHORER_PRIVATE_KEY");
@@ -92,19 +91,19 @@ export function loadAnchorKeeperConfig(
     }
     if (arg === "--interval-ms" || arg.startsWith("--interval-ms=")) {
       const value = arg === "--interval-ms" ? argv[++i] : arg.slice("--interval-ms=".length);
-      intervalMs = parsePositiveCliInt(value, "--interval-ms");
+      intervalMs = parsePositiveSafeInteger(value, "--interval-ms");
       continue;
     }
     if (arg === "--batch-size" || arg.startsWith("--batch-size=")) {
       const value = arg === "--batch-size" ? argv[++i] : arg.slice("--batch-size=".length);
-      batchSize = parsePositiveCliInt(value, "--batch-size");
+      batchSize = parsePositiveSafeInteger(value, "--batch-size");
       continue;
     }
     throw new ConfigError(`unknown anchor-keeper argument: ${arg}`);
   }
 
-  if (batchSize !== undefined && batchSize > MAX_BATCH_SIZE) {
-    throw new ConfigError(`batch size must be between 1 and ${MAX_BATCH_SIZE}`);
+  if (batchSize !== undefined && batchSize > REGISTRY_MAX_QUERY_LIMIT) {
+    throw new ConfigError(`batch size must be between 1 and ${REGISTRY_MAX_QUERY_LIMIT}`);
   }
 
   return {
@@ -166,7 +165,7 @@ export async function createViemDisclosureAnchorClient(params: {
         functionName: "disclosureRootAnchoredAt",
         args: [account.address, merkleRoot],
       });
-      const anchoredAt = typeof rawAnchoredAt === "bigint" ? Number(rawAnchoredAt) : Number(rawAnchoredAt);
+      const anchoredAt = Number(rawAnchoredAt);
       if (!Number.isSafeInteger(anchoredAt) || anchoredAt <= 0) {
         return undefined;
       }
@@ -310,25 +309,6 @@ export async function runAnchorKeeperCli(
       await ownedPool.end();
     }
   }
-}
-
-function parsePositiveCliInt(raw: string | undefined, flag: string): number {
-  if (!raw || !/^[1-9][0-9]*$/u.test(raw.trim())) {
-    throw new ConfigError(`${flag} must be a positive safe integer`);
-  }
-  const parsed = Number(raw.trim());
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new ConfigError(`${flag} must be a positive safe integer`);
-  }
-  return parsed;
-}
-
-function isDirectRun(metaUrl: string, argv: readonly string[] = process.argv): boolean {
-  const entrypoint = argv[1];
-  if (typeof entrypoint !== "string" || entrypoint.length === 0) {
-    return false;
-  }
-  return metaUrl === pathToFileURL(resolve(entrypoint)).href;
 }
 
 if (isDirectRun(import.meta.url)) {

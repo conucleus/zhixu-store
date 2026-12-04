@@ -1,8 +1,7 @@
-// UVPZhixuRegistry/1 EIP-712 domain、ZhixuRecord/ZhixuAttestationRecord/SupplierProfileRecord/
-// SupplierKybAttestationRecord/VisibilityPolicyRecord/DisclosureRequest 字段表、type hash、
-// 规范化构造、背书 UID 与盲化留痕 Merkle 单源，以及阶段视图委托读 ABI；registry 存储/HTTP/Postgres 不进入本包。
+// UVPZhixuRegistry/1 EIP-712 domain、6 类签名记录字段表/规范化与 typed-data 构造、
+// 背书 UID、盲化留痕 Merkle、ISO-8601 时间戳解析与 EIP-1271 读 ABI 单源；
+// canonical JSON 哈希单向复用 @uvp-eth/protocol-bindings，存储/HTTP/Postgres 不进入本包。
 
-import { canonicalJson } from "@uvp-eth/protocol-bindings";
 import {
   concat,
   encodeAbiParameters,
@@ -13,6 +12,8 @@ import {
   type Address,
   type Hex,
 } from "viem";
+
+export { hashCanonicalJson } from "@uvp-eth/protocol-bindings";
 
 export const ZHIXU_REGISTRY_DOMAIN_NAME = "UVPZhixuRegistry";
 export const ZHIXU_REGISTRY_DOMAIN_VERSION = "1";
@@ -27,6 +28,8 @@ export const DISCLOSURE_REQUEST_PRIMARY_TYPE = "DisclosureRequest";
 export const DISCLOSURE_SCOPES = ["profile", "disclosure_receipts"] as const;
 export type DisclosureScope = (typeof DISCLOSURE_SCOPES)[number];
 
+export const MAX_DISCLOSURE_TTL_SECONDS = 3_600;
+
 export const SUPPLIER_PROFILE_ENTITY_TYPES = ["organization", "individual", "contract"] as const;
 export type SupplierProfileEntityType = (typeof SUPPLIER_PROFILE_ENTITY_TYPES)[number];
 
@@ -35,13 +38,6 @@ export type SupplierProfileVisibility = (typeof SUPPLIER_PROFILE_VISIBILITIES)[n
 
 export const ATTESTATION_STATUSES = ["attested", "revoked"] as const;
 export type AttestationStatus = (typeof ATTESTATION_STATUSES)[number];
-export const SUPPLIER_KYB_ATTESTATION_STATUSES = ATTESTATION_STATUSES;
-export type SupplierKybAttestationStatus = AttestationStatus;
-export type ZhixuAttestationStatus = AttestationStatus;
-
-export const STAGE_VIEW_DELEGATE_ABI = parseAbi([
-  "function isAuthorizedStageViewer(bytes32 planId, bytes32 orderId, bytes32 stageId, bytes32 viewerSid) view returns (bool)",
-]);
 
 export const EIP1271_MAGIC_VALUE = "0x1626ba7e" as const;
 
@@ -163,54 +159,6 @@ export const DISCLOSURE_REQUEST_TYPED_DATA_FIELDS: readonly ZhixuRegistryTypedDa
   { name: "issuedAt", type: "uint256" },
   { name: "expiresAt", type: "uint256" },
 ];
-
-function encodeType(primaryType: string, fields: readonly ZhixuRegistryTypedDataField[]): string {
-  return `${primaryType}(${fields.map((field) => `${field.type} ${field.name}`).join(",")})`;
-}
-
-export const ZHIXU_RECORD_TYPE_HASH: Hex = keccak256(
-  toHex(encodeType(ZHIXU_RECORD_PRIMARY_TYPE, ZHIXU_RECORD_TYPED_DATA_FIELDS)),
-);
-
-export const ZHIXU_ATTESTATION_RECORD_TYPE_HASH: Hex = keccak256(
-  toHex(
-    encodeType(
-      ZHIXU_ATTESTATION_RECORD_PRIMARY_TYPE,
-      ZHIXU_ATTESTATION_RECORD_TYPED_DATA_FIELDS,
-    ),
-  ),
-);
-
-export const SUPPLIER_PROFILE_RECORD_TYPE_HASH: Hex = keccak256(
-  toHex(
-    encodeType(
-      SUPPLIER_PROFILE_RECORD_PRIMARY_TYPE,
-      SUPPLIER_PROFILE_RECORD_TYPED_DATA_FIELDS,
-    ),
-  ),
-);
-
-export const SUPPLIER_KYB_ATTESTATION_RECORD_TYPE_HASH: Hex = keccak256(
-  toHex(
-    encodeType(
-      SUPPLIER_KYB_ATTESTATION_RECORD_PRIMARY_TYPE,
-      SUPPLIER_KYB_ATTESTATION_RECORD_TYPED_DATA_FIELDS,
-    ),
-  ),
-);
-
-export const VISIBILITY_POLICY_RECORD_TYPE_HASH: Hex = keccak256(
-  toHex(
-    encodeType(
-      VISIBILITY_POLICY_RECORD_PRIMARY_TYPE,
-      VISIBILITY_POLICY_RECORD_TYPED_DATA_FIELDS,
-    ),
-  ),
-);
-
-export const DISCLOSURE_REQUEST_TYPE_HASH: Hex = keccak256(
-  toHex(encodeType(DISCLOSURE_REQUEST_PRIMARY_TYPE, DISCLOSURE_REQUEST_TYPED_DATA_FIELDS)),
-);
 
 export interface ZhixuRegistryDomain {
   readonly name: typeof ZHIXU_REGISTRY_DOMAIN_NAME;
@@ -393,7 +341,7 @@ export interface SupplierKybAttestationRecordTypedDataInput {
   readonly registrarSid?: string;
   readonly registrarName: string;
   readonly level: string;
-  readonly status: SupplierKybAttestationStatus | string;
+  readonly status: AttestationStatus | string;
   readonly attestedAt: string;
   readonly expiresAt?: string;
   readonly proofHash: string;
@@ -408,7 +356,7 @@ export interface NormalizedSupplierKybAttestationRecordTypedDataInput {
   readonly registrarSid: Hex;
   readonly registrarName: string;
   readonly level: string;
-  readonly status: SupplierKybAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attestedAt: string;
   readonly expiresAt?: string;
   readonly proofHash: Hex;
@@ -423,7 +371,7 @@ export interface SupplierKybAttestationRecordMessage extends Record<string, unkn
   readonly registrarSid: Hex;
   readonly registrarName: string;
   readonly level: string;
-  readonly status: SupplierKybAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attestedAt: string;
   readonly expiresAt: string;
   readonly proofHash: Hex;
@@ -726,10 +674,14 @@ export function normalizeZhixuAttestationRecordTypedDataInput(
 export function normalizeSupplierProfileRecordTypedDataInput(
   input: SupplierProfileRecordTypedDataInput,
 ): NormalizedSupplierProfileRecordTypedDataInput {
-  const entityType = requireSupplierProfileEntityType(input.entityType);
+  const entityType = requireAllowedValue(
+    input.entityType,
+    SUPPLIER_PROFILE_ENTITY_TYPES,
+    "entityType",
+  );
   const ownerSid =
     entityType === "contract"
-      ? requireNonZeroBytes32(input.ownerSid, "ownerSid")
+      ? requireNonZeroBytes32(input.ownerSid, "ownerSid", " when entityType is contract")
       : optionalBytes32(input.ownerSid, "ownerSid");
   const codeAuditUri = optionalText(input.codeAuditUri, "codeAuditUri");
   const metadataUri = optionalText(input.metadataUri, "metadataUri");
@@ -854,10 +806,7 @@ export function normalizeVisibilityPolicyRecordTypedDataInput(
 }
 
 export function normalizeDisclosureScope(value: string): DisclosureScope {
-  if (value !== "profile" && value !== "disclosure_receipts") {
-    throw new TypeError("scope must be one of: profile, disclosure_receipts");
-  }
-  return value;
+  return requireAllowedValue(value, DISCLOSURE_SCOPES, "scope");
 }
 
 export function normalizeDisclosureRequestTypedDataInput(
@@ -870,10 +819,7 @@ export function normalizeDisclosureRequestTypedDataInput(
   const orderId = optionalBytes32(input.orderId, "orderId");
   const scope = normalizeDisclosureScope(input.scope);
   const purpose = requireText(input.purpose, "purpose");
-  const nonce = normalizeZhixuRegistryBytes32(input.nonce, "nonce");
-  if (nonce === ZERO_BYTES32) {
-    throw new TypeError("nonce must be non-zero");
-  }
+  const nonce = requireNonZeroBytes32(input.nonce, "nonce");
   const issuedAt = requirePositiveSafeInteger(input.issuedAt, "issuedAt");
   const expiresAt = requirePositiveSafeInteger(input.expiresAt, "expiresAt");
   if (expiresAt <= issuedAt) {
@@ -894,9 +840,7 @@ export function normalizeDisclosureRequestTypedDataInput(
 }
 
 const KYB_ATTESTATION_UID_DOMAIN = keccak256(toHex("uvp.kyb.attestation.uid.v1"));
-export const ZHIXU_ATTESTATION_UID_DOMAIN: Hex = keccak256(
-  toHex("uvp.zhixu.attestation.uid.v1"),
-);
+const ZHIXU_ATTESTATION_UID_DOMAIN = keccak256(toHex("uvp.zhixu.attestation.uid.v1"));
 const DISCLOSURE_COMMITMENT_DOMAIN = keccak256(toHex("uvp.disclosure.commitment.v1"));
 const DISCLOSURE_RECEIPT_LEAF_DOMAIN = keccak256(toHex("uvp.disclosure.receipt.leaf.v1"));
 
@@ -995,10 +939,7 @@ export function computeDisclosureCommitment(input: {
   const orderId = optionalBytes32(input.orderId, "orderId");
   const scope = normalizeDisclosureScope(input.scope);
   const purpose = requireText(input.purpose, "purpose");
-  const nonce = normalizeZhixuRegistryBytes32(input.nonce, "nonce");
-  if (nonce === ZERO_BYTES32) {
-    throw new TypeError("nonce must be non-zero");
-  }
+  const nonce = requireNonZeroBytes32(input.nonce, "nonce");
   return keccak256(
     encodeAbiParameters(
       [
@@ -1039,26 +980,14 @@ export function computeDisclosureReceiptLeaf(input: {
   readonly salt: string;
 }): Hex {
   const chainId = normalizeZhixuRegistryChainId(input.chainId);
-  const viewerSid = normalizeZhixuRegistryBytes32(input.viewerSid, "viewerSid");
-  if (viewerSid === ZERO_BYTES32) {
-    throw new TypeError("viewerSid must be non-zero");
-  }
+  const viewerSid = requireNonZeroBytes32(input.viewerSid, "viewerSid");
   const targetSid = optionalBytes32(input.targetSid, "targetSid");
   const planId = optionalBytes32(input.planId, "planId");
   const orderId = optionalBytes32(input.orderId, "orderId");
   const scope = normalizeDisclosureScope(input.scope);
-  const disclosedHash = normalizeZhixuRegistryBytes32(input.disclosedHash, "disclosedHash");
-  if (disclosedHash === ZERO_BYTES32) {
-    throw new TypeError("disclosedHash must be non-zero");
-  }
-  const nonce = normalizeZhixuRegistryBytes32(input.nonce, "nonce");
-  if (nonce === ZERO_BYTES32) {
-    throw new TypeError("nonce must be non-zero");
-  }
-  const salt = normalizeZhixuRegistryBytes32(input.salt, "salt");
-  if (salt === ZERO_BYTES32) {
-    throw new TypeError("salt must be non-zero");
-  }
+  const disclosedHash = requireNonZeroBytes32(input.disclosedHash, "disclosedHash");
+  const nonce = requireNonZeroBytes32(input.nonce, "nonce");
+  const salt = requireNonZeroBytes32(input.salt, "salt");
   return keccak256(
     encodeAbiParameters(
       [
@@ -1157,15 +1086,107 @@ export function verifyDisclosureMerkleProof(
   return computed === expectedRoot;
 }
 
-export function computeCanonicalPayloadHash(payload: unknown): Hex {
-  return keccak256(toHex(canonicalJson(payload))).toLowerCase() as Hex;
+export interface ParsedIsoTimestamp {
+  readonly isoUtc: string;
+  readonly epochMs: number;
+  readonly epochSeconds: number;
+}
+
+const ISO_8601_STRICT_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+const ISO_8601_FLEXIBLE_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):?(\d{2})))?$/;
+
+export function parseIsoTimestamp(
+  value: string,
+  options?: { readonly requireUtc?: boolean; readonly allowDateOnly?: boolean },
+): ParsedIsoTimestamp | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const allowDateOnly = options?.allowDateOnly === true;
+  const requireUtc = options?.requireUtc === true;
+  const match = (allowDateOnly ? ISO_8601_FLEXIBLE_RE : ISO_8601_STRICT_RE).exec(trimmed);
+  if (match === null) {
+    return undefined;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hasTime = match[4] !== undefined;
+  const hour = hasTime ? Number(match[4]) : 0;
+  const minute = hasTime ? Number(match[5]) : 0;
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  const timezone = match[8];
+  if (requireUtc && timezone !== "Z") {
+    return undefined;
+  }
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return undefined;
+  }
+  if (allowDateOnly && match[9] !== undefined) {
+    const tzHour = Number(match[10]);
+    const tzMin = Number(match[11]);
+    if (tzHour > 23 || tzMin > 59) {
+      return undefined;
+    }
+  }
+  const calendarDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (year < 100) {
+    calendarDate.setUTCFullYear(year);
+  }
+  if (
+    Number.isNaN(calendarDate.getTime()) ||
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() !== month - 1 ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  const epochMs = Date.parse(trimmed);
+  if (!Number.isFinite(epochMs)) {
+    return undefined;
+  }
+  const isoUtc = timezone === "Z" ? trimmed : new Date(epochMs).toISOString();
+  return { isoUtc, epochMs, epochSeconds: Math.floor(epochMs / 1000) };
+}
+
+export function parseIsoUtcTimestampSeconds(value: string): number | undefined {
+  const parsed = parseIsoTimestamp(value, { requireUtc: true });
+  return parsed !== undefined && parsed.epochMs >= 0 ? parsed.epochSeconds : undefined;
+}
+
+export function normalizeIsoUtcTimestamp(value: string, fieldName: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError(`${fieldName} must be an ISO-8601 UTC timestamp string`);
+  }
+  const parsed = parseIsoTimestamp(value, { requireUtc: true });
+  if (parsed === undefined) {
+    throw new TypeError(
+      `${fieldName} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:mm:ss[.sss]Z)`,
+    );
+  }
+  return parsed.isoUtc;
+}
+
+export function isBytes32Hex(value: unknown): value is Hex {
+  return typeof value === "string" && BYTES32_RE.test(value);
 }
 
 export function normalizeSupplierProfileVisibility(value: string): SupplierProfileVisibility {
-  if (value !== "public" && value !== "private") {
-    throw new TypeError("visibility must be one of: public, private");
-  }
-  return value;
+  return requireAllowedValue(value, SUPPLIER_PROFILE_VISIBILITIES, "visibility");
 }
 
 export function normalizeZhixuRecordTypedDataKey(key: {
@@ -1185,7 +1206,7 @@ export function normalizeZhixuRegistryChainId(value: number): number {
 }
 
 export function normalizeZhixuRegistryBytes32(value: string, field: string): Hex {
-  if (typeof value !== "string" || !BYTES32_RE.test(value)) {
+  if (!isBytes32Hex(value)) {
     throw new TypeError(`${field} must be a 32-byte hex value`);
   }
   return value.toLowerCase() as Hex;
@@ -1212,30 +1233,27 @@ function optionalBytes32(value: string | undefined, field: string): Hex {
   return normalizeZhixuRegistryBytes32(value, field);
 }
 
-function requireNonZeroBytes32(value: string | undefined, field: string): Hex {
+function requireNonZeroBytes32(value: string | undefined, field: string, suffix = ""): Hex {
   const normalized = normalizeZhixuRegistryBytes32(value as string, field);
   if (normalized === ZERO_BYTES32) {
-    throw new TypeError(`${field} must be non-zero when entityType is contract`);
+    throw new TypeError(`${field} must be non-zero${suffix}`);
   }
   return normalized;
 }
 
-function requireSupplierProfileEntityType(value: string): SupplierProfileEntityType {
-  if (
-    value !== "organization" &&
-    value !== "individual" &&
-    value !== "contract"
-  ) {
-    throw new TypeError("entityType must be one of: organization, individual, contract");
+function requireAllowedValue<T extends string>(
+  value: string,
+  allowed: readonly T[],
+  field: string,
+): T {
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new TypeError(`${field} must be one of: ${allowed.join(", ")}`);
   }
-  return value;
+  return value as T;
 }
 
 function requireAttestationStatus(value: string): AttestationStatus {
-  if (value !== "attested" && value !== "revoked") {
-    throw new TypeError("status must be one of: attested, revoked");
-  }
-  return value;
+  return requireAllowedValue(value, ATTESTATION_STATUSES, "status");
 }
 
 function requireText(value: string, field: string): string {

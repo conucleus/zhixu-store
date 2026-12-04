@@ -29,16 +29,13 @@ import {
   createStoreHttpTransport,
   formatBlockParam,
   parseCsvFilter,
-  parseErrorBody,
-  readBody,
-  serverErrorCodeFromRecord,
-  validateHttpBaseUrl,
-  validatePositiveTimeoutMs,
   withQuery,
   type StoreReadErrorCode,
   type StoreReadErrorOptions,
+  type StoreReadFetcher,
   type StoreReadFreshnessOptions,
   type StoreReadHttpResponse,
+  type StoreReadRequestInit,
 } from "../shared/http-read.js";
 
 export {
@@ -61,13 +58,11 @@ export type {
   StoreDisclosureReceipt,
   StoreDisclosureReceiptsResponse,
   StoreDisclosureRequestToken,
-  StoreDisclosureScope,
   StorePlanCatalogEntry,
   StorePlanResponse,
   StorePlansResponse,
   StoreSupplierKybAttestation,
   StoreSupplierProfile,
-  StoreSupplierProfileVisibility,
   StoreSupplierProjection,
   StoreSupplierResponse,
   StoreSuppliersResponse,
@@ -79,11 +74,7 @@ export type {
 export type {
   ChainOnChainPlan,
   ChainOrderDockLink,
-  ChainProjectionReadStatus,
-  ChainProjectionScope,
   ChainProvenance,
-  ChainReadMeta,
-  ChainReadServedBy,
   ChainSupplierOnChainStatus,
 } from "@uvp-eth/chain-read-contract";
 
@@ -91,21 +82,11 @@ export { StoreReadError };
 export type {
   StoreReadErrorCode,
   StoreReadErrorOptions,
+  StoreReadFetcher,
   StoreReadFreshnessOptions,
   StoreReadHttpResponse,
+  StoreReadRequestInit,
 };
-
-export interface StoreReadRequestInit {
-  readonly method: "GET" | "POST";
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body?: string;
-  readonly signal: AbortSignal;
-}
-
-export type StoreReadFetcher = (
-  url: string,
-  init: StoreReadRequestInit,
-) => Promise<StoreReadHttpResponse>;
 
 export interface CreateStoreReadClientOptions {
   readonly baseUrl: string;
@@ -182,121 +163,8 @@ export interface StoreReadClient {
   ): Promise<StoreAdminVisibilityPolicyRecord>;
 }
 
-const defaultStoreReadFetcher: StoreReadFetcher = (url, init) =>
-  fetch(url, {
-    method: init.method,
-    headers: init.headers,
-    signal: init.signal,
-    ...(init.body !== undefined ? { body: init.body } : {}),
-  });
-
-export function createStoreReadClient(
-  options: CreateStoreReadClientOptions,
-): StoreReadClient {
-  const fetcher: StoreReadFetcher = options.fetcher ?? defaultStoreReadFetcher;
-  const transport = createStoreHttpTransport({
-    baseUrl: options.baseUrl,
-    fetcher,
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-  });
-  const baseUrl = validateHttpBaseUrl(options.baseUrl);
-  const timeoutMs = validatePositiveTimeoutMs(options.timeoutMs);
-
-  async function postJson(pathname: string, payload: unknown): Promise<unknown> {
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    const timeoutError = (cause?: unknown): StoreReadError =>
-      new StoreReadError(
-        "timeout",
-        `store read timed out after ${timeoutMs}ms (request or response body): POST ${pathname}`,
-        cause === undefined ? { retryable: true } : { retryable: true, cause },
-      );
-
-    try {
-      let response: StoreReadHttpResponse;
-      try {
-        response = await fetcher(`${baseUrl}${pathname}`, {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        });
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(error);
-        }
-        throw new StoreReadError("transport", `store read transport failed: POST ${pathname}`, {
-          retryable: true,
-          cause: error,
-        });
-      }
-
-      let text: string;
-      try {
-        text = await readBody(response, controller.signal);
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(error);
-        }
-        throw new StoreReadError(
-          "transport",
-          `store read response body could not be read: POST ${pathname}`,
-          { retryable: true, cause: error },
-        );
-      }
-      if (timedOut) {
-        throw timeoutError();
-      }
-
-      if (!response.ok) {
-        const parsedError = parseErrorBody(text);
-        const serverErrorCode = serverErrorCodeFromRecord(parsedError);
-
-        if (response.status === 404) {
-          throw new StoreReadError(
-            "not_found",
-            `store read resource was not found: POST ${pathname}`,
-            {
-              status: 404,
-              retryable: false,
-              ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
-            },
-          );
-        }
-
-        throw new StoreReadError(
-          "http",
-          `store read failed with HTTP ${response.status}` +
-            `${serverErrorCode === undefined ? "" : ` (${serverErrorCode})`}: POST ${pathname}`,
-          {
-            status: response.status,
-            retryable: response.status >= 500,
-            ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
-          },
-        );
-      }
-
-      try {
-        return JSON.parse(text) as unknown;
-      } catch (error) {
-        throw new StoreReadError(
-          "invalid_response",
-          `store read returned invalid JSON: POST ${pathname}`,
-          { retryable: false, cause: error },
-        );
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+export function createStoreReadClient(options: CreateStoreReadClientOptions): StoreReadClient {
+  const transport = createStoreHttpTransport(options);
 
   return {
     async listSuppliers(query) {
@@ -435,7 +303,7 @@ export function createStoreReadClient(
           );
     },
     async mirrorVisibilityPolicy(input) {
-      const body = await postJson("/store/visibility-policies", input);
+      const body = await transport.postJson("/store/visibility-policies", input);
       return transport.parseWire(
         "visibility-policy",
         () => decodeStoreAdminVisibilityPolicyRecordResponse(body).record,
@@ -455,25 +323,4 @@ function disclosureRequestHeaders(
       ? disclosureRequest.trim()
       : encodeDisclosureRequestHeader(disclosureRequest);
   return encoded.length > 0 ? { [UVP_DISCLOSURE_REQUEST_HEADER]: encoded } : undefined;
-}
-
-export function createMissingStoreReadClient(): StoreReadClient {
-  const unavailable = async (): Promise<never> => {
-    throw new StoreReadError(
-      "invalid_config",
-      "ZHIXU_STORE_READ_URL is not configured: store records cannot be read over HTTP",
-      { retryable: false },
-    );
-  };
-  return {
-    listSuppliers: unavailable,
-    listSuppliersWithReceipt: unavailable,
-    getSupplier: unavailable,
-    getSupplierWithReceipt: unavailable,
-    listDisclosureReceipts: unavailable,
-    listPlans: unavailable,
-    getPlan: unavailable,
-    getVisibilityPolicy: unavailable,
-    mirrorVisibilityPolicy: unavailable,
-  };
 }

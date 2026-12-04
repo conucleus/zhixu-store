@@ -13,6 +13,8 @@ import type {
 import { authorizeAdminRequest } from "../admin-auth.js";
 import {
   mapRegistryWriteError,
+  methodNotAllowedPost,
+  requireJsonObjectBody,
   type StoreApiRequest,
   type StoreRouteContext,
   type StoreRouteModule,
@@ -39,14 +41,7 @@ export function createAdminStoreRouteModule(): StoreRouteModule {
         return undefined;
       }
       if (request.method !== "POST") {
-        return {
-          status: 405,
-          headers: { allow: "POST, OPTIONS" },
-          body: {
-            error: "method_not_allowed",
-            message: "only POST is supported on /admin/store/* endpoints",
-          },
-        };
+        return methodNotAllowedPost("/admin/store/* endpoints");
       }
 
       const auth = authorizeAdminRequest(request.headers, context.adminAuth);
@@ -54,18 +49,9 @@ export function createAdminStoreRouteModule(): StoreRouteModule {
         return auth.response;
       }
 
-      if (
-        request.body === null ||
-        typeof request.body !== "object" ||
-        Array.isArray(request.body)
-      ) {
-        return {
-          status: 400,
-          body: {
-            error: "invalid_request_body",
-            message: "request body must be a JSON object",
-          },
-        };
+      const bodyCheck = requireJsonObjectBody(request.body);
+      if (!bodyCheck.ok) {
+        return bodyCheck.response;
       }
 
       try {

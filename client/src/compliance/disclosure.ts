@@ -1,8 +1,9 @@
 // EIP-712 disclosure request signing and two-step on-chain commitment retry
-// helper. Typed-data schema, commitment hashing, and header encoding are
-// single-sourced in @zhixu-store/contract.
+// helper. Typed-data schema, TTL limit, commitment hashing, and header encoding
+// are single-sourced in @zhixu-store/contract.
 
 import {
+  MAX_DISCLOSURE_TTL_SECONDS,
   ZERO_BYTES32,
   buildDisclosureRequestTypedData,
   computeDisclosureCommitment,
@@ -16,7 +17,6 @@ import { StoreReadError } from "../store-read/client.js";
 
 const DEFAULT_DISCLOSURE_TTL_SECONDS = 300;
 const MIN_DISCLOSURE_TTL_SECONDS = 1;
-const MAX_DISCLOSURE_TTL_SECONDS = 3600;
 const ONCHAIN_COMMITMENT_REQUIRED_ERROR = "onchain_disclosure_commitment_required";
 
 export type DisclosureTypedDataSigner = (

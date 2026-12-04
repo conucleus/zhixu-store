@@ -1,93 +1,21 @@
 // Neutral disclosure receipts table showing viewer/subject summary, scope,
-// purpose, on-chain anchor status (with optional anchorer and per-receipt
-// anchoredAt mapping), verification badges, collapsible technical details,
+// purpose, fail-closed public anchor status (confirmed only when receipt
+// verification passes), verification badges, collapsible technical details,
 // and export triggers. Receipt wire DTO is single-sourced in
 // @zhixu-store/contract; verification result type is single-sourced in
 // @zhixu-store/client/store-read.
 
 import type { DisclosureReceiptVerificationResult } from "@zhixu-store/client/store-read";
+import { ZERO_BYTES32, type StoreDisclosureReceipt } from "@zhixu-store/contract";
 import {
-  ZERO_BYTES32,
-  type DisclosureScope,
-  type StoreDisclosureReceipt,
-} from "@zhixu-store/contract";
-
-const SCOPE_LABELS: Readonly<Record<DisclosureScope, string>> = {
-  profile: "Supplier profile",
-  disclosure_receipts: "Disclosure history",
-};
-
-const ANCHOR_VERIFICATION_FAILURE_ERRORS: ReadonlySet<string> = new Set([
-  "disclosure_receipt_unanchored",
-  "disclosure_receipt_anchor_root_invalid",
-  "disclosure_receipt_anchor_tx_hash_invalid",
-  "disclosure_receipt_missing_merkle_proof",
-  "disclosure_receipt_merkle_proof_invalid",
-  "disclosure_receipt_anchor_read_invalid",
-  "disclosure_receipt_root_not_anchored_onchain",
-  "disclosure_receipt_unexpected_merkle_proof",
-  "disclosure_receipt_unexpected_anchor_tx_hash",
-  "disclosure_receipt_unexpected_anchorer",
-  "disclosure_receipt_anchorer_invalid",
-  "disclosure_receipt_missing_anchorer",
-  "disclosure_receipt_untrusted_anchorer",
-  "disclosure_receipt_leaf_invalid",
-  "disclosure_receipt_id_mismatch",
-  "invalid_anchor_verification_options",
-]);
+  SCOPE_LABELS,
+  TechnicalDetails,
+  VERIFICATION_STATUS_LABELS,
+  buildLowercaseMap,
+  type VerificationDisplayStatus,
+} from "./display.js";
 
 const MAX_UNIX_SECONDS = 8_640_000_000_000;
-
-function shortHex(value: string): string {
-  return value.length > 14 ? `${value.slice(0, 6)}…${value.slice(-4)}` : value;
-}
-
-function formatUnixSeconds(seconds: number): string {
-  return new Date(seconds * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC");
-}
-
-function buildLowercaseMap<T>(
-  record: Readonly<Record<string, T>> | undefined,
-): ReadonlyMap<string, T> {
-  const map = new Map<string, T>();
-  if (record === undefined) {
-    return map;
-  }
-  for (const [key, value] of Object.entries(record)) {
-    map.set(key.toLowerCase(), value);
-  }
-  return map;
-}
-
-function buildVerificationMap(
-  record: Readonly<Record<string, DisclosureReceiptVerificationResult>> | undefined,
-): ReadonlyMap<string, DisclosureReceiptVerificationResult> {
-  const map = new Map<string, DisclosureReceiptVerificationResult>();
-  if (record === undefined) {
-    return map;
-  }
-  for (const [key, value] of Object.entries(record)) {
-    const lowerKey = key.toLowerCase();
-    const existing = map.get(lowerKey);
-    if (existing === undefined) {
-      map.set(lowerKey, value);
-      continue;
-    }
-    const mergedErrors = [...existing.errors];
-    for (const err of value.errors) {
-      if (!mergedErrors.includes(err)) {
-        mergedErrors.push(err);
-      }
-    }
-    const anchoredAt = existing.anchoredAt ?? value.anchoredAt;
-    map.set(lowerKey, {
-      valid: existing.valid && value.valid,
-      errors: mergedErrors,
-      ...(anchoredAt !== undefined ? { anchoredAt } : {}),
-    });
-  }
-  return map;
-}
 
 export interface DisclosureReceiptsTableProps {
   readonly receipts: readonly StoreDisclosureReceipt[];
@@ -107,7 +35,7 @@ export function DisclosureReceiptsTable({
   className,
 }: DisclosureReceiptsTableProps) {
   const columnCount = onExportReceipt !== undefined ? 8 : 7;
-  const verificationMap = buildVerificationMap(verifications);
+  const verificationMap = buildLowercaseMap(verifications);
   const anchoredAtMap = buildLowercaseMap(anchoredAtByReceiptId);
   const participantLabelMap = buildLowercaseMap(participantLabels);
 
@@ -120,7 +48,7 @@ export function DisclosureReceiptsTable({
             <th>Disclosed subjects</th>
             <th>Scope</th>
             <th>Reason</th>
-            <th>On-chain anchor</th>
+            <th>Public record</th>
             <th>Verification</th>
             <th>Details</th>
             {onExportReceipt !== undefined ? <th>Actions</th> : null}
@@ -135,21 +63,17 @@ export function DisclosureReceiptsTable({
             receipts.map((receipt) => {
               const receiptIdLower = receipt.receiptId.toLowerCase();
               const verification = verificationMap.get(receiptIdLower);
-              const verificationStatus =
+              const verificationStatus: VerificationDisplayStatus =
                 verification === undefined
                   ? "unverified"
                   : verification.valid && verification.errors.length === 0
                     ? "valid"
                     : "invalid";
-              const hasAnchorFailure =
-                verification?.errors.some((errorCode) =>
-                  ANCHOR_VERIFICATION_FAILURE_ERRORS.has(errorCode),
-                ) ?? false;
               const isAnchored =
+                verificationStatus === "valid" &&
                 receipt.anchorRoot !== undefined &&
                 receipt.anchorRoot.toLowerCase() !== ZERO_BYTES32 &&
-                receipt.merkleProof !== undefined &&
-                !hasAnchorFailure;
+                receipt.merkleProof !== undefined;
               const rawAnchoredAt = isAnchored
                 ? (verification?.anchoredAt ?? anchoredAtMap.get(receiptIdLower))
                 : undefined;
@@ -160,10 +84,11 @@ export function DisclosureReceiptsTable({
                 rawAnchoredAt <= MAX_UNIX_SECONDS
                   ? rawAnchoredAt
                   : undefined;
+              const anchoredAtIso =
+                anchoredAt !== undefined ? new Date(anchoredAt * 1000).toISOString() : undefined;
 
               const viewerLabel =
-                participantLabelMap.get(receipt.viewerSid.toLowerCase()) ??
-                shortHex(receipt.viewerSid);
+                participantLabelMap.get(receipt.viewerSid.toLowerCase()) ?? "Unknown viewer";
               const resolvedSubjectLabels = receipt.disclosedSids
                 .map((sid) => participantLabelMap.get(sid.toLowerCase()))
                 .filter((label): label is string => label !== undefined);
@@ -172,7 +97,7 @@ export function DisclosureReceiptsTable({
                 resolvedSubjectLabels.length > 0
                   ? resolvedSubjectLabels.join(", ")
                   : receipt.disclosedSids.length === 1
-                    ? shortHex(receipt.disclosedSids[0]!)
+                    ? "1 participant"
                     : `${receipt.disclosedSids.length} participants`;
 
               return (
@@ -187,23 +112,20 @@ export function DisclosureReceiptsTable({
                     data-uvp-field="anchor-status"
                     data-uvp-anchored={isAnchored ? "true" : "false"}
                     data-uvp-anchor-verified={
-                      !isAnchored ? "none" : anchoredAt !== undefined ? "onchain" : "proof-only"
+                      !isAnchored ? "none" : anchoredAtIso !== undefined ? "onchain" : "proof-only"
                     }
                   >
                     {!isAnchored ? (
-                      "Not anchored"
-                    ) : anchoredAt !== undefined ? (
+                      "Not recorded"
+                    ) : anchoredAtIso !== undefined ? (
                       <>
-                        <span>Anchored on chain</span>{" "}
-                        <time
-                          dateTime={new Date(anchoredAt * 1000).toISOString()}
-                          data-uvp-field="anchored-at"
-                        >
-                          {formatUnixSeconds(anchoredAt)}
+                        <span>Recorded</span>{" "}
+                        <time dateTime={anchoredAtIso} data-uvp-field="anchored-at">
+                          {anchoredAtIso.replace("T", " ").replace(".000Z", " UTC")}
                         </time>
                       </>
                     ) : (
-                      "Anchor proof present"
+                      "Pending confirmation"
                     )}
                   </td>
                   <td
@@ -211,16 +133,11 @@ export function DisclosureReceiptsTable({
                     data-uvp-verification-status={verificationStatus}
                   >
                     <span data-uvp-badge={verificationStatus}>
-                      {verificationStatus === "valid"
-                        ? "Verified"
-                        : verificationStatus === "invalid"
-                          ? "Verification failed"
-                          : "Not verified"}
+                      {VERIFICATION_STATUS_LABELS[verificationStatus]}
                     </span>
                   </td>
                   <td>
-                    <details data-uvp-section="technical-details">
-                      <summary>Technical details</summary>
+                    <TechnicalDetails>
                       <dl>
                         <dt>Receipt ID</dt>
                         <dd data-uvp-field="receipt-id">{receipt.receiptId}</dd>
@@ -276,7 +193,7 @@ export function DisclosureReceiptsTable({
                           ))}
                         </ul>
                       ) : null}
-                    </details>
+                    </TechnicalDetails>
                   </td>
                   {onExportReceipt !== undefined ? (
                     <td>

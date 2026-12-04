@@ -3,9 +3,10 @@
 // admin write token SHA-256 hashes, and optional read-only RPC/delegate/CORS
 // server settings fail-closed.
 
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ConfigError } from "@uvp-eth/service-runtime";
 import { isSha256HexDigest } from "./admin-auth.js";
-import { normalizeCorrelationId } from "./route-context.js";
 
 export type StoreServiceRuntimeEnv = "local" | "testnet" | "staging" | "production";
 
@@ -33,7 +34,6 @@ export interface StoreServiceConfig {
     readonly host: string;
     readonly port: number;
     readonly corsAllowedOrigins: readonly string[];
-    readonly defaultRunId?: string;
   };
 }
 
@@ -75,7 +75,6 @@ export function loadStoreServiceConfigFromEnv(
   const adminTokenHashes = parseAdminTokenHashes(env, "ZHIXU_STORE_ADMIN_TOKEN_HASHES");
   const port = parsePort(env, "ZHIXU_STORE_PORT", DEFAULT_STORE_SERVICE_PORT);
   const corsAllowedOrigins = parseStringList(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS");
-  const defaultRunId = normalizeCorrelationId(optionalEnv(env, "UVP_RUN_ID"));
   const migrationsAutoRun = parseBoolean(
     env,
     "ZHIXU_STORE_MIGRATIONS_AUTO_RUN",
@@ -104,7 +103,6 @@ export function loadStoreServiceConfigFromEnv(
       host,
       port,
       corsAllowedOrigins,
-      ...(defaultRunId !== undefined ? { defaultRunId } : {}),
     },
   };
 }
@@ -148,19 +146,13 @@ export function parseRequiredHttpUrl(
   env: ServiceEnv,
   name: string,
   runtimeEnvironment: StoreServiceRuntimeEnv,
-  options: {
-    readonly forbidCredentialsAndQuery?: boolean;
-    readonly stripTrailingSlash?: boolean;
-  } = {},
+  strictEndpoint = true,
 ): string {
   const value = optionalEnv(env, name);
   if (!value) {
     throw new ConfigError(`${name} is required and must be an absolute http(s) URL`);
   }
-  return validateHttpEndpointUrl(value, name, runtimeEnvironment, {
-    forbidCredentialsAndQuery: options.forbidCredentialsAndQuery ?? true,
-    stripTrailingSlash: options.stripTrailingSlash ?? true,
-  });
+  return validateHttpEndpointUrl(value, name, runtimeEnvironment, strictEndpoint);
 }
 
 function parseOptionalHttpUrl(
@@ -169,23 +161,14 @@ function parseOptionalHttpUrl(
   runtimeEnvironment: StoreServiceRuntimeEnv,
 ): string | undefined {
   const value = optionalEnv(env, name);
-  if (!value) {
-    return undefined;
-  }
-  return validateHttpEndpointUrl(value, name, runtimeEnvironment, {
-    forbidCredentialsAndQuery: false,
-    stripTrailingSlash: false,
-  });
+  return value ? validateHttpEndpointUrl(value, name, runtimeEnvironment, false) : undefined;
 }
 
 function validateHttpEndpointUrl(
   raw: string,
   envName: string,
   runtimeEnvironment: StoreServiceRuntimeEnv,
-  options: {
-    readonly forbidCredentialsAndQuery: boolean;
-    readonly stripTrailingSlash: boolean;
-  },
+  strictEndpoint: boolean,
 ): string {
   let parsed: URL;
   try {
@@ -199,7 +182,7 @@ function validateHttpEndpointUrl(
   ) {
     throw new ConfigError(`${envName} must use http or https`);
   }
-  if (options.forbidCredentialsAndQuery) {
+  if (strictEndpoint) {
     if (parsed.username !== "" || parsed.password !== "") {
       throw new ConfigError(`${envName} must not contain credentials`);
     }
@@ -216,7 +199,7 @@ function validateHttpEndpointUrl(
       `${envName} must use https in ${runtimeEnvironment} (http is only allowed for loopback hosts)`,
     );
   }
-  return options.stripTrailingSlash ? raw.replace(/\/+$/u, "") : raw;
+  return strictEndpoint ? raw.replace(/\/+$/u, "") : raw;
 }
 
 export function isLoopbackHost(hostname: string): boolean {
@@ -229,19 +212,29 @@ export function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-export function parseOptionalPositiveInteger(env: ServiceEnv, name: string): number | undefined {
-  const raw = optionalEnv(env, name);
-  if (!raw) {
-    return undefined;
+export function parsePositiveSafeInteger(raw: string | undefined, label: string): number {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^[1-9][0-9]*$/u.test(trimmed)) {
+    throw new ConfigError(`${label} must be a positive safe integer`);
   }
-  if (!/^[1-9][0-9]*$/u.test(raw)) {
-    throw new ConfigError(`${name} must be a positive safe integer`);
-  }
-  const parsed = Number(raw);
+  const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new ConfigError(`${name} must be a positive safe integer`);
+    throw new ConfigError(`${label} must be a positive safe integer`);
   }
   return parsed;
+}
+
+export function parseOptionalPositiveInteger(env: ServiceEnv, name: string): number | undefined {
+  const raw = optionalEnv(env, name);
+  return raw === undefined ? undefined : parsePositiveSafeInteger(raw, name);
+}
+
+export function isDirectRun(metaUrl: string, argv: readonly string[] = process.argv): boolean {
+  const entrypoint = argv[1];
+  if (typeof entrypoint !== "string" || entrypoint.length === 0) {
+    return false;
+  }
+  return metaUrl === pathToFileURL(resolve(entrypoint)).href;
 }
 
 function parsePort(env: ServiceEnv, name: string, fallback: number): number {

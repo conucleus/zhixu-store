@@ -6,7 +6,7 @@
 import {
   ZERO_ADDRESS,
   buildDisclosureMerkleTree,
-  computeCanonicalPayloadHash,
+  hashCanonicalJson,
 } from "@zhixu-store/contract";
 import {
   ConfigError,
@@ -63,7 +63,7 @@ export async function runDisclosureAnchorBatch(
 
   const leaves = unanchored.map((receipt) => receipt.receiptId);
   const tree = buildDisclosureMerkleTree(leaves);
-  const batchMetaHash = computeCanonicalPayloadHash({
+  const batchMetaHash = hashCanonicalJson({
     chainId: params.chainId,
     count: unanchored.length,
     firstReceiptId: leaves[0],

@@ -4,16 +4,46 @@
 
 import type { DisclosureScope } from "@zhixu-store/contract";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-
-export type { DisclosureScope };
-
-const SCOPE_LABELS: Readonly<Record<DisclosureScope, string>> = {
-  profile: "Supplier profile",
-  disclosure_receipts: "Disclosure history",
-};
+import { SCOPE_LABELS, TechnicalDetails } from "./display.js";
 
 const CONSENT_NOTICE =
   "Your signature will be recorded as proof of access and can be viewed by the counterparty.";
+
+export interface DisclosurePurposeSyncState {
+  readonly open: boolean;
+  readonly defaultPurpose: string | undefined;
+  readonly purposeOptions: readonly string[] | undefined;
+}
+
+function samePurposeOptions(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === undefined || right === undefined || left.length !== right.length) {
+    return false;
+  }
+  return left.every((value, index) => value === right[index]);
+}
+
+export function resolveDisclosurePurpose(
+  previous: DisclosurePurposeSyncState,
+  next: DisclosurePurposeSyncState,
+  currentPurpose: string,
+): string {
+  const fallbackPurpose = next.defaultPurpose ?? next.purposeOptions?.[0] ?? "";
+  if ((!previous.open && next.open) || previous.defaultPurpose !== next.defaultPurpose) {
+    return fallbackPurpose;
+  }
+  if (!samePurposeOptions(previous.purposeOptions, next.purposeOptions)) {
+    return next.purposeOptions !== undefined && next.purposeOptions.includes(currentPurpose)
+      ? currentPurpose
+      : fallbackPurpose;
+  }
+  return currentPurpose;
+}
 
 export interface DisclosureConsentModalProps {
   readonly open: boolean;
@@ -44,35 +74,19 @@ export function DisclosureConsentModal({
   onCancel,
   className,
 }: DisclosureConsentModalProps) {
-  const fallbackPurpose = defaultPurpose ?? purposeOptions?.[0] ?? "";
-  const optionsSignature =
-    purposeOptions === undefined ? "" : JSON.stringify(purposeOptions);
-  const [purpose, setPurpose] = useState<string>(fallbackPurpose);
-  const prevOpenRef = useRef<boolean>(open);
-  const prevDefaultPurposeRef = useRef<string | undefined>(defaultPurpose);
-  const prevOptionsSignatureRef = useRef<string>(optionsSignature);
+  const [purpose, setPurpose] = useState<string>(defaultPurpose ?? purposeOptions?.[0] ?? "");
+  const prevSyncRef = useRef<DisclosurePurposeSyncState>({
+    open,
+    defaultPurpose,
+    purposeOptions,
+  });
 
   useEffect(() => {
-    const justOpened = !prevOpenRef.current && open;
-    const defaultChanged = prevDefaultPurposeRef.current !== defaultPurpose;
-    const optionsChanged = prevOptionsSignatureRef.current !== optionsSignature;
-
-    prevOpenRef.current = open;
-    prevDefaultPurposeRef.current = defaultPurpose;
-    prevOptionsSignatureRef.current = optionsSignature;
-
-    if (justOpened || defaultChanged) {
-      setPurpose(fallbackPurpose);
-    } else if (optionsChanged) {
-      const parsedOptions: readonly string[] =
-        optionsSignature.length > 0 ? (JSON.parse(optionsSignature) as string[]) : [];
-      setPurpose((current) =>
-        parsedOptions.length > 0 && parsedOptions.includes(current)
-          ? current
-          : fallbackPurpose,
-      );
-    }
-  }, [open, defaultPurpose, optionsSignature, fallbackPurpose]);
+    const nextSync: DisclosurePurposeSyncState = { open, defaultPurpose, purposeOptions };
+    const previous = prevSyncRef.current;
+    prevSyncRef.current = nextSync;
+    setPurpose((current) => resolveDisclosurePurpose(previous, nextSync, current));
+  }, [open, defaultPurpose, purposeOptions]);
 
   if (!open) {
     return null;
@@ -102,7 +116,7 @@ export function DisclosureConsentModal({
       <p data-uvp-field="consent-notice">{CONSENT_NOTICE}</p>
       {requireOnChainCommitment ? (
         <p data-uvp-field="onchain-commitment-notice">
-          This request also requires confirming your access on chain.
+          This request also requires a public confirmation.
         </p>
       ) : null}
 
@@ -118,15 +132,14 @@ export function DisclosureConsentModal({
       </dl>
 
       {orderContext !== undefined ? (
-        <details data-uvp-section="technical-details">
-          <summary>Technical details</summary>
+        <TechnicalDetails>
           <dl>
             <dt>Rule ID</dt>
             <dd data-uvp-field="plan-id">{orderContext.planId}</dd>
             <dt>Order ID</dt>
             <dd data-uvp-field="order-id">{orderContext.orderId}</dd>
           </dl>
-        </details>
+        </TechnicalDetails>
       ) : null}
 
       <form data-uvp-section="consent-form" onSubmit={handleSubmit}>

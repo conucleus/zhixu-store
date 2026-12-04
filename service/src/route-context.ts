@@ -2,7 +2,6 @@
 // error mapping, and narrow ChainReadClient lookups for zhixu-store/service.
 
 import type {
-  ChainDisclosureCommitment,
   ChainOnChainSupplier,
   ChainOrderResponse,
   ChainReadMeta,
@@ -22,6 +21,7 @@ import {
 } from "@uvp-eth/uvp-client/chain-read";
 import { ZERO_BYTES32 } from "@zhixu-store/contract";
 import {
+  REGISTRY_MAX_QUERY_LIMIT,
   RegistryEntryConflictError,
   RegistrySignatureError,
   RegistryValidationError,
@@ -76,7 +76,6 @@ export interface StoreRouteContext {
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
   readonly now: () => Date;
-  readonly maxUnfilteredAttestationBatchRows?: number;
 }
 
 export interface StoreRouteModule {
@@ -170,11 +169,101 @@ export function parseAddress(value: string, field: string): Address | undefined 
   }
 }
 
-export function parseOptionalBytes32ListQuery(
+export function methodNotAllowedPost(pathLabel: string): StoreApiResponse {
+  return {
+    status: 405,
+    headers: { allow: "POST, OPTIONS" },
+    body: {
+      error: "method_not_allowed",
+      message: `only POST is supported on ${pathLabel}`,
+    },
+  };
+}
+
+export function requireJsonObjectBody(
+  body: unknown,
+):
+  | { readonly ok: true; readonly body: Record<string, unknown> }
+  | { readonly ok: false; readonly response: StoreApiResponse } {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    return {
+      ok: false,
+      response: {
+        status: 400,
+        body: {
+          error: "invalid_request_body",
+          message: "request body must be a JSON object",
+        },
+      },
+    };
+  }
+  return { ok: true, body: body as Record<string, unknown> };
+}
+
+export function parseBytes32PathParam(
+  rawValue: string,
+  field: string,
+  errorCode: string,
+): { readonly ok: true; readonly value: Hex } | { readonly ok: false; readonly response: StoreApiResponse } {
+  const value = parseBytes32(rawValue, field);
+  if (!value) {
+    return {
+      ok: false,
+      response: {
+        status: 400,
+        body: {
+          error: errorCode,
+          message: `${field} must be a 32-byte hex value`,
+        },
+      },
+    };
+  }
+  return { ok: true, value };
+}
+
+export function matchesCatalogTags(
+  item:
+    | {
+        readonly regions: readonly string[];
+        readonly categories: readonly string[];
+        readonly capabilities: readonly string[];
+      }
+    | undefined,
+  filter: {
+    readonly region?: string;
+    readonly category?: string;
+    readonly capability?: string;
+  },
+): boolean {
+  if (!item) {
+    return false;
+  }
+  if (filter.region !== undefined && !item.regions.includes(filter.region)) {
+    return false;
+  }
+  if (filter.category !== undefined && !item.categories.includes(filter.category)) {
+    return false;
+  }
+  if (filter.capability !== undefined && !item.capabilities.includes(filter.capability)) {
+    return false;
+  }
+  return true;
+}
+
+export function computeFilteredBatchSize(filterBatchLength: number): number {
+  return Math.min(
+    MAX_QUERY_LIST_ITEMS,
+    Math.max(1, Math.floor(REGISTRY_MAX_QUERY_LIMIT / Math.max(1, filterBatchLength))),
+  );
+}
+
+function parseOptionalCsvListQuery<T extends string>(
   raw: string | undefined,
   field: string,
+  parseItem: (value: string, field: string) => T | undefined,
+  itemLabel: string,
 ):
-  | { readonly ok: true; readonly value?: readonly Hex[] }
+  | { readonly ok: true; readonly value?: readonly T[] }
   | { readonly ok: false; readonly response: StoreApiResponse } {
   if (raw === undefined) {
     return { ok: true };
@@ -186,18 +275,27 @@ export function parseOptionalBytes32ListQuery(
     parts.some((part) => part.length === 0)
   ) {
     return invalidQuery(
-      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated 32-byte hex values`,
+      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated ${itemLabel}`,
     );
   }
-  const unique = new Set<Hex>();
+  const unique = new Set<T>();
   for (const part of parts) {
-    const normalized = parseBytes32(part, field);
+    const normalized = parseItem(part, field);
     if (!normalized) {
-      return invalidQuery(`${field} must contain valid 32-byte hex values`);
+      return invalidQuery(`${field} must contain valid ${itemLabel}`);
     }
     unique.add(normalized);
   }
   return { ok: true, value: [...unique] };
+}
+
+export function parseOptionalBytes32ListQuery(
+  raw: string | undefined,
+  field: string,
+):
+  | { readonly ok: true; readonly value?: readonly Hex[] }
+  | { readonly ok: false; readonly response: StoreApiResponse } {
+  return parseOptionalCsvListQuery(raw, field, parseBytes32, "32-byte hex values");
 }
 
 export function parseOptionalAddressListQuery(
@@ -206,28 +304,7 @@ export function parseOptionalAddressListQuery(
 ):
   | { readonly ok: true; readonly value?: readonly Address[] }
   | { readonly ok: false; readonly response: StoreApiResponse } {
-  if (raw === undefined) {
-    return { ok: true };
-  }
-  const parts = raw.split(",").map((part) => part.trim());
-  if (
-    parts.length === 0 ||
-    parts.length > MAX_QUERY_LIST_ITEMS ||
-    parts.some((part) => part.length === 0)
-  ) {
-    return invalidQuery(
-      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated EVM addresses`,
-    );
-  }
-  const unique = new Set<Address>();
-  for (const part of parts) {
-    const normalized = parseAddress(part, field);
-    if (!normalized) {
-      return invalidQuery(`${field} must contain valid EVM addresses`);
-    }
-    unique.add(normalized);
-  }
-  return { ok: true, value: [...unique] };
+  return parseOptionalCsvListQuery(raw, field, parseAddress, "EVM addresses");
 }
 
 export function normalizeOptionalNonZeroBytes32(value: string | undefined): Hex | undefined {
@@ -353,7 +430,7 @@ export function readApiHeader(
 }
 
 export type MinBlockQueryResult =
-  | { readonly ok: true; readonly minBlock?: bigint }
+  | { readonly ok: true; readonly freshness?: ChainReadFreshnessOptions }
   | { readonly ok: false; readonly response: StoreApiResponse };
 
 export function parseMinBlockQuery(
@@ -364,18 +441,9 @@ export function parseMinBlockQuery(
     return { ok: true };
   }
   if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) {
-    return {
-      ok: false,
-      response: {
-        status: 400,
-        body: {
-          error: "invalid_query",
-          message: "minBlock must be a non-negative integer",
-        },
-      },
-    };
+    return invalidQuery("minBlock must be a non-negative integer");
   }
-  return { ok: true, minBlock: BigInt(raw) };
+  return { ok: true, freshness: { minBlock: BigInt(raw) } };
 }
 
 export function readMetaHeaders(
@@ -452,21 +520,13 @@ export async function lookupSupplierByAccount(
     account: normalized,
     ...(freshness ?? {}),
   });
-  return (
-    suppliers.find(
-      (supplier) =>
-        supplier.account.toLowerCase() === normalized && supplier.onChainStatus === "active",
-    ) ?? suppliers.find((supplier) => supplier.account.toLowerCase() === normalized)
-  );
+  return suppliers.find((supplier) => supplier.account.toLowerCase() === normalized);
 }
 
 export async function lookupSuppliersBySids(
   chainReadClient: ChainReadClient,
   sids: readonly Hex[],
-  options?: {
-    readonly activeOnly?: boolean;
-    readonly freshness?: ChainReadFreshnessOptions;
-  },
+  freshness?: ChainReadFreshnessOptions,
 ): Promise<readonly ChainOnChainSupplier[]> {
   const uniqueSids = [...new Set(sids.map((sid) => sid.toLowerCase() as Hex))];
   if (uniqueSids.length === 0) {
@@ -476,8 +536,7 @@ export async function lookupSuppliersBySids(
   const results = await mapWithConcurrency(batches, DEFAULT_BATCH_CONCURRENCY, (batch) =>
     chainReadClient.listSuppliers({
       sids: batch,
-      ...(options?.activeOnly !== undefined ? { activeOnly: options.activeOnly } : {}),
-      ...(options?.freshness ?? {}),
+      ...(freshness ?? {}),
     }),
   );
   const bySid = new Map<string, ChainOnChainSupplier>();
@@ -508,23 +567,15 @@ export function attestationRevocationKey(revoker: string, uid: string): string {
   return `${revoker.toLowerCase()}:${uid.toLowerCase()}`;
 }
 
-export interface LookupAttestationRevocationsOptions extends ChainReadFreshnessOptions {
-  readonly maxPages?: number;
-}
-
 export async function lookupAttestationRevocations(
   chainReadClient: ChainReadClient,
   targets: readonly AttestationRevocationLookupTarget[],
-  options?: LookupAttestationRevocationsOptions,
+  freshness?: ChainReadFreshnessOptions,
 ): Promise<AttestationRevocationLookupResult> {
   const revokedAtByKey = new Map<string, number>();
   if (targets.length === 0) {
     return { revokedAtByKey };
   }
-
-  const maxPages = options?.maxPages ?? MAX_COMPLIANCE_REVOCATION_PAGES;
-  const freshness: ChainReadFreshnessOptions | undefined =
-    options?.minBlock !== undefined ? { minBlock: options.minBlock } : undefined;
 
   const uniqueTargets = new Map<string, AttestationRevocationLookupTarget>();
   for (const target of targets) {
@@ -551,10 +602,10 @@ export async function lookupAttestationRevocations(
 
       for (;;) {
         pages += 1;
-        if (pages > maxPages) {
+        if (pages > MAX_COMPLIANCE_REVOCATION_PAGES) {
           throw new ChainReadError(
             "invalid_response",
-            `chain compliance revocations pagination exceeded ${maxPages} pages`,
+            `chain compliance revocations pagination exceeded ${MAX_COMPLIANCE_REVOCATION_PAGES} pages`,
             { retryable: false },
           );
         }
@@ -611,55 +662,6 @@ export async function lookupAttestationRevocations(
   };
 }
 
-export interface DisclosureCommitmentLookupResult {
-  readonly commitmentByHash: ReadonlyMap<string, ChainDisclosureCommitment>;
-  readonly meta?: ChainReadMeta;
-}
-
-export async function lookupDisclosureCommitments(
-  chainReadClient: ChainReadClient,
-  committer: Address,
-  hashes: readonly Hex[],
-  freshness?: ChainReadFreshnessOptions,
-): Promise<DisclosureCommitmentLookupResult> {
-  const commitmentByHash = new Map<string, ChainDisclosureCommitment>();
-  const uniqueHashes = [...new Set(hashes.map((hash) => hash.toLowerCase() as Hex))];
-  if (uniqueHashes.length === 0) {
-    return { commitmentByHash };
-  }
-
-  const normalizedCommitter = committer.toLowerCase() as Address;
-  const batches = chunkArray(uniqueHashes, MAX_QUERY_LIST_ITEMS);
-  const responses = await mapWithConcurrency(batches, DEFAULT_BATCH_CONCURRENCY, (batch) =>
-    chainReadClient.listComplianceCommitments({
-      committer: normalizedCommitter,
-      hashes: batch,
-      ...(freshness ?? {}),
-    }),
-  );
-
-  let meta: ChainReadMeta | undefined;
-  for (const response of responses) {
-    if (response.meta && !meta) {
-      meta = response.meta;
-    }
-    for (const entry of response.commitments) {
-      if (entry.committer.toLowerCase() !== normalizedCommitter) {
-        continue;
-      }
-      const key = entry.blindedReceiptHash.toLowerCase();
-      if (!commitmentByHash.has(key)) {
-        commitmentByHash.set(key, entry);
-      }
-    }
-  }
-
-  return {
-    commitmentByHash,
-    ...(meta ? { meta } : {}),
-  };
-}
-
 export async function resolveRouteChainId(
   context: StoreRouteContext,
   knownChainId?: number,
@@ -687,8 +689,7 @@ export function normalizeCorrelationId(value: string | undefined): string | unde
 const EMBEDDED_URL_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]]+/gi;
 
 export function redactEndpointErrorMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error ?? "unknown error");
-  return redactErrorMessage(message)
+  return redactErrorMessage(error)
     .replace(EMBEDDED_URL_PATTERN, "[redacted:url]")
     .replace(/\s+/g, " ")
     .trim();

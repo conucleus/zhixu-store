@@ -8,7 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./store-read": "./src/store-read/index.ts",
-    "./store-admin": "./src/store-admin/index.ts",
+    "./store-admin": "./src/store-admin/client.ts",
     "./compliance": "./src/compliance/index.ts",
     "./typed-data": "./src/typed-data/index.ts"
   },

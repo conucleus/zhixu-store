@@ -1,7 +1,14 @@
 // Postgres-backed registry: verifies wallet signatures, then appends immutable rows per key.
 
+import type {
+  AttestationStatus,
+  DisclosureScope,
+  SupplierProfileEntityType,
+  SupplierProfileVisibility,
+  VisibilityPolicyRule
+} from "@zhixu-store/contract";
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import {
   normalizeDisclosureReceiptRecordInput,
   normalizeListDisclosureReceiptsQuery,
@@ -9,7 +16,6 @@ import {
   normalizeListLatestZhixuRecordsQuery,
   normalizeListStoreSupplierSidsQuery,
   normalizeListSupplierKybAttestationsQuery,
-  normalizeListSupplierProfileHistoryQuery,
   normalizeListUnanchoredDisclosureReceiptsQuery,
   normalizeListZhixuAttestationsQuery,
   normalizeMarkDisclosureReceiptsAnchoredInput,
@@ -33,15 +39,11 @@ import {
 import type {
   DisclosureReceiptRecord,
   DisclosureReceiptRecordInput,
-  DisclosureScope,
   ListDisclosureReceiptsQuery,
-  ListLatestSupplierKybAttestationsQuery,
   ListLatestSupplierProfilesQuery,
-  ListLatestZhixuAttestationsQuery,
   ListLatestZhixuRecordsQuery,
   ListStoreSupplierSidsQuery,
   ListSupplierKybAttestationsQuery,
-  ListSupplierProfileHistoryQuery,
   ListUnanchoredDisclosureReceiptsQuery,
   ListZhixuAttestationsQuery,
   MarkDisclosureReceiptsAnchoredInput,
@@ -51,27 +53,22 @@ import type {
   SignedZhixuAttestationRecordInput,
   SignedZhixuRecordInput,
   SupplierKybAttestationRecord,
-  SupplierKybAttestationStatus,
-  SupplierProfileEntityType,
   SupplierProfileLookupKey,
   SupplierProfileRecord,
-  SupplierProfileVisibility,
   VisibilityPolicyLookupKey,
   VisibilityPolicyRecord,
-  VisibilityPolicyRule,
   ZhixuAttestationRecord,
-  ZhixuAttestationStatus,
   ZhixuRecord,
   ZhixuRecordLookupKey
 } from "../types.js";
 import {
-  assertDisclosureRequestSignature,
   assertSupplierKybAttestationRecordSignature,
   assertSupplierProfileRecordSignature,
   assertVisibilityPolicyRecordSignature,
   assertZhixuAttestationSignature,
   assertZhixuRecordSignature,
   matchesVerifiedDisclosureRequest,
+  verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,
   type VerifiedDisclosureRequest
 } from "../verify.js";
@@ -213,7 +210,7 @@ interface ZhixuAttestationRow extends QueryResultRow {
   readonly attester_sid: string;
   readonly attester_name: string;
   readonly level: string;
-  readonly status: ZhixuAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attested_at: string;
   readonly expires_at: string | null;
   readonly proof_hash: string;
@@ -248,7 +245,7 @@ interface SupplierKybAttestationRow extends QueryResultRow {
   readonly registrar_sid: string;
   readonly registrar_name: string;
   readonly level: string;
-  readonly status: SupplierKybAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attested_at: string;
   readonly expires_at: string | null;
   readonly proof_hash: string;
@@ -267,6 +264,11 @@ interface VisibilityPolicyRow extends QueryResultRow {
   readonly registered_by: string;
   readonly signature: string;
   readonly created_at: Date;
+}
+
+interface VisibilityPolicyStatsRow extends QueryResultRow {
+  readonly max_version: string | null;
+  readonly version_count: string;
 }
 
 interface DisclosureReceiptRow extends QueryResultRow {
@@ -566,22 +568,6 @@ export class PostgresZhixuRegistryStore {
   async listZhixuAttestations(
     query: ListZhixuAttestationsQuery
   ): Promise<readonly ZhixuAttestationRecord[]> {
-    return this.#listZhixuAttestations("listZhixuAttestations", query);
-  }
-
-  async listLatestZhixuAttestations(
-    query: ListLatestZhixuAttestationsQuery
-  ): Promise<readonly ZhixuAttestationRecord[]> {
-    return this.#listZhixuAttestations("listLatestZhixuAttestations", {
-      ...query,
-      latestPerPair: true
-    });
-  }
-
-  async #listZhixuAttestations(
-    operation: string,
-    query: ListZhixuAttestationsQuery
-  ): Promise<readonly ZhixuAttestationRecord[]> {
     const normalized = normalizeListZhixuAttestationsQuery(query);
     const params: unknown[] = [normalized.chainId];
     const conditions = ["chain_id = $1"];
@@ -596,10 +582,6 @@ export class PostgresZhixuRegistryStore {
     if (normalized.planHash !== undefined) {
       params.push(normalized.planHash);
       conditions.push(`plan_hash = $${params.length}`);
-    }
-    if (normalized.attesterAccount !== undefined) {
-      params.push(normalized.attesterAccount);
-      conditions.push(`attester_account = $${params.length}`);
     }
     if (normalized.attesterAccounts !== undefined) {
       params.push(normalized.attesterAccounts);
@@ -621,7 +603,7 @@ export class PostgresZhixuRegistryStore {
          WHERE ${conditions.join(" AND ")}
          ORDER BY plan_id ASC, plan_hash ASC, attester_account ASC, version ASC
          LIMIT $${limitParam}`;
-    const result = await this.#query<ZhixuAttestationRow>(operation, sql, params);
+    const result = await this.#query<ZhixuAttestationRow>("listZhixuAttestations", sql, params);
     return result.rows.map(zhixuAttestationFromRow);
   }
 
@@ -764,29 +746,6 @@ export class PostgresZhixuRegistryStore {
     return result.rows.map(supplierProfileFromRow);
   }
 
-  async listSupplierProfileHistory(
-    query: ListSupplierProfileHistoryQuery
-  ): Promise<readonly SupplierProfileRecord[]> {
-    const normalized = normalizeListSupplierProfileHistoryQuery(query);
-    const params: unknown[] = [normalized.chainId, normalized.sid];
-    const conditions = ["chain_id = $1", "sid = $2"];
-    if (normalized.registeredBy !== undefined) {
-      params.push(normalized.registeredBy);
-      conditions.push(`registered_by = $${params.length}`);
-    }
-    params.push(normalized.limit);
-    const limitParam = params.length;
-    const result = await this.#query<SupplierProfileRow>(
-      "listSupplierProfileHistory",
-      `SELECT ${SUPPLIER_PROFILE_COLUMNS} FROM zhixu_registry_supplier_profiles
-       WHERE ${conditions.join(" AND ")}
-       ORDER BY version ASC, registered_by ASC
-       LIMIT $${limitParam}`,
-      params
-    );
-    return result.rows.map(supplierProfileFromRow);
-  }
-
   async listStoreSupplierSids(
     query: ListStoreSupplierSidsQuery
   ): Promise<readonly Hex[]> {
@@ -856,22 +815,6 @@ export class PostgresZhixuRegistryStore {
   async listSupplierKybAttestations(
     query: ListSupplierKybAttestationsQuery
   ): Promise<readonly SupplierKybAttestationRecord[]> {
-    return this.#listSupplierKybAttestations("listSupplierKybAttestations", query);
-  }
-
-  async listLatestSupplierKybAttestations(
-    query: ListLatestSupplierKybAttestationsQuery
-  ): Promise<readonly SupplierKybAttestationRecord[]> {
-    return this.#listSupplierKybAttestations("listLatestSupplierKybAttestations", {
-      ...query,
-      latestPerPair: true
-    });
-  }
-
-  async #listSupplierKybAttestations(
-    operation: string,
-    query: ListSupplierKybAttestationsQuery
-  ): Promise<readonly SupplierKybAttestationRecord[]> {
     const normalized = normalizeListSupplierKybAttestationsQuery(query);
     const params: unknown[] = [normalized.chainId];
     const conditions = ["chain_id = $1"];
@@ -883,17 +826,9 @@ export class PostgresZhixuRegistryStore {
       params.push(normalized.sids);
       conditions.push(`sid = ANY($${params.length}::text[])`);
     }
-    if (normalized.registrarAccount !== undefined) {
-      params.push(normalized.registrarAccount);
-      conditions.push(`registrar_account = $${params.length}`);
-    }
     if (normalized.registrarAccounts !== undefined) {
       params.push(normalized.registrarAccounts);
       conditions.push(`registrar_account = ANY($${params.length}::text[])`);
-    }
-    if (normalized.asOf !== undefined) {
-      params.push(normalized.asOf);
-      conditions.push(`attested_at::timestamptz <= $${params.length}::timestamptz`);
     }
     params.push(normalized.limit);
     const limitParam = params.length;
@@ -907,7 +842,11 @@ export class PostgresZhixuRegistryStore {
          WHERE ${conditions.join(" AND ")}
          ORDER BY sid ASC, registrar_account ASC, version ASC
          LIMIT $${limitParam}`;
-    const result = await this.#query<SupplierKybAttestationRow>(operation, sql, params);
+    const result = await this.#query<SupplierKybAttestationRow>(
+      "listSupplierKybAttestations",
+      sql,
+      params
+    );
     return result.rows.map(supplierKybAttestationFromRow);
   }
 
@@ -922,15 +861,11 @@ export class PostgresZhixuRegistryStore {
       normalizedOptions.maxVersionsPerKey !== undefined;
 
     if (hasVersionGuardrails) {
-      const precheckStats = await this.#query<{
-        readonly max_version: string | null;
-        readonly version_count: string;
-      }>("registerVisibilityPolicy", VISIBILITY_POLICY_STATS_SQL, [
-        validated.chainId,
-        validated.planId,
-        validated.planHash,
-        validated.registeredBy
-      ]);
+      const precheckStats = await this.#query<VisibilityPolicyStatsRow>(
+        "registerVisibilityPolicy",
+        VISIBILITY_POLICY_STATS_SQL,
+        [validated.chainId, validated.planId, validated.planHash, validated.registeredBy]
+      );
       assertVisibilityPolicyVersionGuardrails(validated, normalizedOptions, precheckStats.rows[0]);
     }
 
@@ -957,10 +892,7 @@ export class PostgresZhixuRegistryStore {
       const lockKey = `visibility_policy:${validated.chainId}:${validated.planId}:${validated.planHash}:${validated.registeredBy}`;
       await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lockKey]);
       if (hasVersionGuardrails) {
-        const stats = await client.query<{
-          readonly max_version: string | null;
-          readonly version_count: string;
-        }>(VISIBILITY_POLICY_STATS_SQL, [
+        const stats = await client.query<VisibilityPolicyStatsRow>(VISIBILITY_POLICY_STATS_SQL, [
           validated.chainId,
           validated.planId,
           validated.planHash,
@@ -1009,7 +941,7 @@ export class PostgresZhixuRegistryStore {
   ): Promise<DisclosureReceiptRecord> {
     const fields = normalizeDisclosureReceiptRecordInput(input);
     if (!matchesVerifiedDisclosureRequest(options?.verifiedRequest, fields, this.#eip1271Verifier)) {
-      await assertDisclosureRequestSignature(
+      await verifyDisclosureRequestSignature(
         {
           chainId: fields.chainId,
           viewer: fields.viewerAccount,
@@ -1149,7 +1081,7 @@ function assertVisibilityPolicyVersionGuardrails(
     readonly requireMonotonicVersion: boolean;
     readonly maxVersionsPerKey?: number;
   },
-  statsRow: { readonly max_version: string | null; readonly version_count: string } | undefined
+  statsRow: VisibilityPolicyStatsRow | undefined
 ): void {
   const currentMaxVersion =
     statsRow?.max_version !== null && statsRow?.max_version !== undefined
@@ -1210,17 +1142,17 @@ function extractPgCode(error: unknown): string | undefined {
 function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {
   return {
     chainId: Number(row.chain_id),
-    planId: row.plan_id,
-    planHash: row.plan_hash,
+    planId: row.plan_id as Hex,
+    planHash: row.plan_hash as Hex,
     version: Number(row.version),
     displayName: row.display_name,
     regions: row.regions,
     categories: row.categories,
     capabilities: row.capabilities,
     ...(row.descriptor_uri !== null ? { descriptorUri: row.descriptor_uri } : {}),
-    descriptorHash: row.descriptor_hash,
-    registeredBy: row.registered_by,
-    signature: row.signature,
+    descriptorHash: row.descriptor_hash as Hex,
+    registeredBy: row.registered_by as Address,
+    signature: row.signature as Hex,
     createdAt: row.created_at.toISOString()
   };
 }
@@ -1228,20 +1160,20 @@ function zhixuRecordFromRow(row: ZhixuRecordRow): ZhixuRecord {
 function zhixuAttestationFromRow(row: ZhixuAttestationRow): ZhixuAttestationRecord {
   return {
     chainId: Number(row.chain_id),
-    planId: row.plan_id,
-    planHash: row.plan_hash,
-    descriptorHash: row.descriptor_hash,
+    planId: row.plan_id as Hex,
+    planHash: row.plan_hash as Hex,
+    descriptorHash: row.descriptor_hash as Hex,
     version: Number(row.version),
-    attesterSid: row.attester_sid,
+    attesterSid: row.attester_sid as Hex,
     attesterName: row.attester_name,
     level: row.level,
     status: row.status,
     attestedAt: row.attested_at,
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
-    proofHash: row.proof_hash,
+    proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
-    attesterAccount: row.attester_account,
-    signature: row.signature,
+    attesterAccount: row.attester_account as Address,
+    signature: row.signature as Hex,
     createdAt: row.created_at.toISOString()
   };
 }
@@ -1249,19 +1181,19 @@ function zhixuAttestationFromRow(row: ZhixuAttestationRow): ZhixuAttestationReco
 function supplierProfileFromRow(row: SupplierProfileRow): SupplierProfileRecord {
   return {
     chainId: Number(row.chain_id),
-    sid: row.sid,
+    sid: row.sid as Hex,
     version: Number(row.version),
     entityType: row.entity_type,
     displayName: row.display_name,
     regions: row.regions,
     categories: row.categories,
     capabilities: row.capabilities,
-    ownerSid: row.owner_sid,
+    ownerSid: row.owner_sid as Hex,
     ...(row.code_audit_uri !== null ? { codeAuditUri: row.code_audit_uri } : {}),
     ...(row.metadata_uri !== null ? { metadataUri: row.metadata_uri } : {}),
     visibility: row.visibility,
-    registeredBy: row.registered_by,
-    signature: row.signature,
+    registeredBy: row.registered_by as Address,
+    signature: row.signature as Hex,
     createdAt: row.created_at.toISOString()
   };
 }
@@ -1269,18 +1201,18 @@ function supplierProfileFromRow(row: SupplierProfileRow): SupplierProfileRecord 
 function supplierKybAttestationFromRow(row: SupplierKybAttestationRow): SupplierKybAttestationRecord {
   return {
     chainId: Number(row.chain_id),
-    sid: row.sid,
+    sid: row.sid as Hex,
     version: Number(row.version),
-    registrarSid: row.registrar_sid,
+    registrarSid: row.registrar_sid as Hex,
     registrarName: row.registrar_name,
     level: row.level,
     status: row.status,
     attestedAt: row.attested_at,
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
-    proofHash: row.proof_hash,
+    proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
-    registrarAccount: row.registrar_account,
-    signature: row.signature,
+    registrarAccount: row.registrar_account as Address,
+    signature: row.signature as Hex,
     createdAt: row.created_at.toISOString()
   };
 }
@@ -1288,43 +1220,43 @@ function supplierKybAttestationFromRow(row: SupplierKybAttestationRow): Supplier
 function visibilityPolicyFromRow(row: VisibilityPolicyRow): VisibilityPolicyRecord {
   return {
     chainId: Number(row.chain_id),
-    planId: row.plan_id,
-    planHash: row.plan_hash,
+    planId: row.plan_id as Hex,
+    planHash: row.plan_hash as Hex,
     version: Number(row.version),
     rules: JSON.parse(row.rules_json) as readonly VisibilityPolicyRule[],
     rulesJson: row.rules_json,
-    registeredBy: row.registered_by,
-    signature: row.signature,
+    registeredBy: row.registered_by as Address,
+    signature: row.signature as Hex,
     createdAt: row.created_at.toISOString()
   };
 }
 
 function disclosureReceiptFromRow(row: DisclosureReceiptRow): DisclosureReceiptRecord {
   return {
-    receiptId: row.receipt_id,
+    receiptId: row.receipt_id as Hex,
     chainId: Number(row.chain_id),
-    viewerAccount: row.viewer_account,
-    viewerSid: row.viewer_sid,
-    targetSid: row.target_sid,
-    disclosedSids: row.disclosed_sids,
-    planId: row.plan_id,
-    orderId: row.order_id,
+    viewerAccount: row.viewer_account as Address,
+    viewerSid: row.viewer_sid as Hex,
+    targetSid: row.target_sid as Hex,
+    disclosedSids: row.disclosed_sids as readonly Hex[],
+    planId: row.plan_id as Hex,
+    orderId: row.order_id as Hex,
     scope: row.scope,
     purpose: row.purpose,
-    disclosedHash: row.disclosed_hash,
-    salt: row.salt,
-    nonce: row.nonce,
+    disclosedHash: row.disclosed_hash as Hex,
+    salt: row.salt as Hex,
+    nonce: row.nonce as Hex,
     issuedAt: Number(row.issued_at),
     expiresAt: Number(row.expires_at),
-    viewerSignature: row.viewer_signature,
+    viewerSignature: row.viewer_signature as Hex,
     ...(row.policy_version !== null ? { policyVersion: Number(row.policy_version) } : {}),
     ...(row.as_of_block !== null ? { asOfBlock: row.as_of_block } : {}),
-    ...(row.commitment_tx_hash !== null ? { commitmentTxHash: row.commitment_tx_hash } : {}),
-    ...(row.anchor_root !== null ? { anchorRoot: row.anchor_root } : {}),
-    ...(row.anchorer !== null ? { anchorer: row.anchorer } : {}),
-    ...(row.anchor_tx_hash !== null ? { anchorTxHash: row.anchor_tx_hash } : {}),
+    ...(row.commitment_tx_hash !== null ? { commitmentTxHash: row.commitment_tx_hash as Hex } : {}),
+    ...(row.anchor_root !== null ? { anchorRoot: row.anchor_root as Hex } : {}),
+    ...(row.anchorer !== null ? { anchorer: row.anchorer as Address } : {}),
+    ...(row.anchor_tx_hash !== null ? { anchorTxHash: row.anchor_tx_hash as Hex } : {}),
     ...(row.merkle_proof_json !== null
-      ? { merkleProof: JSON.parse(row.merkle_proof_json) as readonly string[] }
+      ? { merkleProof: JSON.parse(row.merkle_proof_json) as readonly Hex[] }
       : {}),
     createdAt: row.created_at.toISOString()
   };

@@ -8,7 +8,6 @@ export {
 export {
   DisclosureConsentModal,
   type DisclosureConsentModalProps,
-  type DisclosureScope,
 } from "./DisclosureConsentModal.js";
 
 export {

@@ -13,43 +13,19 @@ import {
   decodeProvenanceWire,
   decodeReadMetaWire,
 } from "@uvp-eth/chain-read-contract";
-import { isAddress } from "viem";
 import { StoreReadContractError } from "./errors.js";
-import { ZERO_ADDRESS, ZERO_BYTES32, normalizeVisibilityPolicyRules } from "./registry.js";
+import { ZERO_BYTES32, normalizeVisibilityPolicyRules } from "./registry.js";
 import * as wire from "./store-wire.js";
-
-export const decodeStoreSupplierProfileWire = (
-  value: unknown,
-  path = "profile",
-): wire.StoreSupplierProfile => assertSchema(wire.StoreSupplierProfileSchema, value, path);
-
-export const decodeStoreSupplierKybAttestationWire = (
-  value: unknown,
-  path = "kybAttestation",
-): wire.StoreSupplierKybAttestation =>
-  assertSchema(wire.StoreSupplierKybAttestationSchema, value, path);
 
 export function decodeStoreDisclosureRequestTokenWire(
   value: unknown,
   path = "disclosureRequest",
 ): wire.StoreDisclosureRequestToken {
   const token = assertSchema(wire.StoreDisclosureRequestTokenSchema, value, path);
-  if (!isAddress(token.viewer, { strict: false }) || token.viewer.toLowerCase() === ZERO_ADDRESS) {
-    throw new StoreReadContractError(`${path}.viewer`, "must be a non-zero EVM address");
-  }
   if (token.expiresAt <= token.issuedAt) {
     throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");
   }
   return token;
-}
-
-export function decodeStoreDisclosureReceiptWire(
-  value: unknown,
-  path = "disclosureReceipt",
-): wire.StoreDisclosureReceipt {
-  const receipt = assertSchema(wire.StoreDisclosureReceiptSchema, value, path);
-  assertDisclosureReceiptInvariants(receipt, path);
-  return receipt;
 }
 
 export function decodeStoreDisclosureReceiptsResponse(
@@ -61,15 +37,6 @@ export function decodeStoreDisclosureReceiptsResponse(
   });
   optionalReadMeta(response.meta);
   return response;
-}
-
-export function decodeStoreSupplierProjectionWire(
-  value: unknown,
-  path = "supplier",
-): wire.StoreSupplierProjection {
-  const supplier = assertSchema(wire.StoreSupplierProjectionSchema, value, path);
-  decodeSupplierProvenances(supplier, path);
-  return supplier;
 }
 
 export function decodeStoreSupplierResponse(body: unknown): wire.StoreSupplierResponse {
@@ -111,21 +78,7 @@ export function decodeStoreComplianceProofPack(
   return pack;
 }
 
-export function decodeStoreZhixuDescriptorWire(
-  value: unknown,
-  path = "descriptor",
-): wire.StoreZhixuDescriptor {
-  const descriptor = assertSchema(wire.StoreZhixuDescriptorSchema, value, path);
-  assertDescriptorHashBinding(descriptor, path);
-  return descriptor;
-}
-
-export const decodeStoreZhixuAttestationWire = (
-  value: unknown,
-  path = "zhixuAttestation",
-): wire.StoreZhixuAttestation => assertSchema(wire.StoreZhixuAttestationSchema, value, path);
-
-export function decodeStorePlanCatalogEntryWire(
+function decodeStorePlanCatalogEntryWire(
   value: unknown,
   path = "plan",
 ): wire.StorePlanCatalogEntry {
@@ -251,19 +204,6 @@ function assertDisclosureReceiptInvariants(
   receipt: wire.StoreDisclosureReceipt,
   path: string,
 ): void {
-  if (
-    !isAddress(receipt.viewerAccount, { strict: false }) ||
-    receipt.viewerAccount.toLowerCase() === ZERO_ADDRESS
-  ) {
-    throw new StoreReadContractError(`${path}.viewerAccount`, "must be a non-zero EVM address");
-  }
-  if (
-    receipt.anchorer !== undefined &&
-    (!isAddress(receipt.anchorer, { strict: false }) ||
-      receipt.anchorer.toLowerCase() === ZERO_ADDRESS)
-  ) {
-    throw new StoreReadContractError(`${path}.anchorer`, "must be a non-zero EVM address");
-  }
   if (receipt.expiresAt <= receipt.issuedAt) {
     throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");
   }
@@ -304,9 +244,6 @@ function assertDescriptorHashBinding(descriptor: wire.StoreZhixuDescriptor, path
 function decodeSupplierProvenances(supplier: wire.StoreSupplierProjection, path: string): void {
   if (supplier.registeredAt !== undefined) {
     decodeChainField(() => decodeProvenanceWire(supplier.registeredAt, `${path}.registeredAt`));
-  }
-  if (supplier.updatedAt !== undefined) {
-    decodeChainField(() => decodeProvenanceWire(supplier.updatedAt, `${path}.updatedAt`));
   }
 }
 

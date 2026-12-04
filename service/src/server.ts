@@ -10,11 +10,9 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import { createPublicClient, http } from "viem";
-import { STAGE_VIEW_DELEGATE_ABI, ZHIXU_ADMIN_TOKEN_HEADER } from "@zhixu-store/contract";
+import { STAGE_VIEWER_AUTHORIZER_ABI } from "@uvp-eth/protocol-bindings";
 import {
   ConfigError,
   consoleLogger,
@@ -28,6 +26,7 @@ import {
   createChainReadClient,
   type ChainReadClient,
 } from "@uvp-eth/uvp-client/chain-read";
+import { ZHIXU_ADMIN_TOKEN_HEADER } from "@zhixu-store/contract";
 import {
   createViemEip1271Verifier,
   PostgresZhixuRegistryStore,
@@ -35,6 +34,7 @@ import {
   type Eip1271SignatureVerifier,
 } from "@zhixu-store/registry";
 import {
+  isDirectRun,
   isLoopbackHost,
   loadStoreServiceConfigFromEnv,
   type StoreServiceConfig,
@@ -51,18 +51,18 @@ const DEFAULT_HEADERS_TIMEOUT_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 10_000;
-export const MAX_REQUEST_BODY_BYTES = 1_048_576;
+const MAX_REQUEST_BODY_BYTES = 1_048_576;
 
-export interface StageViewDelegateReadClient {
+interface StageViewDelegateReadClient {
   readContract(args: {
     readonly address: Address;
-    readonly abi: typeof STAGE_VIEW_DELEGATE_ABI;
+    readonly abi: typeof STAGE_VIEWER_AUTHORIZER_ABI;
     readonly functionName: "isAuthorizedStageViewer";
     readonly args: readonly [Hex, Hex, Hex, Hex];
   }): Promise<boolean>;
 }
 
-export function createViemStageViewDelegateChecker(
+function createViemStageViewDelegateChecker(
   publicClient: StageViewDelegateReadClient,
   timeoutMs = 3_000,
 ): StageViewDelegateChecker {
@@ -72,7 +72,7 @@ export function createViemStageViewDelegateChecker(
       const allowed = await Promise.race([
         publicClient.readContract({
           address: contractAddress,
-          abi: STAGE_VIEW_DELEGATE_ABI,
+          abi: STAGE_VIEWER_AUTHORIZER_ABI,
           functionName: "isAuthorizedStageViewer",
           args: [planId, orderId, stageId, viewerSid],
         }),
@@ -188,13 +188,9 @@ export async function startStoreApiServer(
 
     server = createServer((request, response) => {
       const requestId = requestIdFromHeaders(request);
-      const runId = runIdFromHeaders(request, config.api.defaultRunId);
       void (async () => {
         setCorsHeaders(response, request, allowedOrigins);
         response.setHeader("x-request-id", requestId);
-        if (runId) {
-          response.setHeader("x-uvp-run-id", runId);
-        }
 
         let url: URL;
         try {
@@ -210,7 +206,6 @@ export async function startStoreApiServer(
               },
             },
             requestId,
-            runId,
           );
           return;
         }
@@ -226,7 +221,7 @@ export async function startStoreApiServer(
         if (method === "POST") {
           const parsedBody = await readJsonBody(request, MAX_REQUEST_BODY_BYTES);
           if (!parsedBody.ok) {
-            sendJsonResponse(response, parsedBody.response, requestId, runId);
+            sendJsonResponse(response, parsedBody.response, requestId);
             return;
           }
           body = parsedBody.body;
@@ -240,10 +235,9 @@ export async function startStoreApiServer(
           ...(body !== undefined ? { body } : {}),
         });
 
-        const responseBody = sendJsonResponse(response, apiResponse, requestId, runId);
+        const responseBody = sendJsonResponse(response, apiResponse, requestId);
         logger.info("store api request completed", {
           requestId,
-          ...(runId ? { runId } : {}),
           method,
           pathname: url.pathname,
           status: apiResponse.status,
@@ -253,7 +247,6 @@ export async function startStoreApiServer(
         const message = redactEndpointErrorMessage(error);
         logger.error("store api request failed", {
           requestId,
-          ...(runId ? { runId } : {}),
           method: request.method,
           pathname: request.url ?? "/",
           status: 500,
@@ -266,22 +259,19 @@ export async function startStoreApiServer(
           }
           return;
         }
-        response.statusCode = 500;
         setCorsHeaders(response, request, allowedOrigins);
         response.setHeader("x-request-id", requestId);
-        if (runId) {
-          response.setHeader("x-uvp-run-id", runId);
-        }
-        response.setHeader("content-type", "application/json; charset=utf-8");
-        const body = withErrorMetadata(
+        sendJsonResponse(
+          response,
           {
-            error: "internal_server_error",
-            message,
+            status: 500,
+            body: {
+              error: "internal_server_error",
+              message,
+            },
           },
           requestId,
-          runId,
         );
-        response.end(JSON.stringify(body));
       });
     });
 
@@ -431,7 +421,6 @@ function sendJsonResponse(
   response: ServerResponse,
   apiResponse: StoreApiResponse,
   requestId: string,
-  runId: string | undefined,
 ): unknown {
   response.statusCode = apiResponse.status;
   if (apiResponse.headers) {
@@ -442,7 +431,7 @@ function sendJsonResponse(
   response.setHeader("content-type", "application/json; charset=utf-8");
   const responseBody =
     apiResponse.status >= 400
-      ? withErrorMetadata(apiResponse.body, requestId, runId)
+      ? withErrorMetadata(apiResponse.body, requestId)
       : apiResponse.body;
   response.end(JSON.stringify(responseBody, jsonReplacer));
   return responseBody;
@@ -456,11 +445,11 @@ function setCorsHeaders(
   response.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
   response.setHeader(
     "access-control-allow-headers",
-    `authorization, content-type, x-request-id, x-uvp-request-id, x-run-id, x-uvp-run-id, x-uvp-disclosure-request, ${ZHIXU_ADMIN_TOKEN_HEADER}`,
+    `authorization, content-type, x-request-id, x-uvp-request-id, x-uvp-disclosure-request, ${ZHIXU_ADMIN_TOKEN_HEADER}`,
   );
   response.setHeader(
     "access-control-expose-headers",
-    "x-request-id, x-uvp-run-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by",
+    "x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by",
   );
   response.setHeader("access-control-max-age", "86400");
   const origin = request.headers.origin?.trim() ?? "";
@@ -487,32 +476,17 @@ function requestIdFromHeaders(request: IncomingMessage): string {
   return normalizeCorrelationId(value) ?? randomUUID();
 }
 
-function runIdFromHeaders(
-  request: IncomingMessage,
-  defaultRunId: string | undefined,
-): string | undefined {
-  const header = request.headers["x-uvp-run-id"] ?? request.headers["x-run-id"];
-  const value = Array.isArray(header) ? header[0] : header;
-  return normalizeCorrelationId(value) ?? defaultRunId;
-}
-
-function withErrorMetadata(
-  body: unknown,
-  requestId: string,
-  runId: string | undefined,
-): unknown {
+function withErrorMetadata(body: unknown, requestId: string): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return {
       error: "request_failed",
       message: redactEndpointErrorMessage(body),
       requestId,
-      ...(runId ? { runId } : {}),
     };
   }
   return {
     ...(body as Record<string, unknown>),
     requestId,
-    ...(runId ? { runId } : {}),
   };
 }
 
@@ -530,14 +504,6 @@ function extractResponseLogFields(body: unknown): Record<string, unknown> {
 
 function jsonReplacer(_key: string, value: unknown): unknown {
   return typeof value === "bigint" ? value.toString() : value;
-}
-
-function isDirectRun(metaUrl: string, argv: readonly string[] = process.argv): boolean {
-  const entrypoint = argv[1];
-  if (typeof entrypoint !== "string" || entrypoint.length === 0) {
-    return false;
-  }
-  return metaUrl === pathToFileURL(resolve(entrypoint)).href;
 }
 
 function installGracefulShutdown(server: Server): void {

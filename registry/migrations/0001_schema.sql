@@ -45,9 +45,6 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_zhixu_attestations (
 CREATE INDEX IF NOT EXISTS zhixu_registry_zhixu_attestations_latest_idx
   ON zhixu_registry_zhixu_attestations (chain_id, plan_id, plan_hash, attester_account, version DESC);
 
-CREATE INDEX IF NOT EXISTS zhixu_registry_zhixu_attestations_attester_idx
-  ON zhixu_registry_zhixu_attestations (chain_id, attester_account);
-
 CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_profiles (
   chain_id BIGINT NOT NULL,
   sid TEXT NOT NULL CHECK (octet_length(sid) = 66),

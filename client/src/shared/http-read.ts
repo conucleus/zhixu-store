@@ -1,6 +1,6 @@
-// Minimal browser-safe read-only HTTP transport for @zhixu-store/client/store-read:
-// URL/timeout validation, abortable body reads, query serialization, status/body
-// error mapping, and StoreReadContractError wire-parse wrapping.
+// Shared browser-safe JSON HTTP transport for @zhixu-store/client:
+// URL/timeout validation, abortable body reads, unified GET/POST JSON request
+// execution, query serialization, and StoreReadError mapping.
 
 import { StoreReadContractError } from "@zhixu-store/contract";
 
@@ -40,11 +40,7 @@ export class StoreReadError extends Error {
   readonly unwatchedPlanIds?: readonly string[];
   readonly watchedPlanIds?: readonly string[];
 
-  constructor(
-    code: StoreReadErrorCode,
-    message: string,
-    options: StoreReadErrorOptions,
-  ) {
+  constructor(code: StoreReadErrorCode, message: string, options: StoreReadErrorOptions) {
     super(message);
     this.code = code;
     this.status = options.status;
@@ -74,15 +70,15 @@ export class StoreReadError extends Error {
 }
 
 export interface StoreReadRequestInit {
-  readonly method: "GET";
+  readonly method: "GET" | "POST";
   readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string;
   readonly signal: AbortSignal;
 }
 
 export interface StoreReadHttpResponse {
   readonly ok: boolean;
   readonly status: number;
-  readonly headers?: { get(name: string): string | null };
   text(): Promise<string>;
 }
 
@@ -102,14 +98,12 @@ export interface CreateStoreHttpTransportOptions {
 }
 
 export interface StoreHttpTransport {
-  request(
-    pathname: string,
-    extraHeaders?: Readonly<Record<string, string>>,
-  ): Promise<unknown>;
+  request(pathname: string, extraHeaders?: Readonly<Record<string, string>>): Promise<unknown>;
   requestOptional(
     pathname: string,
     extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<unknown | undefined>;
+  postJson(pathname: string, payload: unknown): Promise<unknown>;
   parseWire<TValue>(description: string, parse: () => TValue): TValue;
 }
 
@@ -118,143 +112,150 @@ export type CsvFilterResult =
   | { readonly kind: "empty"; readonly value: undefined }
   | { readonly kind: "present"; readonly value: string };
 
+export const defaultStoreFetcher: StoreReadFetcher = (url, init) =>
+  fetch(url, {
+    method: init.method,
+    headers: init.headers,
+    signal: init.signal,
+    ...(init.body !== undefined ? { body: init.body } : {}),
+  });
+
+export interface ExecuteJsonHttpRequestParams<TError extends Error> {
+  readonly url: string;
+  readonly method: "GET" | "POST";
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body?: string;
+  readonly timeoutMs: number;
+  readonly fetcher: StoreReadFetcher;
+  readonly onTimeout: (cause?: unknown) => TError;
+  readonly onTransport: (stage: "request" | "body", cause: unknown) => TError;
+  readonly onHttpError: (
+    status: number,
+    parsedError: Record<string, unknown> | undefined,
+    serverErrorCode: string | undefined,
+  ) => TError;
+  readonly onInvalidJson: (cause: unknown) => TError;
+}
+
+export async function executeJsonHttpRequest<TError extends Error>(
+  params: ExecuteJsonHttpRequestParams<TError>,
+): Promise<unknown> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, params.timeoutMs);
+
+  try {
+    let response: StoreReadHttpResponse;
+    try {
+      response = await params.fetcher(params.url, {
+        method: params.method,
+        headers: params.headers,
+        signal: controller.signal,
+        ...(params.body !== undefined ? { body: params.body } : {}),
+      });
+    } catch (error) {
+      if (timedOut) {
+        throw params.onTimeout(error);
+      }
+      throw params.onTransport("request", error);
+    }
+
+    let text: string;
+    try {
+      text = await readBody(response, controller.signal);
+    } catch (error) {
+      if (timedOut) {
+        throw params.onTimeout(error);
+      }
+      throw params.onTransport("body", error);
+    }
+    if (timedOut) {
+      throw params.onTimeout();
+    }
+
+    if (!response.ok) {
+      const parsedError = parseErrorBody(text);
+      const serverErrorCode = serverErrorCodeFromRecord(parsedError);
+      throw params.onHttpError(response.status, parsedError, serverErrorCode);
+    }
+
+    try {
+      return JSON.parse(text) as unknown;
+    } catch (error) {
+      throw params.onInvalidJson(error);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createStoreHttpTransport(
   options: CreateStoreHttpTransportOptions,
 ): StoreHttpTransport {
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
-  const timeoutMs = normalizeTimeout(options.timeoutMs);
-  const fetcher = options.fetcher ?? defaultFetcher;
+  const baseUrl = validateClientConfig(
+    () => validateHttpBaseUrl(options.baseUrl),
+    "store read baseUrl must be an absolute http(s) URL without credentials, query, or fragment",
+    (message) => new StoreReadError("invalid_config", message, { retryable: false }),
+  );
+  const timeoutMs = validateClientConfig(
+    () => validatePositiveTimeoutMs(options.timeoutMs),
+    "store read timeoutMs must be a positive integer",
+    (message) => new StoreReadError("invalid_config", message, { retryable: false }),
+  );
+  const fetcher = options.fetcher ?? defaultStoreFetcher;
 
-  function timeoutError(pathname: string, cause?: unknown): StoreReadError {
-    return new StoreReadError(
-      "timeout",
-      `store read timed out after ${timeoutMs}ms (request or response body): GET ${pathname}`,
-      cause === undefined ? { retryable: true } : { retryable: true, cause },
-    );
+  function send(
+    method: "GET" | "POST",
+    pathname: string,
+    headers: Readonly<Record<string, string>>,
+    body?: string,
+  ): Promise<unknown> {
+    return executeJsonHttpRequest({
+      url: `${baseUrl}${pathname}`,
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      timeoutMs,
+      fetcher,
+      onTimeout: (cause) =>
+        new StoreReadError(
+          "timeout",
+          `store read timed out after ${timeoutMs}ms (request or response body): ${method} ${pathname}`,
+          cause === undefined ? { retryable: true } : { retryable: true, cause },
+        ),
+      onTransport: (stage, cause) =>
+        new StoreReadError(
+          "transport",
+          stage === "request"
+            ? `store read transport failed: ${method} ${pathname}`
+            : `store read response body could not be read: ${method} ${pathname}`,
+          { retryable: true, cause },
+        ),
+      onHttpError: (status, parsedError, serverErrorCode) =>
+        mapStoreReadHttpError(method, pathname, status, parsedError, serverErrorCode),
+      onInvalidJson: (cause) =>
+        new StoreReadError(
+          "invalid_response",
+          `store read returned invalid JSON: ${method} ${pathname}`,
+          { retryable: false, cause },
+        ),
+    });
   }
 
-  async function request(
+  function request(
     pathname: string,
     extraHeaders?: Readonly<Record<string, string>>,
   ): Promise<unknown> {
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-
-    try {
-      let response: StoreReadHttpResponse;
-      try {
-        response = await fetcher(`${baseUrl}${pathname}`, {
-          method: "GET",
-          headers:
-            extraHeaders === undefined
-              ? { accept: "application/json" }
-              : { accept: "application/json", ...extraHeaders },
-          signal: controller.signal,
-        });
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(pathname, error);
-        }
-        throw new StoreReadError("transport", `store read transport failed: GET ${pathname}`, {
-          retryable: true,
-          cause: error,
-        });
-      }
-
-      let text: string;
-      try {
-        text = await readBody(response, controller.signal);
-      } catch (error) {
-        if (timedOut) {
-          throw timeoutError(pathname, error);
-        }
-        throw new StoreReadError(
-          "transport",
-          `store read response body could not be read: GET ${pathname}`,
-          { retryable: true, cause: error },
-        );
-      }
-      if (timedOut) {
-        throw timeoutError(pathname);
-      }
-
-      if (!response.ok) {
-        const parsedError = parseErrorBody(text);
-        const serverErrorCode = serverErrorCodeFromRecord(parsedError);
-
-        if (response.status === 404) {
-          throw new StoreReadError("not_found", `store read resource was not found: GET ${pathname}`, {
-            status: 404,
-            retryable: false,
-            ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
-          });
-        }
-
-        if (response.status === 422 && parsedError?.["error"] === "plan_not_watched") {
-          const planId = formatOptionalStringField(parsedError["planId"]);
-          const unwatchedPlanIds = formatOptionalStringArrayField(parsedError["unwatchedPlanIds"]);
-          const watchedPlanIds = formatOptionalStringArrayField(parsedError["watchedPlanIds"]);
-          throw new StoreReadError(
-            "plan_not_watched",
-            `store read plan is not watched by scoped projection: GET ${pathname}`,
-            {
-              status: 422,
-              serverErrorCode: "plan_not_watched",
-              retryable: false,
-              ...(planId === undefined ? {} : { planId }),
-              ...(unwatchedPlanIds === undefined ? {} : { unwatchedPlanIds }),
-              ...(watchedPlanIds === undefined ? {} : { watchedPlanIds }),
-            },
-          );
-        }
-
-        if (
-          response.status === 503 &&
-          parsedError?.["error"] === "chain_projection_behind_min_block"
-        ) {
-          const scannedThroughBlock = formatOptionalBlockField(parsedError["scannedThroughBlock"]);
-          const requiredBlock = formatOptionalBlockField(parsedError["requiredBlock"]);
-          throw new StoreReadError(
-            "behind_min_block",
-            `store read projection is behind minBlock: GET ${pathname}`,
-            {
-              status: 503,
-              serverErrorCode: "chain_projection_behind_min_block",
-              retryable: true,
-              ...(scannedThroughBlock === undefined ? {} : { scannedThroughBlock }),
-              ...(requiredBlock === undefined ? {} : { requiredBlock }),
-            },
-          );
-        }
-
-        throw new StoreReadError(
-          "http",
-          `store read failed with HTTP ${response.status}` +
-            `${serverErrorCode === undefined ? "" : ` (${serverErrorCode})`}: GET ${pathname}`,
-          {
-            status: response.status,
-            retryable: response.status >= 500,
-            ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
-          },
-        );
-      }
-
-      try {
-        return JSON.parse(text) as unknown;
-      } catch (error) {
-        throw new StoreReadError(
-          "invalid_response",
-          `store read returned invalid JSON: GET ${pathname}`,
-          { retryable: false, cause: error },
-        );
-      }
-    } finally {
-      clearTimeout(timer);
-    }
+    return send(
+      "GET",
+      pathname,
+      extraHeaders === undefined
+        ? { accept: "application/json" }
+        : { accept: "application/json", ...extraHeaders },
+    );
   }
 
   async function requestOptional(
@@ -269,6 +270,15 @@ export function createStoreHttpTransport(
       }
       throw error;
     }
+  }
+
+  function postJson(pathname: string, payload: unknown): Promise<unknown> {
+    return send(
+      "POST",
+      pathname,
+      { accept: "application/json", "content-type": "application/json" },
+      JSON.stringify(payload),
+    );
   }
 
   function parseWire<TValue>(description: string, parse: () => TValue): TValue {
@@ -286,20 +296,87 @@ export function createStoreHttpTransport(
     }
   }
 
-  return {
-    request,
-    requestOptional,
-    parseWire,
-  };
+  return { request, requestOptional, postJson, parseWire };
+}
+
+function mapStoreReadHttpError(
+  method: "GET" | "POST",
+  pathname: string,
+  status: number,
+  parsedError: Record<string, unknown> | undefined,
+  serverErrorCode: string | undefined,
+): StoreReadError {
+  if (status === 404) {
+    return new StoreReadError("not_found", `store read resource was not found: ${method} ${pathname}`, {
+      status: 404,
+      retryable: false,
+      ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
+    });
+  }
+
+  if (status === 422 && parsedError?.["error"] === "plan_not_watched") {
+    const planId = formatOptionalStringField(parsedError["planId"]);
+    const unwatchedPlanIds = formatOptionalStringArrayField(parsedError["unwatchedPlanIds"]);
+    const watchedPlanIds = formatOptionalStringArrayField(parsedError["watchedPlanIds"]);
+    return new StoreReadError(
+      "plan_not_watched",
+      `store read plan is not watched by scoped projection: ${method} ${pathname}`,
+      {
+        status: 422,
+        serverErrorCode: "plan_not_watched",
+        retryable: false,
+        ...(planId === undefined ? {} : { planId }),
+        ...(unwatchedPlanIds === undefined ? {} : { unwatchedPlanIds }),
+        ...(watchedPlanIds === undefined ? {} : { watchedPlanIds }),
+      },
+    );
+  }
+
+  if (status === 503 && parsedError?.["error"] === "chain_projection_behind_min_block") {
+    const scannedThroughBlock = formatOptionalBlockField(parsedError["scannedThroughBlock"]);
+    const requiredBlock = formatOptionalBlockField(parsedError["requiredBlock"]);
+    return new StoreReadError(
+      "behind_min_block",
+      `store read projection is behind minBlock: ${method} ${pathname}`,
+      {
+        status: 503,
+        serverErrorCode: "chain_projection_behind_min_block",
+        retryable: true,
+        ...(scannedThroughBlock === undefined ? {} : { scannedThroughBlock }),
+        ...(requiredBlock === undefined ? {} : { requiredBlock }),
+      },
+    );
+  }
+
+  return new StoreReadError(
+    "http",
+    `store read failed with HTTP ${status}` +
+      `${serverErrorCode === undefined ? "" : ` (${serverErrorCode})`}: ${method} ${pathname}`,
+    {
+      status,
+      retryable: status >= 500,
+      ...(serverErrorCode === undefined ? {} : { serverErrorCode }),
+    },
+  );
+}
+
+export function validateClientConfig<TValue, TError extends Error>(
+  validate: () => TValue,
+  message: string,
+  makeError: (message: string) => TError,
+): TValue {
+  try {
+    return validate();
+  } catch {
+    throw makeError(message);
+  }
 }
 
 export function parseCsvFilter(values: readonly string[] | undefined): CsvFilterResult {
   if (values === undefined) {
     return { kind: "omitted", value: undefined };
   }
-  const filtered = values
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  const filtered = values.map((entry) => entry.trim()).filter((entry) => entry.length > 0);
   if (filtered.length === 0) {
     return { kind: "empty", value: undefined };
   }
@@ -321,18 +398,14 @@ export function withQuery(
   return query.length > 0 ? `${pathname}?${query}` : pathname;
 }
 
-export function formatBlockParam(
-  value: string | number | bigint | undefined,
-): string | undefined {
+export function formatBlockParam(value: string | number | bigint | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
   }
   return typeof value === "string" ? value : String(value);
 }
 
-const defaultFetcher: StoreReadFetcher = (url, init) => fetch(url, init);
-
-export function readBody(response: StoreReadHttpResponse, signal: AbortSignal): Promise<string> {
+function readBody(response: StoreReadHttpResponse, signal: AbortSignal): Promise<string> {
   if (signal.aborted) {
     return Promise.reject(new Error("response body read aborted"));
   }
@@ -383,37 +456,13 @@ export function validatePositiveTimeoutMs(raw: number | undefined): number {
   return value;
 }
 
-function normalizeBaseUrl(raw: string): string {
-  try {
-    return validateHttpBaseUrl(raw);
-  } catch {
-    throw new StoreReadError(
-      "invalid_config",
-      "store read baseUrl must be an absolute http(s) URL without credentials, query, or fragment",
-      { retryable: false },
-    );
-  }
-}
-
-function normalizeTimeout(raw: number | undefined): number {
-  try {
-    return validatePositiveTimeoutMs(raw);
-  } catch {
-    throw new StoreReadError(
-      "invalid_config",
-      "store read timeoutMs must be a positive integer",
-      { retryable: false },
-    );
-  }
-}
-
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
 }
 
-export function parseErrorBody(text: string): Record<string, unknown> | undefined {
+function parseErrorBody(text: string): Record<string, unknown> | undefined {
   try {
     return asRecord(JSON.parse(text) as unknown);
   } catch {
@@ -455,7 +504,7 @@ function formatOptionalStringArrayField(value: unknown): readonly string[] | und
   return items;
 }
 
-export function serverErrorCodeFromRecord(
+function serverErrorCodeFromRecord(
   record: Record<string, unknown> | undefined,
 ): string | undefined {
   const code = record?.["error"];

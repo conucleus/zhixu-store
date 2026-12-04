@@ -1,26 +1,23 @@
-// Zhixu registry DTOs: append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord, SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
+// Zhixu registry DTOs: append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord,
+// SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
+// Input DTO shapes are single-sourced in @zhixu-store/contract; persisted records carry
+// canonical lowercase Hex/Address fields.
 
 import type {
   AttestationStatus,
   DisclosureScope,
-  SupplierKybAttestationStatus,
+  SignedVisibilityPolicyRecordWireInput,
+  SignedZhixuRecordWireInput,
+  SupplierKybAttestationRecordTypedDataInput,
   SupplierProfileEntityType,
+  SupplierProfileRecordTypedDataInput,
   SupplierProfileVisibility,
+  VisibilityPolicyRecordTypedDataInput,
   VisibilityPolicyRule,
-  VisibilityPolicyRuleInput,
-  ZhixuAttestationStatus
+  ZhixuAttestationRecordTypedDataInput,
+  ZhixuRecordTypedDataInput
 } from "@zhixu-store/contract";
-
-export type {
-  AttestationStatus,
-  DisclosureScope,
-  SupplierKybAttestationStatus,
-  SupplierProfileEntityType,
-  SupplierProfileVisibility,
-  VisibilityPolicyRule,
-  VisibilityPolicyRuleInput,
-  ZhixuAttestationStatus
-};
+import type { Address, Hex } from "viem";
 
 export interface ZhixuRecordLookupKey {
   readonly chainId: number;
@@ -29,40 +26,22 @@ export interface ZhixuRecordLookupKey {
   readonly registeredBy?: string;
 }
 
-export interface ZhixuRecordKey {
-  readonly chainId: number;
-  readonly planId: string;
-  readonly planHash: string;
-  readonly registeredBy: string;
-  readonly version: number;
-}
-
-export interface ZhixuRecordFields extends ZhixuRecordKey {
-  readonly displayName: string;
-  readonly regions?: readonly string[];
-  readonly categories?: readonly string[];
-  readonly capabilities?: readonly string[];
-  readonly descriptorUri?: string;
-  readonly descriptorHash?: string;
-}
-
-export interface SignedZhixuRecordInput extends ZhixuRecordFields {
-  readonly signature: string;
-}
+export type ZhixuRecordFields = ZhixuRecordTypedDataInput;
+export type SignedZhixuRecordInput = SignedZhixuRecordWireInput;
 
 export interface ZhixuRecord {
   readonly chainId: number;
-  readonly planId: string;
-  readonly planHash: string;
+  readonly planId: Hex;
+  readonly planHash: Hex;
   readonly version: number;
   readonly displayName: string;
   readonly regions: readonly string[];
   readonly categories: readonly string[];
   readonly capabilities: readonly string[];
   readonly descriptorUri?: string;
-  readonly descriptorHash: string;
-  readonly registeredBy: string;
-  readonly signature: string;
+  readonly descriptorHash: Hex;
+  readonly registeredBy: Address;
+  readonly signature: Hex;
   readonly createdAt: string;
 }
 
@@ -77,46 +56,29 @@ export interface ListLatestZhixuRecordsQuery {
   readonly limit?: number;
 }
 
-export interface ZhixuAttestationRecordKey {
-  readonly chainId: number;
-  readonly planId: string;
-  readonly planHash: string;
-  readonly attesterAccount: string;
-  readonly version: number;
-}
-
-export interface ZhixuAttestationRecordFields extends ZhixuAttestationRecordKey {
-  readonly descriptorHash?: string;
-  readonly attesterSid?: string;
-  readonly attesterName: string;
-  readonly level: string;
-  readonly status: ZhixuAttestationStatus;
-  readonly attestedAt: string;
-  readonly expiresAt?: string;
-  readonly proofHash: string;
-  readonly proofUri?: string;
-}
-
-export interface SignedZhixuAttestationRecordInput extends ZhixuAttestationRecordFields {
+export type ZhixuAttestationRecordFields = Omit<ZhixuAttestationRecordTypedDataInput, "status"> & {
+  readonly status: AttestationStatus;
+};
+export type SignedZhixuAttestationRecordInput = ZhixuAttestationRecordFields & {
   readonly signature: string;
-}
+};
 
 export interface ZhixuAttestationRecord {
   readonly chainId: number;
-  readonly planId: string;
-  readonly planHash: string;
-  readonly descriptorHash: string;
+  readonly planId: Hex;
+  readonly planHash: Hex;
+  readonly descriptorHash: Hex;
   readonly version: number;
-  readonly attesterSid: string;
+  readonly attesterSid: Hex;
   readonly attesterName: string;
   readonly level: string;
-  readonly status: ZhixuAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attestedAt: string;
   readonly expiresAt?: string;
-  readonly proofHash: string;
+  readonly proofHash: Hex;
   readonly proofUri?: string;
-  readonly attesterAccount: string;
-  readonly signature: string;
+  readonly attesterAccount: Address;
+  readonly signature: Hex;
   readonly createdAt: string;
 }
 
@@ -125,17 +87,11 @@ export interface ListZhixuAttestationsQuery {
   readonly planId?: string;
   readonly planIds?: readonly string[];
   readonly planHash?: string;
-  readonly attesterAccount?: string;
   readonly attesterAccounts?: readonly string[];
   readonly asOf?: string;
   readonly latestPerPair?: boolean;
   readonly limit?: number;
 }
-
-export type ListLatestZhixuAttestationsQuery = Omit<
-  ListZhixuAttestationsQuery,
-  "latestPerPair"
->;
 
 export interface SupplierProfileLookupKey {
   readonly chainId: number;
@@ -143,48 +99,32 @@ export interface SupplierProfileLookupKey {
   readonly registeredBy?: string;
 }
 
-export interface ListSupplierProfileHistoryQuery extends SupplierProfileLookupKey {
-  readonly limit?: number;
-}
-
-export interface SupplierProfileRecordKey {
-  readonly chainId: number;
-  readonly sid: string;
-  readonly registeredBy: string;
-  readonly version: number;
-}
-
-export interface SupplierProfileRecordFields extends SupplierProfileRecordKey {
+export type SupplierProfileRecordFields = Omit<
+  SupplierProfileRecordTypedDataInput,
+  "entityType" | "visibility"
+> & {
   readonly entityType: SupplierProfileEntityType;
-  readonly displayName: string;
-  readonly regions?: readonly string[];
-  readonly categories?: readonly string[];
-  readonly capabilities?: readonly string[];
-  readonly ownerSid?: string;
-  readonly codeAuditUri?: string;
-  readonly metadataUri?: string;
   readonly visibility?: SupplierProfileVisibility;
-}
-
-export interface SignedSupplierProfileRecordInput extends SupplierProfileRecordFields {
+};
+export type SignedSupplierProfileRecordInput = SupplierProfileRecordFields & {
   readonly signature: string;
-}
+};
 
 export interface SupplierProfileRecord {
   readonly chainId: number;
-  readonly sid: string;
+  readonly sid: Hex;
   readonly version: number;
   readonly entityType: SupplierProfileEntityType;
   readonly displayName: string;
   readonly regions: readonly string[];
   readonly categories: readonly string[];
   readonly capabilities: readonly string[];
-  readonly ownerSid: string;
+  readonly ownerSid: Hex;
   readonly codeAuditUri?: string;
   readonly metadataUri?: string;
   readonly visibility: SupplierProfileVisibility;
-  readonly registeredBy: string;
-  readonly signature: string;
+  readonly registeredBy: Address;
+  readonly signature: Hex;
   readonly createdAt: string;
 }
 
@@ -205,42 +145,30 @@ export interface ListStoreSupplierSidsQuery {
   readonly limit?: number;
 }
 
-export interface SupplierKybAttestationRecordKey {
-  readonly chainId: number;
-  readonly sid: string;
-  readonly registrarAccount: string;
-  readonly version: number;
-}
-
-export interface SupplierKybAttestationRecordFields extends SupplierKybAttestationRecordKey {
-  readonly registrarSid?: string;
-  readonly registrarName: string;
-  readonly level: string;
-  readonly status: SupplierKybAttestationStatus;
-  readonly attestedAt: string;
-  readonly expiresAt?: string;
-  readonly proofHash: string;
-  readonly proofUri?: string;
-}
-
-export interface SignedSupplierKybAttestationRecordInput extends SupplierKybAttestationRecordFields {
+export type SupplierKybAttestationRecordFields = Omit<
+  SupplierKybAttestationRecordTypedDataInput,
+  "status"
+> & {
+  readonly status: AttestationStatus;
+};
+export type SignedSupplierKybAttestationRecordInput = SupplierKybAttestationRecordFields & {
   readonly signature: string;
-}
+};
 
 export interface SupplierKybAttestationRecord {
   readonly chainId: number;
-  readonly sid: string;
+  readonly sid: Hex;
   readonly version: number;
-  readonly registrarSid: string;
+  readonly registrarSid: Hex;
   readonly registrarName: string;
   readonly level: string;
-  readonly status: SupplierKybAttestationStatus;
+  readonly status: AttestationStatus;
   readonly attestedAt: string;
   readonly expiresAt?: string;
-  readonly proofHash: string;
+  readonly proofHash: Hex;
   readonly proofUri?: string;
-  readonly registrarAccount: string;
-  readonly signature: string;
+  readonly registrarAccount: Address;
+  readonly signature: Hex;
   readonly createdAt: string;
 }
 
@@ -248,17 +176,10 @@ export interface ListSupplierKybAttestationsQuery {
   readonly chainId: number;
   readonly sid?: string;
   readonly sids?: readonly string[];
-  readonly registrarAccount?: string;
   readonly registrarAccounts?: readonly string[];
-  readonly asOf?: string;
   readonly latestPerPair?: boolean;
   readonly limit?: number;
 }
-
-export type ListLatestSupplierKybAttestationsQuery = Omit<
-  ListSupplierKybAttestationsQuery,
-  "latestPerPair"
->;
 
 export interface VisibilityPolicyLookupKey {
   readonly chainId: number;
@@ -267,27 +188,18 @@ export interface VisibilityPolicyLookupKey {
   readonly registeredBy: string;
 }
 
-export interface VisibilityPolicyRecordKey extends VisibilityPolicyLookupKey {
-  readonly version: number;
-}
-
-export interface VisibilityPolicyRecordFields extends VisibilityPolicyRecordKey {
-  readonly rules: readonly VisibilityPolicyRuleInput[];
-}
-
-export interface SignedVisibilityPolicyRecordInput extends VisibilityPolicyRecordFields {
-  readonly signature: string;
-}
+export type VisibilityPolicyRecordFields = VisibilityPolicyRecordTypedDataInput;
+export type SignedVisibilityPolicyRecordInput = SignedVisibilityPolicyRecordWireInput;
 
 export interface VisibilityPolicyRecord {
   readonly chainId: number;
-  readonly planId: string;
-  readonly planHash: string;
+  readonly planId: Hex;
+  readonly planHash: Hex;
   readonly version: number;
   readonly rules: readonly VisibilityPolicyRule[];
   readonly rulesJson: string;
-  readonly registeredBy: string;
-  readonly signature: string;
+  readonly registeredBy: Address;
+  readonly signature: Hex;
   readonly createdAt: string;
 }
 
@@ -313,29 +225,29 @@ export interface DisclosureReceiptRecordInput {
 }
 
 export interface DisclosureReceiptRecord {
-  readonly receiptId: string;
+  readonly receiptId: Hex;
   readonly chainId: number;
-  readonly viewerAccount: string;
-  readonly viewerSid: string;
-  readonly targetSid: string;
-  readonly disclosedSids: readonly string[];
-  readonly planId: string;
-  readonly orderId: string;
+  readonly viewerAccount: Address;
+  readonly viewerSid: Hex;
+  readonly targetSid: Hex;
+  readonly disclosedSids: readonly Hex[];
+  readonly planId: Hex;
+  readonly orderId: Hex;
   readonly scope: DisclosureScope;
   readonly purpose: string;
-  readonly disclosedHash: string;
-  readonly salt: string;
-  readonly nonce: string;
+  readonly disclosedHash: Hex;
+  readonly salt: Hex;
+  readonly nonce: Hex;
   readonly issuedAt: number;
   readonly expiresAt: number;
-  readonly viewerSignature: string;
+  readonly viewerSignature: Hex;
   readonly policyVersion?: number;
   readonly asOfBlock?: string;
-  readonly commitmentTxHash?: string;
-  readonly anchorRoot?: string;
-  readonly anchorer?: string;
-  readonly anchorTxHash?: string;
-  readonly merkleProof?: readonly string[];
+  readonly commitmentTxHash?: Hex;
+  readonly anchorRoot?: Hex;
+  readonly anchorer?: Address;
+  readonly anchorTxHash?: Hex;
+  readonly merkleProof?: readonly Hex[];
   readonly createdAt: string;
 }
 

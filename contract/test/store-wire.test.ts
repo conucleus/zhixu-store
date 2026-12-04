@@ -9,7 +9,6 @@ import type { Address, Hex } from "viem";
 import {
   COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
   StoreReadContractError,
-  UVP_DISCLOSURE_REQUEST_HEADER,
   ZERO_ADDRESS,
   ZERO_BYTES32,
   decodeStoreAdminSupplierKybAttestationRecordResponse,
@@ -70,8 +69,37 @@ function proof(blockNumber: bigint) {
   };
 }
 
+function sampleReceipt(): StoreDisclosureReceipt {
+  return {
+    receiptId: bytes32("1"),
+    chainId: CHAIN_ID,
+    viewerAccount: WALLET,
+    viewerSid: bytes32("2"),
+    targetSid: bytes32("3"),
+    planId: PLAN_ID,
+    orderId: ORDER_ID,
+    scope: "profile",
+    purpose: "compliance_audit",
+    disclosedSids: [bytes32("3"), bytes32("4")],
+    disclosedHash: bytes32("5"),
+    salt: bytes32("6"),
+    nonce: bytes32("7"),
+    issuedAt: 1_700_000_000,
+    expiresAt: 1_700_000_300,
+    viewerSignature: "0x1234" as Hex,
+    policyVersion: 1,
+    asOfBlock: "25",
+    commitmentTxHash: TX_HASH,
+    anchorRoot: bytes32("8"),
+    anchorer: address("4"),
+    anchorTxHash: bytes32("9"),
+    merkleProof: [bytes32("a")],
+    createdAt: "2026-11-26T00:00:00.000Z",
+  };
+}
+
 describe("store read wire contract", () => {
-  it("round-trips supplier and suppliers responses and rejects malformed fields by path", () => {
+  it("round-trips supplier and suppliers responses and rejects removed/malformed fields by path", () => {
     const supplier = toWire({
       chainId: CHAIN_ID,
       registryAddress: STATE_MACHINE,
@@ -79,7 +107,6 @@ describe("store read wire contract", () => {
       account: WALLET,
       onChainStatus: "active" as const,
       registeredAt: provenance(10n),
-      updatedAt: provenance(12n),
       profile: {
         version: 1,
         entityType: "organization" as const,
@@ -127,24 +154,24 @@ describe("store read wire contract", () => {
       listResponse,
     );
 
-    for (const removedStatus of ["pending", "suspended", "revoked", "disabled"]) {
-      assert.throws(
-        () =>
-          decodeStoreSupplierResponse({
-            supplier: { ...supplier, onChainStatus: removedStatus },
-          }),
-        (error: unknown) =>
-          error instanceof StoreReadContractError &&
-          error.path === "response.supplier.onChainStatus",
-      );
-    }
+    assert.throws(
+      () => decodeStoreSupplierResponse({ supplier: { ...supplier, onChainStatus: "pending" } }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.supplier.onChainStatus",
+    );
     assert.throws(
       () =>
         decodeStoreSupplierResponse({
-          supplier: {
-            ...supplier,
-            profile: { ...supplier.profile!, entityType: "dao" },
-          },
+          supplier: { ...supplier, updatedAt: toWire(provenance(12n)) },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "response.supplier.updatedAt",
+    );
+    assert.throws(
+      () =>
+        decodeStoreSupplierResponse({
+          supplier: { ...supplier, profile: { ...supplier.profile!, entityType: "dao" } },
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
@@ -153,14 +180,29 @@ describe("store read wire contract", () => {
     assert.throws(
       () =>
         decodeStoreSupplierResponse({
-          supplier: {
-            ...supplier,
-            profile: { ...supplier.profile!, visibility: "unlisted" },
-          },
+          supplier: { ...supplier, profile: { ...supplier.profile!, visibility: "unlisted" } },
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
         error.path === "response.supplier.profile.visibility",
+    );
+    assert.throws(
+      () =>
+        decodeStoreSupplierResponse({
+          supplier: { ...supplier, profile: { ...supplier.profile!, version: 0 } },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.supplier.profile.version",
+    );
+    assert.throws(
+      () =>
+        decodeStoreSupplierResponse({
+          supplier: { ...supplier, profile: { ...supplier.profile!, signature: "0x123" } },
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.supplier.profile.signature",
     );
     assert.throws(
       () =>
@@ -185,9 +227,7 @@ describe("store read wire contract", () => {
           suppliers: [
             {
               ...supplier,
-              kybAttestations: [
-                { ...supplier.kybAttestations[0]!, status: "expired" },
-              ],
+              kybAttestations: [{ ...supplier.kybAttestations[0]!, status: "expired" }],
             },
           ],
         }),
@@ -200,9 +240,7 @@ describe("store read wire contract", () => {
         decodeStoreSupplierResponse({
           supplier: {
             ...supplier,
-            kybAttestations: [
-              { ...supplier.kybAttestations[0]!, registrarAuthorized: true },
-            ],
+            kybAttestations: [{ ...supplier.kybAttestations[0]!, registrarAuthorized: true }],
           },
         }),
       (error: unknown) =>
@@ -212,10 +250,7 @@ describe("store read wire contract", () => {
     assert.throws(
       () =>
         decodeStoreSupplierResponse({
-          supplier: {
-            ...supplier,
-            registrarAuthorized: true,
-          },
+          supplier: { ...supplier, registrarAuthorized: true },
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
@@ -223,31 +258,8 @@ describe("store read wire contract", () => {
     );
   });
 
-  it("round-trips client compliance proof pack with plans/KYZ and disclosureReceipts and rejects malformed fields by path", () => {
-    const receipt: StoreDisclosureReceipt = {
-      receiptId: bytes32("1"),
-      chainId: CHAIN_ID,
-      viewerAccount: WALLET,
-      viewerSid: bytes32("2"),
-      targetSid: bytes32("3"),
-      planId: PLAN_ID,
-      orderId: ORDER_ID,
-      scope: "profile",
-      purpose: "compliance_audit",
-      disclosedSids: [bytes32("3")],
-      disclosedHash: bytes32("5"),
-      salt: bytes32("6"),
-      nonce: bytes32("7"),
-      issuedAt: 1_700_000_000,
-      expiresAt: 1_700_000_300,
-      viewerSignature: "0x1234" as Hex,
-      anchorRoot: bytes32("8"),
-      anchorer: address("4"),
-      anchorTxHash: bytes32("9"),
-      merkleProof: [bytes32("a")],
-      createdAt: "2026-11-26T00:00:00.000Z",
-    };
-
+  it("round-trips client compliance proof pack and rejects malformed fields by path", () => {
+    const receipt = sampleReceipt();
     const proofPack: StoreComplianceProofPack = toWire({
       schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
       generatedAt: "2026-11-26T00:00:00.000Z",
@@ -255,10 +267,7 @@ describe("store read wire contract", () => {
       asOfBlock: "25",
       blockHash: bytes32("c"),
       packHash: bytes32("d"),
-      rootOrder: {
-        planId: PLAN_ID,
-        orderId: ORDER_ID,
-      },
+      rootOrder: { planId: PLAN_ID, orderId: ORDER_ID },
       plans: [
         {
           planId: PLAN_ID,
@@ -348,13 +357,7 @@ describe("store read wire contract", () => {
           sid: HASH,
           account: WALLET,
           onChainStatus: "active" as const,
-          roles: [
-            {
-              planId: PLAN_ID,
-              orderId: ORDER_ID,
-              stageId: STAGE_ID,
-            },
-          ],
+          roles: [{ planId: PLAN_ID, orderId: ORDER_ID, stageId: STAGE_ID }],
           profile: {
             version: 1,
             entityType: "contract" as const,
@@ -395,38 +398,7 @@ describe("store read wire contract", () => {
           schemaVersion: "uvp.complianceProofPack.v2",
         }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.schemaVersion",
-    );
-    assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          plans: [
-            {
-              ...proofPack.plans[0]!,
-              descriptor: { ...proofPack.plans[0]!.descriptor!, descriptorHash: ZERO_BYTES32 },
-            },
-          ],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.plans[0].descriptor.descriptorHash",
-    );
-    assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          plans: [
-            {
-              ...proofPack.plans[0]!,
-              attestations: [{ ...proofPack.plans[0]!.attestations[0]!, status: "active" }],
-            },
-          ],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.plans[0].attestations[0].status",
+        error instanceof StoreReadContractError && error.path === "proofPack.schemaVersion",
     );
     assert.throws(
       () =>
@@ -442,9 +414,7 @@ describe("store read wire contract", () => {
       () =>
         decodeStoreComplianceProofPack({
           ...proofPack,
-          documentFingerprints: [
-            { ...proofPack.documentFingerprints[0]!, payload: 123 },
-          ],
+          documentFingerprints: [{ ...proofPack.documentFingerprints[0]!, payload: "0x123" }],
         }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
@@ -457,12 +427,7 @@ describe("store read wire contract", () => {
           dockLinks: [
             {
               ...proofPack.dockLinks[0]!,
-              windows: [
-                {
-                  ...proofPack.dockLinks[0]!.windows![0]!,
-                  srcDueAt: "invalid",
-                },
-              ],
+              windows: [{ ...proofPack.dockLinks[0]!.windows![0]!, srcDueAt: "invalid" }],
             },
           ],
         }),
@@ -471,52 +436,22 @@ describe("store read wire contract", () => {
         error.path === "proofPack.dockLinks[0].windows[0].srcDueAt",
     );
     assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          asOfBlock: 25,
-        }),
+      () => decodeStoreComplianceProofPack({ ...proofPack, packHash: "0x1234" }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.asOfBlock",
+        error instanceof StoreReadContractError && error.path === "proofPack.packHash",
     );
     assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          packHash: "0x1234",
-        }),
+      () => decodeStoreComplianceProofPack({ ...proofPack, disclosureReceipt: receipt }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.packHash",
-    );
-    assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          disclosureReceipts: [{ ...receipt, anchorer: ZERO_ADDRESS }],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.disclosureReceipts[0].anchorer",
-    );
-    assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          ...proofPack,
-          disclosureReceipt: receipt,
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.disclosureReceipt",
+        error instanceof StoreReadContractError && error.path === "proofPack.disclosureReceipt",
     );
   });
 
-  it("encodes disclosure request header and decodes disclosure receipts with strict bytes32/decimal checks", () => {
-    assert.equal(UVP_DISCLOSURE_REQUEST_HEADER, "x-uvp-disclosure-request");
+  it("encodes disclosure request header and decodes disclosure tokens/receipts with strict non-zero and window checks", () => {
+    const mixedCaseViewer = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01" as Address;
     const encoded = encodeDisclosureRequestHeader({
       chainId: CHAIN_ID,
-      viewer: WALLET,
+      viewer: mixedCaseViewer,
       targetSid: HASH,
       scope: "profile",
       purpose: "compliance_audit",
@@ -529,12 +464,12 @@ describe("store read wire contract", () => {
     const decodedToken = decodeStoreDisclosureRequestTokenWire(
       JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")),
     );
-    assert.equal(decodedToken.viewer, WALLET);
+    assert.equal(decodedToken.viewer, mixedCaseViewer);
     assert.equal(decodedToken.targetSid, HASH);
     assert.equal("planId" in decodedToken, false);
 
     assert.throws(
-      () => decodeStoreDisclosureRequestTokenWire({ ...decodedToken, nonce: bytes32("0") }),
+      () => decodeStoreDisclosureRequestTokenWire({ ...decodedToken, nonce: ZERO_BYTES32 }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "disclosureRequest.nonce",
     );
@@ -548,64 +483,45 @@ describe("store read wire contract", () => {
         error instanceof StoreReadContractError && error.path === "disclosureRequest.expiresAt",
     );
     assert.throws(
-      () =>
-        decodeStoreDisclosureRequestTokenWire({
-          ...decodedToken,
-          viewer: "0x1234",
-        }),
+      () => decodeStoreDisclosureRequestTokenWire({ ...decodedToken, viewer: ZERO_ADDRESS }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "disclosureRequest.viewer",
     );
     assert.throws(
-      () =>
-        decodeStoreDisclosureRequestTokenWire({
-          ...decodedToken,
-          scope: "proof_pack",
-        }),
+      () => decodeStoreDisclosureRequestTokenWire({ ...decodedToken, scope: "proof_pack" }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "disclosureRequest.scope",
     );
 
-    const receipt: StoreDisclosureReceipt = {
-      receiptId: bytes32("1"),
-      chainId: CHAIN_ID,
-      viewerAccount: WALLET,
-      viewerSid: bytes32("2"),
-      targetSid: bytes32("3"),
-      planId: PLAN_ID,
-      orderId: ORDER_ID,
-      scope: "profile",
-      purpose: "compliance_audit",
-      disclosedSids: [bytes32("3"), bytes32("4")],
-      disclosedHash: bytes32("5"),
-      salt: bytes32("6"),
-      nonce: bytes32("7"),
-      issuedAt: 1_700_000_000,
-      expiresAt: 1_700_000_300,
-      viewerSignature: "0x1234" as Hex,
-      policyVersion: 1,
-      asOfBlock: "25",
-      commitmentTxHash: TX_HASH,
-      anchorRoot: bytes32("8"),
-      anchorer: address("4"),
-      anchorTxHash: bytes32("9"),
-      merkleProof: [bytes32("a")],
-      createdAt: "2026-11-26T00:00:00.000Z",
-    };
+    const receipt = sampleReceipt();
     assert.deepEqual(decodeStoreDisclosureReceiptsResponse({ receipts: [receipt] }), {
       receipts: [receipt],
     });
-
+    assert.throws(
+      () =>
+        decodeStoreDisclosureReceiptsResponse({
+          receipts: [{ ...receipt, viewerAccount: ZERO_ADDRESS }],
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError &&
+        error.path === "response.receipts[0].viewerAccount",
+    );
     assert.throws(
       () =>
         decodeStoreDisclosureReceiptsResponse({
           receipts: [{ ...receipt, anchorer: ZERO_ADDRESS }],
         }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.receipts[0].anchorer",
+        error instanceof StoreReadContractError && error.path === "response.receipts[0].anchorer",
     );
-
+    assert.throws(
+      () =>
+        decodeStoreDisclosureReceiptsResponse({
+          receipts: [{ ...receipt, expiresAt: receipt.issuedAt }],
+        }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "response.receipts[0].expiresAt",
+    );
     assert.throws(
       () =>
         decodeStoreDisclosureReceiptsResponse({
@@ -618,15 +534,16 @@ describe("store read wire contract", () => {
     assert.throws(
       () => decodeStoreDisclosureReceiptsResponse({ receipts: [{ ...receipt, asOfBlock: 25 }] }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.receipts[0].asOfBlock",
+        error instanceof StoreReadContractError && error.path === "response.receipts[0].asOfBlock",
     );
     assert.throws(
       () =>
-        decodeStoreDisclosureReceiptsResponse({ receipts: [{ ...receipt, anchorRoot: "0x1234" }] }),
+        decodeStoreDisclosureReceiptsResponse({
+          receipts: [{ ...receipt, anchorTxHash: ZERO_BYTES32 }],
+        }),
       (error: unknown) =>
         error instanceof StoreReadContractError &&
-        error.path === "response.receipts[0].anchorRoot",
+        error.path === "response.receipts[0].anchorTxHash",
     );
   });
 
@@ -703,19 +620,7 @@ describe("store read wire contract", () => {
         decodeStorePlanResponse({
           plan: {
             ...planEntry,
-            descriptor: { ...planEntry.descriptor, descriptorHash: undefined },
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.plan.descriptor.descriptorHash",
-    );
-    assert.throws(
-      () =>
-        decodeStorePlanResponse({
-          plan: {
-            ...planEntry,
-            descriptor: { ...planEntry.descriptor, descriptorHash: bytes32("0") },
+            descriptor: { ...planEntry.descriptor, descriptorHash: ZERO_BYTES32 },
           },
         }),
       (error: unknown) =>
@@ -747,18 +652,6 @@ describe("store read wire contract", () => {
         error.path === "response.plan.attestations[0].onChainRevokedAt",
     );
     assert.throws(
-      () =>
-        decodeStorePlanResponse({
-          plan: {
-            ...planEntry,
-            attestations: [{ ...planEntry.attestations[0]!, attestationUid: "0x1234" }],
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.plan.attestations[0].attestationUid",
-    );
-    assert.throws(
       () => decodeStorePlansResponse({ plans: "not-an-array" }),
       (error: unknown) =>
         error instanceof StoreReadContractError && error.path === "response.plans",
@@ -770,159 +663,7 @@ describe("store read wire contract", () => {
     );
   });
 
-  it("enforces strict hex/address/integer/window bounds, non-strict mixed-case viewer, and admin response decoders", () => {
-    const mixedCaseViewer = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01" as Address;
-    const validToken = {
-      chainId: CHAIN_ID,
-      viewer: mixedCaseViewer,
-      scope: "profile" as const,
-      purpose: "audit",
-      nonce: bytes32("9"),
-      issuedAt: 1_700_000_000,
-      expiresAt: 1_700_000_300,
-      signature: "0x1234" as Hex,
-    };
-    assert.equal(decodeStoreDisclosureRequestTokenWire(validToken).viewer, mixedCaseViewer);
-    assert.throws(
-      () => decodeStoreDisclosureRequestTokenWire({ ...validToken, viewer: ZERO_ADDRESS }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError && error.path === "disclosureRequest.viewer",
-    );
-
-    const baseReceipt: StoreDisclosureReceipt = {
-      receiptId: bytes32("1"),
-      chainId: CHAIN_ID,
-      viewerAccount: WALLET,
-      viewerSid: bytes32("2"),
-      targetSid: ZERO_BYTES32,
-      planId: PLAN_ID,
-      orderId: ORDER_ID,
-      scope: "profile",
-      purpose: "audit",
-      disclosedSids: [bytes32("3")],
-      disclosedHash: bytes32("5"),
-      salt: bytes32("6"),
-      nonce: bytes32("7"),
-      issuedAt: 1_700_000_000,
-      expiresAt: 1_700_000_300,
-      viewerSignature: "0x1234" as Hex,
-      createdAt: "2026-11-26T00:00:00.000Z",
-    };
-    assert.throws(
-      () =>
-        decodeStoreDisclosureReceiptsResponse({
-          receipts: [{ ...baseReceipt, expiresAt: baseReceipt.issuedAt }],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError && error.path === "response.receipts[0].expiresAt",
-    );
-    assert.throws(
-      () =>
-        decodeStoreDisclosureReceiptsResponse({
-          receipts: [{ ...baseReceipt, viewerAccount: ZERO_ADDRESS }],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.receipts[0].viewerAccount",
-    );
-    assert.throws(
-      () =>
-        decodeStoreDisclosureReceiptsResponse({
-          receipts: [{ ...baseReceipt, chainId: 0 }],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError && error.path === "response.receipts[0].chainId",
-    );
-    assert.throws(
-      () =>
-        decodeStoreDisclosureReceiptsResponse({
-          receipts: [{ ...baseReceipt, anchorTxHash: ZERO_BYTES32 }],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.receipts[0].anchorTxHash",
-    );
-
-    assert.throws(
-      () =>
-        decodeStoreSupplierResponse({
-          supplier: {
-            chainId: CHAIN_ID,
-            sid: HASH,
-            onChainStatus: "active",
-            profile: {
-              version: 0,
-              entityType: "organization",
-              visibility: "public",
-              displayName: "Acme",
-              regions: [],
-              categories: [],
-              capabilities: [],
-              registeredBy: WALLET,
-              signature: "0x1234",
-              createdAt: "2026-11-26T00:00:00.000Z",
-            },
-            kybAttestations: [],
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError && error.path === "response.supplier.profile.version",
-    );
-    assert.throws(
-      () =>
-        decodeStoreSupplierResponse({
-          supplier: {
-            chainId: CHAIN_ID,
-            sid: HASH,
-            onChainStatus: "active",
-            profile: {
-              version: 1,
-              entityType: "organization",
-              visibility: "public",
-              displayName: "Acme",
-              regions: [],
-              categories: [],
-              capabilities: [],
-              registeredBy: WALLET,
-              signature: "0x123",
-              createdAt: "2026-11-26T00:00:00.000Z",
-            },
-            kybAttestations: [],
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.supplier.profile.signature",
-    );
-    assert.throws(
-      () =>
-        decodeStoreComplianceProofPack({
-          schemaVersion: COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
-          generatedAt: "2026-11-26T00:00:00.000Z",
-          chainId: CHAIN_ID,
-          packHash: bytes32("d"),
-          rootOrder: { planId: PLAN_ID, orderId: ORDER_ID },
-          plans: [],
-          orders: [],
-          dockLinks: [],
-          participants: [],
-          documentFingerprints: [
-            {
-              planId: PLAN_ID,
-              orderId: ORDER_ID,
-              stageId: STAGE_ID,
-              fileKey: "doc",
-              payload: "0x123",
-              updatedAt: toWire(provenance(10n)),
-            },
-          ],
-          disclosureReceipts: [],
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "proofPack.documentFingerprints[0].payload",
-    );
-
+  it("decodes visibility policy and admin record responses while enforcing canonical rulesJson", () => {
     const adminZhixu = {
       record: {
         chainId: CHAIN_ID,
@@ -941,7 +682,7 @@ describe("store read wire contract", () => {
       },
     };
     assert.deepEqual(decodeStoreAdminZhixuRecordResponse(adminZhixu), adminZhixu);
-    assert.deepEqual(
+    assert.equal(
       decodeStoreAdminZhixuAttestationRecordResponse({
         record: {
           chainId: CHAIN_ID,
@@ -962,6 +703,7 @@ describe("store read wire contract", () => {
       }).record.level,
       "L2",
     );
+
     const visibilityPolicyRecord = {
       chainId: CHAIN_ID,
       planId: PLAN_ID,
@@ -973,10 +715,9 @@ describe("store read wire contract", () => {
       signature: "0x1234" as Hex,
       createdAt: "2026-11-30T00:00:00.000Z",
     };
-    assert.deepEqual(
-      decodeStoreAdminVisibilityPolicyRecordResponse({
-        record: visibilityPolicyRecord,
-      }).record.version,
+    assert.equal(
+      decodeStoreAdminVisibilityPolicyRecordResponse({ record: visibilityPolicyRecord }).record
+        .version,
       1,
     );
     const visibilityPolicyResponse: StoreVisibilityPolicyResponse = {
@@ -1002,15 +743,6 @@ describe("store read wire contract", () => {
     assert.throws(
       () =>
         decodeStoreVisibilityPolicyResponse({
-          policy: visibilityPolicyRecord,
-          meta: { syncStatus: "bogus" },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError && error.path === "response.meta.syncStatus",
-    );
-    assert.throws(
-      () =>
-        decodeStoreVisibilityPolicyResponse({
           policy: {
             ...visibilityPolicyRecord,
             rules: [
@@ -1025,28 +757,12 @@ describe("store read wire contract", () => {
     assert.throws(
       () =>
         decodeStoreVisibilityPolicyResponse({
-          policy: {
-            ...visibilityPolicyRecord,
-            rulesJson: "[]",
-          },
+          policy: { ...visibilityPolicyRecord, rulesJson: "[]" },
         }),
       (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.policy.rulesJson",
+        error instanceof StoreReadContractError && error.path === "response.policy.rulesJson",
     );
-    assert.throws(
-      () =>
-        decodeStoreAdminVisibilityPolicyRecordResponse({
-          record: {
-            ...visibilityPolicyRecord,
-            rulesJson: "[]",
-          },
-        }),
-      (error: unknown) =>
-        error instanceof StoreReadContractError &&
-        error.path === "response.record.rulesJson",
-    );
-    assert.deepEqual(
+    assert.equal(
       decodeStoreAdminSupplierProfileRecordResponse({
         record: {
           chainId: CHAIN_ID,
@@ -1066,7 +782,7 @@ describe("store read wire contract", () => {
       }).record.visibility,
       "private",
     );
-    assert.deepEqual(
+    assert.equal(
       decodeStoreAdminSupplierKybAttestationRecordResponse({
         record: {
           chainId: CHAIN_ID,

@@ -9,7 +9,6 @@
 import { randomBytes } from "node:crypto";
 import type {
   ChainOnChainSupplier,
-  ChainOrderProjection,
   ChainReadMeta,
 } from "@uvp-eth/chain-read-contract";
 import type { Address, Hex } from "@uvp-eth/service-runtime";
@@ -20,9 +19,9 @@ import type {
 import {
   UVP_DISCLOSURE_REQUEST_HEADER,
   ZERO_BYTES32,
-  computeCanonicalPayloadHash,
   computeDisclosureCommitment,
   computeKybAttestationUid,
+  hashCanonicalJson,
   type StoreDisclosureReceipt,
   type StoreDisclosureReceiptsResponse,
   type StoreSupplierKybAttestation,
@@ -33,7 +32,8 @@ import {
 } from "@zhixu-store/contract";
 import {
   REGISTRY_MAX_QUERY_LIMIT,
-  type DisclosureReceiptRecord,
+  RegistryEntryConflictError,
+  RegistryValidationError,
   type SupplierKybAttestationRecord,
   type SupplierProfileRecord,
 } from "@zhixu-store/registry";
@@ -42,15 +42,17 @@ import {
   MAX_QUERY_LIST_ITEMS,
   attestationRevocationKey,
   chunkArray,
+  computeFilteredBatchSize,
   decodePathParameter,
   invalidQuery,
   lookupAttestationRevocations,
-  lookupDisclosureCommitments,
   lookupOptionalOrderResponse,
   lookupSuppliersBySids,
   mapWithConcurrency,
+  matchesCatalogTags,
   normalizeOptionalNonZeroBytes32,
   parseBytes32,
+  parseBytes32PathParam,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
@@ -68,17 +70,10 @@ import {
 import {
   authenticateDisclosureRequestHeader,
   canViewSupplierProfile,
-  planMatchesOrder,
-  resolveAuthorizedSupplierSids,
+  resolveOrderVisibility,
   type AuthenticatedDisclosureRequest,
   type ResolvedOrderVisibility,
 } from "../viewer-visibility.js";
-
-const EMPTY_AUTHORIZED_SIDS: ReadonlySet<string> = new Set();
-const EMPTY_VISIBILITY: ResolvedOrderVisibility = {
-  authorizedSids: EMPTY_AUTHORIZED_SIDS,
-  commitmentRequiredSids: EMPTY_AUTHORIZED_SIDS,
-};
 
 const SUPPLIERS_PATH = "/store/suppliers";
 const SUPPLIER_DISCLOSURE_RECEIPTS_PATH = /^\/store\/suppliers\/([^/]+)\/disclosure-receipts$/;
@@ -144,64 +139,40 @@ async function listSuppliersRead(
   if (!parsedMinBlock.ok) {
     return parsedMinBlock.response;
   }
-  const freshness: ChainReadFreshnessOptions | undefined =
-    parsedMinBlock.minBlock !== undefined ? { minBlock: parsedMinBlock.minBlock } : undefined;
+  const freshness = parsedMinBlock.freshness;
 
-  let onChainSuppliers: readonly ChainOnChainSupplier[];
-  let contextOrderResp:
-    | Awaited<ReturnType<typeof lookupOptionalOrderResponse>>
-    | undefined;
+  const orderRespPromise =
+    parsed.query.planId && parsed.query.orderId
+      ? lookupOptionalOrderResponse(
+          context.chainReadClient,
+          parsed.query.planId,
+          parsed.query.orderId,
+          freshness,
+        )
+      : Promise.resolve(undefined);
+
   let resolvedChainId: number | undefined;
+  let candidates: readonly ChainOnChainSupplier[];
+  let contextOrderResp: Awaited<typeof orderRespPromise>;
 
   if (parsed.query.sids !== undefined) {
-    const [suppliers, orderResp] = await Promise.all([
-      lookupSuppliersBySids(context.chainReadClient, parsed.query.sids, {
-        ...(parsed.query.activeOnly !== undefined ? { activeOnly: parsed.query.activeOnly } : {}),
-        ...(freshness ? { freshness } : {}),
-      }),
-      parsed.query.planId && parsed.query.orderId
-        ? lookupOptionalOrderResponse(
-            context.chainReadClient,
-            parsed.query.planId,
-            parsed.query.orderId,
-            freshness,
-          )
-        : Promise.resolve(undefined),
+    [candidates, contextOrderResp] = await Promise.all([
+      lookupSuppliersBySids(context.chainReadClient, parsed.query.sids, freshness),
+      orderRespPromise,
     ]);
-    onChainSuppliers = suppliers;
-    contextOrderResp = orderResp;
   } else {
-    contextOrderResp =
-      parsed.query.planId && parsed.query.orderId
-        ? await lookupOptionalOrderResponse(
-            context.chainReadClient,
-            parsed.query.planId,
-            parsed.query.orderId,
-            freshness,
-          )
-        : undefined;
+    contextOrderResp = await orderRespPromise;
     resolvedChainId = await resolveRouteChainId(context, contextOrderResp?.order.chainId);
     const storeSids = await context.registry.listStoreSupplierSids({ chainId: resolvedChainId });
-    onChainSuppliers =
+    candidates =
       storeSids.length > 0
-        ? await lookupSuppliersBySids(context.chainReadClient, storeSids, {
-            ...(parsed.query.activeOnly !== undefined
-              ? { activeOnly: parsed.query.activeOnly }
-              : {}),
-            ...(freshness ? { freshness } : {}),
-          })
+        ? await lookupSuppliersBySids(context.chainReadClient, storeSids, freshness)
         : [];
   }
 
   const contextOrder = contextOrderResp?.order;
-  const candidates = onChainSuppliers.filter((supplier) => {
-    if (parsed.query.activeOnly === true && supplier.onChainStatus !== "active") {
-      return false;
-    }
-    return true;
-  });
-
-  const hasDisclosureHeader = readApiHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
+  const hasDisclosureHeader =
+    readApiHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
   const chainId =
     resolvedChainId ??
     (candidates.length > 0 || contextOrder?.chainId !== undefined || hasDisclosureHeader
@@ -234,7 +205,7 @@ async function listSuppliersRead(
     return { status: 200, ...(headers ? { headers } : {}), body: response };
   }
 
-  const candidateSids = candidates.map((supplier) => supplier.sid);
+  const candidateSids = candidates.map((supplier) => supplier.sid.toLowerCase() as Hex);
   const registeredByBySid = new Map<string, Address>(
     candidates.map((supplier) => [
       supplier.sid.toLowerCase(),
@@ -243,12 +214,7 @@ async function listSuppliersRead(
   );
 
   const [visibility, [profilesBySid, kybBySid]] = await Promise.all([
-    resolveOrderAuthorizedSids(
-      context,
-      disclosureAuth.requesterSupplier,
-      contextOrder,
-      freshness,
-    ),
+    resolveOrderVisibility(context, disclosureAuth.requesterSupplier, contextOrder, freshness),
     loadSupplierRegistryEnrichment(
       context,
       chainId,
@@ -292,7 +258,7 @@ async function listSuppliersRead(
       if (isThirdPartyPrivate) {
         disclosedPrivateSids.push(sidKey);
       }
-      if (!matchesProfileFilter(exposedProfile, parsed.query)) {
+      if (!matchesCatalogTags(exposedProfile, parsed.query)) {
         continue;
       }
     }
@@ -334,50 +300,29 @@ async function listSuppliersRead(
     suppliers.push(buildSupplierProjection(entry.onChain, entry.exposedProfile, kybAttestations));
   }
 
-  let disclosureReceipt: StoreDisclosureReceipt | undefined;
-  let commitmentMeta: ChainReadMeta | undefined;
-  if (disclosureAuth.request && disclosedPrivateSids.length > 0) {
-    const commitmentCheck = await checkOnChainCommitmentRequirement(
-      context.chainReadClient,
-      disclosureAuth.request,
-      disclosedPrivateSids,
-      visibility.commitmentRequiredSids,
-      freshness,
-    );
-    if (!commitmentCheck.ok) {
-      return commitmentCheck.response;
-    }
-    commitmentMeta = commitmentCheck.meta;
-    const disclosedPrivateSidSet = new Set(disclosedPrivateSids);
-    const disclosedStorePayloads = suppliers
-      .filter((supplier) => disclosedPrivateSidSet.has(supplier.sid.toLowerCase()))
-      .map(buildDisclosedStorePayload);
-    const asOfBlock =
-      contextOrderResp?.meta?.scannedThroughBlock ??
-      revocationsResult.meta?.scannedThroughBlock ??
-      commitmentMeta?.scannedThroughBlock;
-    const recorded = await recordDisclosureAuditReceipt(context, {
-      auth: disclosureAuth.request,
-      disclosedSids: disclosedPrivateSids,
-      disclosedPayload: disclosedStorePayloads,
-      ...(visibility.policyVersion !== undefined ? { policyVersion: visibility.policyVersion } : {}),
-      ...(asOfBlock !== undefined ? { asOfBlock } : {}),
-      ...(commitmentCheck.commitmentTxHash
-        ? { commitmentTxHash: commitmentCheck.commitmentTxHash }
-        : {}),
-    });
-    if (!recorded.ok) {
-      return recorded.response;
-    }
-    disclosureReceipt = recorded.receipt;
+  const disclosed = await finalizePrivateDisclosure(context, {
+    auth: disclosureAuth.request,
+    disclosedSids: disclosedPrivateSids,
+    buildPayload: () => {
+      const disclosedPrivateSidSet = new Set(disclosedPrivateSids);
+      return suppliers
+        .filter((supplier) => disclosedPrivateSidSet.has(supplier.sid.toLowerCase()))
+        .map(buildDisclosedStorePayload);
+    },
+    visibility,
+    orderMeta: contextOrderResp?.meta,
+    revocationMeta: revocationsResult.meta,
+    freshness,
+  });
+  if (!disclosed.ok) {
+    return disclosed.response;
   }
 
-  const meta = contextOrderResp?.meta ?? revocationsResult.meta ?? commitmentMeta;
-  const headers = readMetaHeaders(meta);
+  const headers = readMetaHeaders(disclosed.meta);
   const response: StoreSuppliersResponse = {
     suppliers,
-    ...(disclosureReceipt ? { disclosureReceipt } : {}),
-    ...(meta ? { meta } : {}),
+    ...(disclosed.disclosureReceipt ? { disclosureReceipt: disclosed.disclosureReceipt } : {}),
+    ...(disclosed.meta ? { meta: disclosed.meta } : {}),
   };
   return { status: 200, ...(headers ? { headers } : {}), body: response };
 }
@@ -387,16 +332,11 @@ async function getSupplierRead(
   context: StoreRouteContext,
   rawSid: string,
 ): Promise<StoreApiResponse> {
-  const sid = parseBytes32(rawSid, "sid");
-  if (!sid) {
-    return {
-      status: 400,
-      body: {
-        error: "invalid_sid",
-        message: "sid must be a 32-byte hex value",
-      },
-    };
+  const parsedSid = parseBytes32PathParam(rawSid, "sid", "invalid_sid");
+  if (!parsedSid.ok) {
+    return parsedSid.response;
   }
+  const sid = parsedSid.value;
 
   const orderContextQuery = parseOptionalOrderContextQuery(request.query);
   if (!orderContextQuery.ok) {
@@ -415,8 +355,7 @@ async function getSupplierRead(
   if (!parsedMinBlock.ok) {
     return parsedMinBlock.response;
   }
-  const freshness: ChainReadFreshnessOptions | undefined =
-    parsedMinBlock.minBlock !== undefined ? { minBlock: parsedMinBlock.minBlock } : undefined;
+  const freshness = parsedMinBlock.freshness;
 
   const onChain = await context.chainReadClient.getSupplier(sid, freshness);
   if (!onChain) {
@@ -443,8 +382,6 @@ async function getSupplierRead(
     return disclosureAuth.response;
   }
 
-  const kybBatchRowLimit =
-    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
   const [contextOrderResp, rawProfile, rawKyb] = await Promise.all([
     orderContextQuery.planId && orderContextQuery.orderId
       ? lookupOptionalOrderResponse(
@@ -471,7 +408,7 @@ async function getSupplierRead(
           entityKind: "supplier",
           ids: [sid],
           initialBatchSize: 1,
-          rowLimit: kybBatchRowLimit,
+          rowLimit: REGISTRY_MAX_QUERY_LIMIT,
           fetchBatch: (batchSids, limit) =>
             context.registry.listSupplierKybAttestations({
               chainId,
@@ -483,7 +420,7 @@ async function getSupplierRead(
   ]);
   const contextOrder = contextOrderResp?.order;
 
-  const visibility = await resolveOrderAuthorizedSids(
+  const visibility = await resolveOrderVisibility(
     context,
     disclosureAuth.requesterSupplier,
     contextOrder,
@@ -514,52 +451,31 @@ async function getSupplierRead(
     kybAttestations,
   );
 
-  let disclosureReceipt: StoreDisclosureReceipt | undefined;
-  let commitmentMeta: ChainReadMeta | undefined;
   const sidKey = onChain.sid.toLowerCase();
   const disclosedPrivate =
     visible &&
     verifiedProfile?.visibility !== "public" &&
     disclosureAuth.requesterSid?.toLowerCase() !== sidKey &&
     (verifiedProfile !== undefined || kybAttestations.length > 0);
-  if (disclosureAuth.request && disclosedPrivate) {
-    const commitmentCheck = await checkOnChainCommitmentRequirement(
-      context.chainReadClient,
-      disclosureAuth.request,
-      [sidKey],
-      visibility.commitmentRequiredSids,
-      freshness,
-    );
-    if (!commitmentCheck.ok) {
-      return commitmentCheck.response;
-    }
-    commitmentMeta = commitmentCheck.meta;
-    const asOfBlock =
-      contextOrderResp?.meta?.scannedThroughBlock ??
-      revocationsResult.meta?.scannedThroughBlock ??
-      commitmentMeta?.scannedThroughBlock;
-    const recorded = await recordDisclosureAuditReceipt(context, {
-      auth: disclosureAuth.request,
-      disclosedSids: [sidKey],
-      disclosedPayload: buildDisclosedStorePayload(supplier),
-      ...(visibility.policyVersion !== undefined ? { policyVersion: visibility.policyVersion } : {}),
-      ...(asOfBlock !== undefined ? { asOfBlock } : {}),
-      ...(commitmentCheck.commitmentTxHash
-        ? { commitmentTxHash: commitmentCheck.commitmentTxHash }
-        : {}),
-    });
-    if (!recorded.ok) {
-      return recorded.response;
-    }
-    disclosureReceipt = recorded.receipt;
+
+  const disclosed = await finalizePrivateDisclosure(context, {
+    auth: disclosureAuth.request,
+    disclosedSids: disclosedPrivate ? [sidKey] : [],
+    buildPayload: () => buildDisclosedStorePayload(supplier),
+    visibility,
+    orderMeta: contextOrderResp?.meta,
+    revocationMeta: revocationsResult.meta,
+    freshness,
+  });
+  if (!disclosed.ok) {
+    return disclosed.response;
   }
 
-  const meta = contextOrderResp?.meta ?? revocationsResult.meta ?? commitmentMeta;
-  const headers = readMetaHeaders(meta);
+  const headers = readMetaHeaders(disclosed.meta);
   const response: StoreSupplierResponse = {
     supplier,
-    ...(disclosureReceipt ? { disclosureReceipt } : {}),
-    ...(meta ? { meta } : {}),
+    ...(disclosed.disclosureReceipt ? { disclosureReceipt: disclosed.disclosureReceipt } : {}),
+    ...(disclosed.meta ? { meta: disclosed.meta } : {}),
   };
   return { status: 200, ...(headers ? { headers } : {}), body: response };
 }
@@ -569,34 +485,25 @@ async function supplierDisclosureReceiptsRead(
   context: StoreRouteContext,
   rawSid: string,
 ): Promise<StoreApiResponse> {
-  const sid = parseBytes32(rawSid, "sid");
-  if (!sid) {
-    return {
-      status: 400,
-      body: {
-        error: "invalid_sid",
-        message: "sid must be a 32-byte hex value",
-      },
-    };
+  const parsedSid = parseBytes32PathParam(rawSid, "sid", "invalid_sid");
+  if (!parsedSid.ok) {
+    return parsedSid.response;
   }
+  const sid = parsedSid.value;
 
   const parsedMinBlock = parseMinBlockQuery(request.query);
   if (!parsedMinBlock.ok) {
     return parsedMinBlock.response;
   }
-  const freshness: ChainReadFreshnessOptions | undefined =
-    parsedMinBlock.minBlock !== undefined ? { minBlock: parsedMinBlock.minBlock } : undefined;
+  const freshness = parsedMinBlock.freshness;
 
-  const rawLimit = request.query?.limit;
+  const rawLimit = request.query?.limit?.trim();
   let limit: number | undefined;
-  if (rawLimit !== undefined && rawLimit.trim() !== "") {
-    if (!/^[1-9]\d*$/u.test(rawLimit.trim())) {
-      return {
-        status: 400,
-        body: { error: "invalid_query", message: "limit must be a positive integer" },
-      };
+  if (rawLimit !== undefined && rawLimit !== "") {
+    if (!/^[1-9]\d*$/u.test(rawLimit) || !Number.isSafeInteger(Number(rawLimit))) {
+      return invalidQuery("limit must be a positive integer").response;
     }
-    limit = Number(rawLimit.trim());
+    limit = Number(rawLimit);
   }
 
   const onChain = await context.chainReadClient.getSupplier(sid, freshness);
@@ -629,54 +536,19 @@ async function supplierDisclosureReceiptsRead(
     };
   }
 
-  const records = await context.registry.listDisclosureReceiptsByTarget({
+  const receipts = await context.registry.listDisclosureReceiptsByTarget({
     chainId,
     targetSid: sid,
     ...(limit !== undefined ? { limit } : {}),
   });
-  const response: StoreDisclosureReceiptsResponse = {
-    receipts: records.map(mapDisclosureReceipt),
-  };
+  const response: StoreDisclosureReceiptsResponse = { receipts };
   return { status: 200, body: response };
-}
-
-async function resolveOrderAuthorizedSids(
-  context: StoreRouteContext,
-  requesterSupplier: ChainOnChainSupplier | undefined,
-  order: ChainOrderProjection | undefined,
-  freshness: ChainReadFreshnessOptions | undefined,
-): Promise<ResolvedOrderVisibility> {
-  if (!requesterSupplier || requesterSupplier.onChainStatus !== "active" || !order) {
-    return EMPTY_VISIBILITY;
-  }
-  const plan = await context.chainReadClient.getPlan(order.planId, freshness);
-  if (!planMatchesOrder(plan, order) || !plan.publisher) {
-    return EMPTY_VISIBILITY;
-  }
-  const planHash = order.planHash ?? plan.planHash;
-  const policy = await context.registry.getLatestVisibilityPolicy({
-    chainId: order.chainId,
-    planId: order.planId,
-    planHash,
-    registeredBy: plan.publisher,
-  });
-  return resolveAuthorizedSupplierSids({
-    order,
-    plan,
-    requesterSupplier,
-    policy,
-    chainReadClient: context.chainReadClient,
-    ...(freshness ? { freshness } : {}),
-    ...(context.stageViewDelegateChecker
-      ? { stageViewDelegateChecker: context.stageViewDelegateChecker }
-      : {}),
-  });
 }
 
 async function loadSupplierRegistryEnrichment(
   context: StoreRouteContext,
   chainId: number,
-  sids: readonly Hex[],
+  uniqueSids: readonly Hex[],
   registeredByBySid: ReadonlyMap<string, Address>,
   registrars: readonly Address[] | undefined,
 ): Promise<
@@ -687,23 +559,16 @@ async function loadSupplierRegistryEnrichment(
 > {
   const profilesBySid = new Map<string, SupplierProfileRecord>();
   const kybBySid = new Map<string, SupplierKybAttestationRecord[]>();
-  if (sids.length === 0) {
+  if (uniqueSids.length === 0) {
     return [profilesBySid, kybBySid];
   }
 
-  const kybBatchRowLimit =
-    context.maxUnfilteredAttestationBatchRows ?? REGISTRY_MAX_QUERY_LIMIT;
-  const uniqueSids = [...new Set(sids.map((sid) => sid.toLowerCase() as Hex))];
-  const profileQuerySids = uniqueSids.filter((sid) => registeredByBySid.has(sid));
-  const profileSidBatches = chunkArray(profileQuerySids, MAX_QUERY_LIST_ITEMS);
+  const profileSidBatches = chunkArray(uniqueSids, MAX_QUERY_LIST_ITEMS);
 
   const loadKyb = async (): Promise<readonly SupplierKybAttestationRecord[]> => {
     if (registrars !== undefined) {
       const kybTasks = chunkArray(registrars, MAX_QUERY_LIST_ITEMS).flatMap((registrarBatch) => {
-        const kybSidBatchSize = Math.min(
-          MAX_QUERY_LIST_ITEMS,
-          Math.max(1, Math.floor(REGISTRY_MAX_QUERY_LIMIT / Math.max(1, registrarBatch.length))),
-        );
+        const kybSidBatchSize = computeFilteredBatchSize(registrarBatch.length);
         return chunkArray(uniqueSids, kybSidBatchSize).map((batchSids) => () =>
           context.registry.listSupplierKybAttestations({
             chainId,
@@ -726,7 +591,7 @@ async function loadSupplierRegistryEnrichment(
       entityKind: "supplier",
       ids: uniqueSids,
       initialBatchSize: MAX_UNFILTERED_KYB_SID_BATCH,
-      rowLimit: kybBatchRowLimit,
+      rowLimit: REGISTRY_MAX_QUERY_LIMIT,
       concurrency: DEFAULT_BATCH_CONCURRENCY,
       fetchBatch: (batchSids, limit) =>
         context.registry.listSupplierKybAttestations({
@@ -850,6 +715,68 @@ function mapKybAttestations(
   });
 }
 
+async function finalizePrivateDisclosure(
+  context: StoreRouteContext,
+  params: {
+    readonly auth: AuthenticatedDisclosureRequest | undefined;
+    readonly disclosedSids: readonly string[];
+    readonly buildPayload: () =>
+      | DisclosedStoreSupplierPayload
+      | readonly DisclosedStoreSupplierPayload[];
+    readonly visibility: ResolvedOrderVisibility;
+    readonly orderMeta: ChainReadMeta | undefined;
+    readonly revocationMeta: ChainReadMeta | undefined;
+    readonly freshness: ChainReadFreshnessOptions | undefined;
+  },
+): Promise<
+  | {
+      readonly ok: true;
+      readonly disclosureReceipt?: StoreDisclosureReceipt;
+      readonly meta?: ChainReadMeta;
+    }
+  | { readonly ok: false; readonly response: StoreApiResponse }
+> {
+  if (!params.auth || params.disclosedSids.length === 0) {
+    const meta = params.orderMeta ?? params.revocationMeta;
+    return { ok: true, ...(meta ? { meta } : {}) };
+  }
+  const commitmentCheck = await checkOnChainCommitmentRequirement(
+    context.chainReadClient,
+    params.auth,
+    params.disclosedSids,
+    params.visibility.commitmentRequiredSids,
+    params.freshness,
+  );
+  if (!commitmentCheck.ok) {
+    return commitmentCheck;
+  }
+  const meta = params.orderMeta ?? params.revocationMeta ?? commitmentCheck.meta;
+  const asOfBlock =
+    params.orderMeta?.scannedThroughBlock ??
+    params.revocationMeta?.scannedThroughBlock ??
+    commitmentCheck.meta?.scannedThroughBlock;
+  const recorded = await recordDisclosureAuditReceipt(context, {
+    auth: params.auth,
+    disclosedSids: params.disclosedSids,
+    disclosedPayload: params.buildPayload(),
+    ...(params.visibility.policyVersion !== undefined
+      ? { policyVersion: params.visibility.policyVersion }
+      : {}),
+    ...(asOfBlock !== undefined ? { asOfBlock } : {}),
+    ...(commitmentCheck.commitmentTxHash
+      ? { commitmentTxHash: commitmentCheck.commitmentTxHash }
+      : {}),
+  });
+  if (!recorded.ok) {
+    return recorded;
+  }
+  return {
+    ok: true,
+    disclosureReceipt: recorded.receipt,
+    ...(meta ? { meta } : {}),
+  };
+}
+
 async function checkOnChainCommitmentRequirement(
   chainReadClient: ChainReadClient,
   auth: AuthenticatedDisclosureRequest,
@@ -874,13 +801,18 @@ async function checkOnChainCommitmentRequirement(
     purpose: auth.purpose,
     nonce: auth.nonce,
   });
-  const commitmentResult = await lookupDisclosureCommitments(
-    chainReadClient,
-    auth.viewer,
-    [commitment],
-    freshness,
+  const normalizedViewer = auth.viewer.toLowerCase() as Address;
+  const normalizedCommitment = commitment.toLowerCase();
+  const response = await chainReadClient.listComplianceCommitments({
+    committer: normalizedViewer,
+    hashes: [commitment],
+    ...(freshness ?? {}),
+  });
+  const onChainCommitment = response.commitments.find(
+    (entry) =>
+      entry.committer.toLowerCase() === normalizedViewer &&
+      entry.blindedReceiptHash.toLowerCase() === normalizedCommitment,
   );
-  const onChainCommitment = commitmentResult.commitmentByHash.get(commitment.toLowerCase());
   if (!onChainCommitment) {
     return {
       ok: false,
@@ -898,7 +830,7 @@ async function checkOnChainCommitmentRequirement(
   return {
     ok: true,
     commitmentTxHash: onChainCommitment.transactionHash,
-    ...(commitmentResult.meta ? { meta: commitmentResult.meta } : {}),
+    ...(response.meta ? { meta: response.meta } : {}),
   };
 }
 
@@ -944,13 +876,13 @@ async function recordDisclosureAuditReceipt(
   const normalizedDisclosedSids = [
     ...new Set(params.disclosedSids.map((sid) => sid.toLowerCase())),
   ].sort();
-  const disclosedHash = computeCanonicalPayloadHash({
+  const disclosedHash = hashCanonicalJson({
     disclosedSids: normalizedDisclosedSids,
     payload: params.disclosedPayload,
   });
   const salt = `0x${randomBytes(32).toString("hex")}` as Hex;
   try {
-    const stored = await context.registry.recordDisclosureReceipt(
+    const receipt = await context.registry.recordDisclosureReceipt(
       {
         chainId: params.auth.chainId,
         viewerAccount: params.auth.viewer,
@@ -975,9 +907,9 @@ async function recordDisclosureAuditReceipt(
       },
       { verifiedRequest: params.auth.verifiedRequest },
     );
-    return { ok: true, receipt: mapDisclosureReceipt(stored) };
+    return { ok: true, receipt };
   } catch (error) {
-    if (error instanceof Error && error.name === "RegistryValidationError") {
+    if (error instanceof RegistryValidationError) {
       return {
         ok: false,
         response: {
@@ -989,11 +921,7 @@ async function recordDisclosureAuditReceipt(
         },
       };
     }
-    if (
-      error instanceof Error &&
-      (error.name === "RegistryEntryConflictError" ||
-        (error as { readonly code?: unknown }).code === "registry_entry_conflict")
-    ) {
+    if (error instanceof RegistryEntryConflictError) {
       return {
         ok: false,
         response: {
@@ -1019,39 +947,6 @@ async function recordDisclosureAuditReceipt(
   }
 }
 
-function mapDisclosureReceipt(record: DisclosureReceiptRecord): StoreDisclosureReceipt {
-  return {
-    receiptId: record.receiptId.toLowerCase() as Hex,
-    chainId: record.chainId,
-    viewerAccount: record.viewerAccount.toLowerCase() as Address,
-    viewerSid: record.viewerSid.toLowerCase() as Hex,
-    targetSid: record.targetSid.toLowerCase() as Hex,
-    planId: record.planId.toLowerCase() as Hex,
-    orderId: record.orderId.toLowerCase() as Hex,
-    scope: record.scope,
-    purpose: record.purpose,
-    disclosedSids: record.disclosedSids.map((sid) => sid.toLowerCase() as Hex),
-    disclosedHash: record.disclosedHash.toLowerCase() as Hex,
-    salt: record.salt.toLowerCase() as Hex,
-    nonce: record.nonce.toLowerCase() as Hex,
-    issuedAt: record.issuedAt,
-    expiresAt: record.expiresAt,
-    viewerSignature: record.viewerSignature.toLowerCase() as Hex,
-    ...(record.policyVersion !== undefined ? { policyVersion: record.policyVersion } : {}),
-    ...(record.asOfBlock !== undefined ? { asOfBlock: record.asOfBlock } : {}),
-    ...(record.commitmentTxHash
-      ? { commitmentTxHash: record.commitmentTxHash.toLowerCase() as Hex }
-      : {}),
-    ...(record.anchorRoot ? { anchorRoot: record.anchorRoot.toLowerCase() as Hex } : {}),
-    ...(record.anchorer ? { anchorer: record.anchorer.toLowerCase() as Address } : {}),
-    ...(record.anchorTxHash ? { anchorTxHash: record.anchorTxHash.toLowerCase() as Hex } : {}),
-    ...(record.merkleProof
-      ? { merkleProof: record.merkleProof.map((step) => step.toLowerCase() as Hex) }
-      : {}),
-    createdAt: record.createdAt,
-  };
-}
-
 function buildSupplierProjection(
   onChain: ChainOnChainSupplier,
   profile: StoreSupplierProfile | undefined,
@@ -1062,9 +957,8 @@ function buildSupplierProjection(
     registryAddress: onChain.registryAddress,
     sid: onChain.sid,
     account: onChain.account,
-    onChainStatus: onChain.onChainStatus,
+    onChainStatus: onChain ? "active" : "unknown",
     registeredAt: onChain.registeredAt,
-    updatedAt: onChain.updatedAt,
     ...(profile ? { profile } : {}),
     kybAttestations,
   };
@@ -1076,7 +970,6 @@ interface ParsedSuppliersQuery {
   readonly region?: string;
   readonly category?: string;
   readonly capability?: string;
-  readonly activeOnly?: boolean;
   readonly planId?: Hex;
   readonly orderId?: Hex;
 }
@@ -1091,12 +984,10 @@ function parseSuppliersQuery(
     return orderContext;
   }
 
-  let activeOnly: boolean | undefined;
   if (query?.activeOnly !== undefined && query.activeOnly !== "") {
     if (query.activeOnly !== "true" && query.activeOnly !== "false") {
       return invalidQuery("activeOnly must be true or false");
     }
-    activeOnly = query.activeOnly === "true";
   }
 
   const sids = parseOptionalBytes32ListQuery(query?.sids, "sids");
@@ -1121,7 +1012,6 @@ function parseSuppliersQuery(
       ...(region ? { region } : {}),
       ...(category ? { category } : {}),
       ...(capability ? { capability } : {}),
-      ...(activeOnly !== undefined ? { activeOnly } : {}),
       ...(orderContext.planId ? { planId: orderContext.planId } : {}),
       ...(orderContext.orderId ? { orderId: orderContext.orderId } : {}),
     },
@@ -1150,23 +1040,4 @@ function parseOptionalOrderContextQuery(
     return invalidQuery("orderId must be a 32-byte hex value");
   }
   return { ok: true, planId, orderId };
-}
-
-function matchesProfileFilter(
-  profile: StoreSupplierProfile | undefined,
-  query: ParsedSuppliersQuery,
-): boolean {
-  if (!profile) {
-    return false;
-  }
-  if (query.region && !profile.regions.includes(query.region)) {
-    return false;
-  }
-  if (query.category && !profile.categories.includes(query.category)) {
-    return false;
-  }
-  if (query.capability && !profile.capabilities.includes(query.capability)) {
-    return false;
-  }
-  return true;
 }
