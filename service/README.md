@@ -6,13 +6,14 @@
 
 - **承载职责**：供应商档案 / KYB 富集与单单可见性裁剪、秩序自述 / KYZ 目录读取、发布方签名的 `VisibilityPolicyRecord` 公开读取与自助镜像写入、私密披露审计回执读写，以及未锚定披露回执的批量 Merkle 锚定（持久化 `anchorer`）。
 - **独占资源**：`ZHIXU_REGISTRY_DATABASE_URL` 对应的 `@zhixu-store/registry` 数据库读写访问权。
-- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 窄查询接口（`/chain/suppliers`、`/chain/plans`、`/chain/orders`、`/chain/compliance-anchor/*`、`/chain/sync-state`）经 HTTP 读取（单列表参数按 ≤ 100 分片、有界并发度 4；`/chain/compliance-anchor/revocations` 双列表查询按 ≤ 50 对分片以兼容默认 8 KB Nginx 反代请求行上限，并循环消费 `nextCursor` 游标分页）；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；Store wire DTO 单源在 `@zhixu-store/contract`。未过滤的批量 KYB/KYZ 查询触及 `LIMIT 1000` 时自动按实体二分递归重查，单个实体自身超限时 fail-closed 返回 `503 registry_attestation_limit_exceeded`。
+- **单向依赖**：链上事实全部通过 `@uvp-eth/uvp-client/chain-read` 窄查询接口（`/chain/suppliers`、`/chain/plans`、`/chain/orders`、`/chain/compliance-anchor/*`、`/chain/sync-state`）经 HTTP 读取（单列表参数按 ≤ 100 分片、有界并发度 4；`/chain/compliance-anchor/revocations` 双列表查询按 ≤ 50 对分片以兼容默认 8 KB Nginx 反代请求行上限，并循环消费 `nextCursor` 游标分页）；可选 `UVP_RPC_URL` 仅用于只读合约视图调用（EIP-1271 验签与可选 `stageViewDelegate`）；公开 Store 协议/发现/挑战/wire DTO 单源在 `@uvp-eth/store-spec`，私有管理鉴权头（`ZHIXU_ADMIN_TOKEN_HEADER`）与管理写 DTO 单源在 `@zhixu-store/contract`。未过滤的批量 KYB/KYZ 查询触及 `LIMIT 1000` 时自动按实体二分递归重查，单个实体自身超限时 fail-closed 返回 `503 registry_attestation_limit_exceeded`。
 
 ## HTTP 路由
 
 - `GET /healthz`
-- `GET /store/suppliers`（未传 `?sids=` 时目录读取锚定本店本地已登记 Profile/KYB 的 SID 列表，按字典序最多返回 500 个本地 SID，本店空目录时返回空列表；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项）
-- `GET /store/suppliers/:sid`（支持 `?registrars=`（上限 100 项）、`?planId=&orderId=`、`?minBlock=`；`public` Profile 免签名返回，私密主体或缺 Profile 时 fail-closed 并落库披露回执）
+- `GET /.well-known/uvp-store`（返回 `@uvp-eth/store-spec` `StoreDiscoveryDocument`：`specVersion: "uvp.store.v1"`、`chainIds`、可选 `complianceAnchorAddress` 与 `capabilities`）
+- `GET /store/suppliers`（未传 `?sids=` 时目录读取锚定本店本地已登记 Profile/KYB 的 SID 列表，按字典序最多返回 500 个本地 SID，本店空目录时返回空列表；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；触发链上披露承诺门禁时返回 403 及结构化 `challenge`）
+- `GET /store/suppliers/:sid`（支持 `?registrars=`（上限 100 项）、`?planId=&orderId=`、`?minBlock=`；`public` Profile 免签名返回，私密主体或缺 Profile 时 fail-closed 并落库披露回执；触发链上披露承诺门禁时返回 403 及结构化 `challenge`）
 - `GET /store/suppliers/:sid/disclosure-receipts`（需主体本人签名 `DisclosureRequest`）
 - `GET /store/plans`（支持 `?planIds=`、`?publishers=`、`?attesters=`、`?attestedOnly=`、`?asOf=`、`?region=`、`?category=`、`?capability=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；未传 `?attesters=` 时返回库内全部合法签名 KYZ）
 - `GET /store/plans/:planId`（支持 `?attesters=`（上限 100 项）、`?asOf=`、`?minBlock=`）
@@ -39,7 +40,7 @@
 - `UVP_CHAIN_ID`（可选）：链 ID（未设置时按需经 `/chain/sync-state` 解析；在 `anchor-keeper` 中显式设置时会与 RPC `eth_chainId` 对拍）。
 - `UVP_RPC_URL`（可选，`UVP_STAGE_VIEW_DELEGATE_ENABLED=true` 或 `anchor-keeper` CLI 必填）：用于只读 EIP-1271 验签与可选 `stageViewDelegate`。
 - `UVP_STAGE_VIEW_DELEGATE_ENABLED`（默认 `false`）：启用链上阶段视图委托检查（需配置 `UVP_RPC_URL`）。
-- `UVP_COMPLIANCE_ANCHOR_ADDRESS`、`ZHIXU_ANCHORER_PRIVATE_KEY`（`anchor-keeper` CLI 必填，地址不可为零地址）：批量锚定披露回执 Merkle root 到 `UVPComplianceAnchor` 并将 `anchorer` 落库。
+- `UVP_COMPLIANCE_ANCHOR_ADDRESS`（可选，地址不可为零地址；配置后会随 `GET /.well-known/uvp-store` 与 403 `challenge.anchorAddress` 暴露；`anchor-keeper` CLI 必填）、`ZHIXU_ANCHORER_PRIVATE_KEY`（`anchor-keeper` CLI 必填）：批量锚定披露回执 Merkle root 到 `UVPComplianceAnchor` 并将 `anchorer` 落库。
 
 ## 运行与验证
 

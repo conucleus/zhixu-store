@@ -178,6 +178,9 @@ export async function startStoreApiServer(
           config.admin.tokenHashes.length === 0,
       },
       ...(config.chain.chainId !== undefined ? { fallbackChainId: config.chain.chainId } : {}),
+      ...(config.chain.complianceAnchorAddress !== undefined
+        ? { complianceAnchorAddress: config.chain.complianceAnchorAddress }
+        : {}),
       ...(eip1271Verifier ? { eip1271Verifier } : {}),
       ...(stageViewDelegateChecker ? { stageViewDelegateChecker } : {}),
       ...(checkHealth ? { checkHealth } : {}),

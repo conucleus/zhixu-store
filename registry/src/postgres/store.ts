@@ -6,7 +6,7 @@ import type {
   SupplierProfileEntityType,
   SupplierProfileVisibility,
   VisibilityPolicyRule
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import type { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 import type { Address, Hex } from "viem";
 import {

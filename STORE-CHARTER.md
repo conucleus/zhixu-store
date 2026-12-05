@@ -6,12 +6,13 @@
 
 ## 1. 定位
 
-**`zhixu-store` 是独立的多商店联邦 Store 契约、数据登记层、只读/披露薄服务与客户端验真/拼包工具，不是事实来源，也不是身份登记表或中心化证明包服务端。**
+**`zhixu-store` 是遵循开源 `@uvp-eth/store-spec` 规范的独立联邦 Store 实现仓，承载私有管理写契约与客户端、Postgres 数据登记层、只读/披露/策略镜像薄服务与无样式 React UI 原语；不是事实来源，也不是身份登记表或中心化证明包服务端。**
 
-| 概念 | 本组件 |
+| 概念 | 归属 |
 | --- | --- |
-| 契约单源 | `@zhixu-store/contract`：`UVPZhixuRegistry/1` EIP-712、`uvp.zhixuDescriptor.v1`、零 Dock 语义 `VisibilityPolicyRule`、`/store/*` `Store*` wire DTO（含 `StoreDisclosureReceipt.anchorer` 与客户端 `StoreComplianceProofPack` 结构）与解码器 |
-| 登记对象 | `ZhixuRecord`、`ZhixuAttestationRecord`、`SupplierProfileRecord`、`SupplierKybAttestationRecord`、`VisibilityPolicyRecord`、`DisclosureReceiptRecord` |
+| 开源规范与联邦客户端 | `../uvp-eth`：`@uvp-eth/store-spec`（`UVPZhixuRegistry/1` EIP-712、`uvp.zhixuDescriptor.v1`、`/.well-known/uvp-store`、403 `StoreDisclosureChallenge`、公开 `/store/*` wire DTO 与解码器）、`@uvp-eth/store-client`（联邦读/验真/KYB 信任/多商店拼包）、`@uvp-eth/uvp-client/core`（Layer 1 链上注册读取） |
+| 私有管理写契约与客户端 | `@zhixu-store/contract`（`ZHIXU_ADMIN_TOKEN_HEADER`、4 个私有 `Signed*WireInput`、5 套 `StoreAdmin*` DTO 与解码器）与 `@zhixu-store/client`（`/store-admin` 管理写客户端与托管入驻路由跳转） |
+| 登记对象 | `@zhixu-store/registry`：`ZhixuRecord`、`ZhixuAttestationRecord`、`SupplierProfileRecord`、`SupplierKybAttestationRecord`、`VisibilityPolicyRecord`、`DisclosureReceiptRecord` |
 | 事实来源 | 链上合约与事件（经 `uvp-chain-services` HTTP 只读，客户端可选 Light-RPC 直读复核）；本仓只存自述、签名、联邦 CA 背书摘要、策略、披露回执与 content refs |
 | 可信性与拼包 | 由签名、独立联邦 CA 的 KYB/KYZ 背书摘要与客户端可插拔 `FilePayloadVerifier` / Light-RPC 链事实核验表达；不做裁定、不做主观评分、不提供服务端 `compliance-proof-packs` 聚合 |
 
@@ -19,17 +20,17 @@
 
 1. **无许可底层身份与联邦信任正交分离；不做裁定、不存证件原件、不做主观评分。** 链上 `UVPIdentityRegistry` 仅维护无许可的 2 态注册（`unregistered` / `registered`），无链上 registrar 授权或 `pending` 门禁。`ZhixuRecord` 与 `SupplierProfileRecord` 登记 permissionless（登记 ≠ 背书）；`ZhixuAttestationRecord` 与 `SupplierKybAttestationRecord` 只记录独立联邦 CA 签名的 KYZ/KYB 背书摘要（level/status/attestedAt/expiresAt/proofHash/proofUri），由客户端按 CA 白名单与抗投毒语义独立验真，不托管证件原件或审计原件、不做主观信任评分或推荐。
 2. **全链路零 Dock 语义。** 链上 `UVPDockController` 是唯一拓扑真相，Dock 规则校验由应用方自主把关；本组件只承载服务商 KYB 与秩序 KYZ，不登记 Dock 拓扑或 Dock 背书，可见性策略规则（`VisibilityPolicyRule`）同样不包含 `viaDockId`/`dockDirection` 等跨 Dock 字段。
-3. **多商店联邦与客户端拼包，不设中心化证明包服务端。** 服务端不提供 `compliance-proof-packs` 聚合路由；合规证明包由客户端并发聚合链读骨架与多商店资料组装（`assembleMultiStoreComplianceBundle`），并通过可插拔 `FilePayloadVerifier` 与可选 Light-RPC 链事实核验 fail-closed 验真。
+3. **多商店联邦与客户端拼包，不设中心化证明包服务端。** 服务端不提供 `compliance-proof-packs` 聚合路由；合规证明包由客户端（`@uvp-eth/store-client`）并发聚合链读骨架与多商店资料组装（`assembleMultiStoreComplianceBundle`），并通过可插拔 `FilePayloadVerifier` 与可选 Light-RPC 链事实核验 fail-closed 验真。
 4. **不成为事实来源。** 不解释合约、不裁决真伪、不参与订单授权；只登记签名自述、背书摘要、可见性策略与披露回执。
 5. **不存业务原件。** 只存 descriptor/metadata/proof hash 与 URI；正文、证件原件、密钥、凭据在组件外。
 6. **只追加。** 无 update/delete 路径；新版本按版本号追加，重复登记显式失败。
-7. **单向依赖 `uvp-eth`。** 只消费 `../uvp-eth` 公开的纯链上原语与 `/chain/*` 契约，不扫链、不直连链服务数据库、不反向修改 `uvp-eth`。
+7. **单向依赖 `uvp-eth`。** 只消费 `../uvp-eth` 开源包（`@uvp-eth/store-spec`、`@uvp-eth/store-client`、`@uvp-eth/uvp-client`、`@uvp-eth/protocol-bindings`、`@uvp-eth/chain-read-contract`、`@uvp-eth/service-runtime`），不扫链、不直连链服务数据库、不反向修改 `uvp-eth`。
 
 ## 3. 写/读不变量
 
 写：
 
-- EIP-712 domain `UVPZhixuRegistry/1` + `chainId`，签名覆盖全部登记字段；domain/字段表/typed-data 构造单源在 `@zhixu-store/contract`；
+- EIP-712 domain `UVPZhixuRegistry/1` + `chainId`，签名覆盖全部登记字段；domain/字段表/typed-data 构造单源在 `@uvp-eth/store-spec`；
 - `ZhixuRecord` 必须由 `registeredBy` 签名，唯一键 `(chainId, planId, planHash, registeredBy, version)`；
 - `ZhixuAttestationRecord` 必须由 `attesterAccount` 签名，锚定 `descriptorHash`，唯一键 `(chainId, planId, planHash, attesterAccount, version)`；
 - `SupplierProfileRecord` 必须由 `registeredBy` 签名，唯一键 `(chainId, sid, registeredBy, version)`，`visibility` 默认 `"private"`；
@@ -40,7 +41,8 @@
 
 读：
 
-- 只提供按 key/过滤条件（`planId`/`planIds`/`planHash`/`sid`/`sids`/`region`/`category`/`capability`/`visibility`/`registeredBy`/`registrarAccount`/`attesterAccount`/`asOf` 等）的确定性读取与公开策略读取（`GET /store/plans/:planId/visibility-policy`）；返回原始签名者与 `signature`；
+- 提供 `GET /.well-known/uvp-store` 能力发现文档（`StoreDiscoveryDocument`），以及按 key/过滤条件（`planId`/`planIds`/`planHash`/`sid`/`sids`/`region`/`category`/`capability`/`visibility`/`registeredBy`/`registrarAccount`/`attesterAccount`/`asOf` 等）的确定性读取与公开策略读取（`GET /store/plans/:planId/visibility-policy`）；返回原始签名者与 `signature`；
+- 触发链上披露承诺门禁时返回 HTTP 403，保留顶层 `error`/`message`/`commitment` 并附带结构化 `challenge` 对象（`StoreDisclosureChallenge`）；
 - 不提供服务端 `compliance-proof-packs` 聚合接口；不返回主观 trust score；不提供推荐/排名入口。
 
 ## 4. 明确不做

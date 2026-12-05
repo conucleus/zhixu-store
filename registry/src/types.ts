@@ -1,13 +1,12 @@
 // Zhixu registry DTOs: append-only ZhixuRecord, ZhixuAttestationRecord, SupplierProfileRecord,
 // SupplierKybAttestationRecord, VisibilityPolicyRecord, and DisclosureReceiptRecord.
-// Input DTO shapes are single-sourced in @zhixu-store/contract; persisted records carry
+// Input DTO shapes are single-sourced in @uvp-eth/store-spec; persisted records carry
 // canonical lowercase Hex/Address fields.
 
 import type {
   AttestationStatus,
   DisclosureScope,
   SignedVisibilityPolicyRecordWireInput,
-  SignedZhixuRecordWireInput,
   SupplierKybAttestationRecordTypedDataInput,
   SupplierProfileEntityType,
   SupplierProfileRecordTypedDataInput,
@@ -16,7 +15,7 @@ import type {
   VisibilityPolicyRule,
   ZhixuAttestationRecordTypedDataInput,
   ZhixuRecordTypedDataInput
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import type { Address, Hex } from "viem";
 
 export interface ZhixuRecordLookupKey {
@@ -27,7 +26,9 @@ export interface ZhixuRecordLookupKey {
 }
 
 export type ZhixuRecordFields = ZhixuRecordTypedDataInput;
-export type SignedZhixuRecordInput = SignedZhixuRecordWireInput;
+export type SignedZhixuRecordInput = ZhixuRecordFields & {
+  readonly signature: string;
+};
 
 export interface ZhixuRecord {
   readonly chainId: number;

@@ -2,17 +2,17 @@
 // store launch trigger. Layer 1 enforces pure 2-state on-chain registration
 // ("unregistered" | "registered"); optional Layer 2 surfaces or gates on
 // federated multi-store KYB trust ("trusted" | "untrusted" | "unknown").
-// State types and onboarding URL/popup helpers are single-sourced in
-// @zhixu-store/client/compliance.
+// Layer 1 state type lives in @uvp-eth/uvp-client/core, federated KYB trust
+// types live in @uvp-eth/store-client/compliance, and hosted onboarding
+// URL/popup helpers live in @zhixu-store/client.
 
-import {
-  buildOnboardingUrl,
-  openOnboardingFlow,
-  type FederatedStoreError,
-  type SupplierKybTrustState,
-  type SupplierKybTrustStatus,
-  type SupplierOnboardingState,
-} from "@zhixu-store/client/compliance";
+import type {
+  FederatedStoreError,
+  SupplierKybTrustState,
+  SupplierKybTrustStatus,
+} from "@uvp-eth/store-client/compliance";
+import type { SupplierOnboardingState } from "@uvp-eth/uvp-client/core";
+import { buildOnboardingUrl, openOnboardingFlow } from "@zhixu-store/client";
 import { useEffect, useRef, type MouseEvent, type ReactNode } from "react";
 import { TechnicalDetails } from "./display.js";
 

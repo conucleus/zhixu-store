@@ -1,5 +1,5 @@
 // Batch Merkle anchorer for unanchored signed disclosure receipts; builds the
-// sorted-pair Merkle root from @zhixu-store/contract, anchors it on
+// sorted-pair Merkle root from @uvp-eth/store-spec, anchors it on
 // UVPComplianceAnchor, and records per-receipt inclusion proofs and anchorer
 // identity in PostgresZhixuRegistryStore.
 
@@ -7,7 +7,7 @@ import {
   ZERO_ADDRESS,
   buildDisclosureMerkleTree,
   hashCanonicalJson,
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import {
   ConfigError,
   normalizeAddress,

@@ -4,9 +4,9 @@
 
 ## 边界
 
-- 零行业词汇：中性结构由本包承载，行业展示语义通过 `@zhixu-store/client/compliance` 产出的 `ComplianceBundle.presentation` 注入，并在展示层以 `data-uvp-unverified-labels="true"` 明确区分未签名展示标签与已验真协议标识。
+- 零行业词汇：中性结构由本包承载，行业展示语义通过 `@uvp-eth/store-client/compliance` 产出的 `ComplianceBundle.presentation` 注入，并在展示层以 `data-uvp-unverified-labels="true"` 明确区分未签名展示标签与已验真协议标识。
 - 零样式框架锁定：仅输出语义 `data-uvp-*` 属性与可选 `className`。
-- 契约单源：Store wire DTO 与 `DisclosureScope` 单源归 `@zhixu-store/contract`（本包不再兼容 re-export `DisclosureScope`）；正交两层入驻与联邦信任状态、URL/弹窗辅助函数、合规 bundle 与验真结果类型单源归 `@zhixu-store/client`。
+- 契约单源：Store wire DTO 与 `DisclosureScope` 单源归 `@uvp-eth/store-spec`；Layer 1 链上注册状态（`SupplierOnboardingState`）单源归 `@uvp-eth/uvp-client/core`；联邦 KYB 信任状态、合规 bundle 与验真结果类型单源归 `@uvp-eth/store-client`；托管入驻 URL/弹窗辅助函数（`buildOnboardingUrl`、`openOnboardingFlow`）来自 `@zhixu-store/client`。
 
 ## 组件
 

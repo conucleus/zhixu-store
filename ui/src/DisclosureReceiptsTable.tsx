@@ -2,11 +2,11 @@
 // purpose, fail-closed public anchor status (confirmed only when receipt
 // verification passes), verification badges, collapsible technical details,
 // and export triggers. Receipt wire DTO is single-sourced in
-// @zhixu-store/contract; verification result type is single-sourced in
-// @zhixu-store/client/store-read.
+// @uvp-eth/store-spec; verification result type is single-sourced in
+// @uvp-eth/store-client/store-read.
 
-import type { DisclosureReceiptVerificationResult } from "@zhixu-store/client/store-read";
-import { ZERO_BYTES32, type StoreDisclosureReceipt } from "@zhixu-store/contract";
+import type { DisclosureReceiptVerificationResult } from "@uvp-eth/store-client/store-read";
+import { ZERO_BYTES32, type StoreDisclosureReceipt } from "@uvp-eth/store-spec";
 import {
   SCOPE_LABELS,
   TechnicalDetails,

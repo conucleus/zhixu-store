@@ -33,7 +33,6 @@ import {
 } from "@uvp-eth/uvp-client/chain-read";
 import {
   UVP_DISCLOSURE_REQUEST_HEADER,
-  ZHIXU_ADMIN_TOKEN_HEADER,
   buildDisclosureRequestTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
@@ -44,11 +43,6 @@ import {
   computeDisclosureReceiptLeaf,
   computeKybAttestationUid,
   computeZhixuAttestationUid,
-  decodeStoreAdminSupplierKybAttestationRecordResponse,
-  decodeStoreAdminSupplierProfileRecordResponse,
-  decodeStoreAdminVisibilityPolicyRecordResponse,
-  decodeStoreAdminZhixuAttestationRecordResponse,
-  decodeStoreAdminZhixuRecordResponse,
   decodeStoreDisclosureReceiptsResponse,
   decodeStorePlanResponse,
   decodeStorePlansResponse,
@@ -60,6 +54,14 @@ import {
   verifyDisclosureMerkleProof,
   type DisclosureScope,
   type VisibilityPolicyRule,
+} from "@uvp-eth/store-spec";
+import {
+  ZHIXU_ADMIN_TOKEN_HEADER,
+  decodeStoreAdminSupplierKybAttestationRecordResponse,
+  decodeStoreAdminSupplierProfileRecordResponse,
+  decodeStoreAdminVisibilityPolicyRecordResponse,
+  decodeStoreAdminZhixuAttestationRecordResponse,
+  decodeStoreAdminZhixuRecordResponse,
 } from "@zhixu-store/contract";
 import {
   PostgresZhixuRegistryStore,

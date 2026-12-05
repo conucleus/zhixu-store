@@ -5,20 +5,20 @@
 // active/registered badges, consumes per-attestation attestationVerdictsByUid,
 // marks unsigned presentation labels, enforces 3-state fail-closed document
 // verification, and forwards disclosure receipts to DisclosureReceiptsTable.
-// Store DTOs are single-sourced in @zhixu-store/contract; bundle and
-// verification types are single-sourced in @zhixu-store/client.
+// Store DTOs are single-sourced in @uvp-eth/store-spec; bundle and
+// verification types are single-sourced in @uvp-eth/store-client.
 
 import {
   complianceDocumentContentKey,
   type ComplianceBundle,
   type ComplianceBundleVerificationResult,
   type DocumentContentVerificationStatus,
-} from "@zhixu-store/client/compliance";
+} from "@uvp-eth/store-client/compliance";
 import type {
   ComplianceAttestationVerdict,
   ComplianceProofPackVerificationResult,
-} from "@zhixu-store/client/store-read";
-import type { StoreComplianceProofPack, StoreDisclosureReceipt } from "@zhixu-store/contract";
+} from "@uvp-eth/store-client/store-read";
+import type { StoreComplianceProofPack, StoreDisclosureReceipt } from "@uvp-eth/store-spec";
 import { DisclosureReceiptsTable } from "./DisclosureReceiptsTable.js";
 import {
   TechnicalDetails,

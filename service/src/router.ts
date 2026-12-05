@@ -1,8 +1,14 @@
-// Top-level Store HTTP router: serves /healthz, /store/* read and
-// visibility-policy mirror routes, and authenticated /admin/store/* write
-// routes, propagating ChainReadError and registry storage/validation failures
-// explicitly.
+// Top-level Store HTTP router: serves /healthz, /.well-known/uvp-store
+// capability discovery, /store/* read and visibility-policy mirror routes, and
+// authenticated /admin/store/* write routes, propagating ChainReadError and
+// registry storage/validation failures explicitly.
 
+import type { Address } from "@uvp-eth/service-runtime";
+import {
+  STORE_DISCOVERY_PATH,
+  STORE_SPEC_VERSION,
+  type StoreDiscoveryDocument,
+} from "@uvp-eth/store-spec";
 import { ChainReadError, type ChainReadClient } from "@uvp-eth/uvp-client/chain-read";
 import {
   RegistryStorageError,
@@ -16,6 +22,7 @@ import {
   RegistryAttestationLimitExceededError,
   invalidPathParameterResponse,
   redactEndpointErrorMessage,
+  resolveRouteChainId,
   type StageViewDelegateChecker,
   type StoreApiRequest,
   type StoreApiResponse,
@@ -38,6 +45,7 @@ export interface CreateStoreApiRouterOptions {
   readonly chainReadClient: ChainReadClient;
   readonly adminAuth?: AdminAuthPolicy;
   readonly fallbackChainId?: number;
+  readonly complianceAnchorAddress?: Address;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
@@ -50,6 +58,9 @@ export function createStoreApiRouter(options: CreateStoreApiRouterOptions): Stor
     chainReadClient: options.chainReadClient,
     adminAuth: options.adminAuth ?? FAIL_CLOSED_ADMIN_AUTH,
     ...(options.fallbackChainId !== undefined ? { fallbackChainId: options.fallbackChainId } : {}),
+    ...(options.complianceAnchorAddress !== undefined
+      ? { complianceAnchorAddress: options.complianceAnchorAddress }
+      : {}),
     ...(options.eip1271Verifier ? { eip1271Verifier: options.eip1271Verifier } : {}),
     ...(options.stageViewDelegateChecker
       ? { stageViewDelegateChecker: options.stageViewDelegateChecker }
@@ -67,7 +78,10 @@ export function createStoreApiRouter(options: CreateStoreApiRouterOptions): Stor
     async handle(request: StoreApiRequest): Promise<StoreApiResponse> {
       try {
         if (request.method === "GET" && request.pathname === "/healthz") {
-          return handleHealthz(context);
+          return await handleHealthz(context);
+        }
+        if (request.method === "GET" && request.pathname === STORE_DISCOVERY_PATH) {
+          return await handleDiscovery(context);
         }
 
         for (const routeModule of modules) {
@@ -99,6 +113,26 @@ async function handleHealthz(context: StoreRouteContext): Promise<StoreApiRespon
       sourceOfTruth: "contracts-and-chain-events",
       reasons: result.reasons ?? [],
     },
+  };
+}
+
+async function handleDiscovery(context: StoreRouteContext): Promise<StoreApiResponse> {
+  const chainId = await resolveRouteChainId(context);
+  const document: StoreDiscoveryDocument = {
+    specVersion: STORE_SPEC_VERSION,
+    chainIds: [chainId],
+    ...(context.complianceAnchorAddress !== undefined
+      ? { complianceAnchorAddress: context.complianceAnchorAddress }
+      : {}),
+    capabilities: {
+      visibilityPolicyMirror: true,
+      onChainDisclosureCommitment: true,
+      disclosureReceipts: true,
+    },
+  };
+  return {
+    status: 200,
+    body: document,
   };
 }
 

@@ -27,12 +27,12 @@ importers:
 
   client:
     dependencies:
-      '@uvp-eth/chain-read-contract':
-        specifier: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
-        version: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
       '@uvp-eth/protocol-bindings':
         specifier: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings
         version: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings
+      '@uvp-eth/store-spec':
+        specifier: link:../../uvp-eth/uvp-store/spec
+        version: link:../../uvp-eth/uvp-store/spec
       '@zhixu-store/contract':
         specifier: workspace:*
         version: link:../contract
@@ -52,12 +52,9 @@ importers:
       '@sinclair/typebox':
         specifier: ^0.34.52
         version: 0.34.52
-      '@uvp-eth/chain-read-contract':
-        specifier: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
-        version: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
-      '@uvp-eth/protocol-bindings':
-        specifier: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings
-        version: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings
+      '@uvp-eth/store-spec':
+        specifier: link:../../uvp-eth/uvp-store/spec
+        version: link:../../uvp-eth/uvp-store/spec
       viem:
         specifier: ^2.21.58
         version: 2.58.8(typescript@5.9.3)
@@ -74,9 +71,9 @@ importers:
 
   registry:
     dependencies:
-      '@zhixu-store/contract':
-        specifier: workspace:*
-        version: link:../contract
+      '@uvp-eth/store-spec':
+        specifier: link:../../uvp-eth/uvp-store/spec
+        version: link:../../uvp-eth/uvp-store/spec
       pg:
         specifier: ^8.20.0
         version: 8.23.1
@@ -108,6 +105,9 @@ importers:
       '@uvp-eth/service-runtime':
         specifier: link:../../uvp-eth/packages/service-runtime
         version: link:../../uvp-eth/packages/service-runtime
+      '@uvp-eth/store-spec':
+        specifier: link:../../uvp-eth/uvp-store/spec
+        version: link:../../uvp-eth/uvp-store/spec
       '@uvp-eth/uvp-client':
         specifier: link:../../uvp-eth/uvp-client/package
         version: link:../../uvp-eth/uvp-client/package
@@ -130,6 +130,12 @@ importers:
       '@types/pg':
         specifier: ^8.20.0
         version: 8.23.1
+      '@uvp-eth/store-client':
+        specifier: link:../../uvp-eth/uvp-store/client
+        version: link:../../uvp-eth/uvp-store/client
+      '@uvp-eth/store-conformance':
+        specifier: link:../../uvp-eth/uvp-store/conformance
+        version: link:../../uvp-eth/uvp-store/conformance
       '@zhixu-store/client':
         specifier: workspace:*
         version: link:../client
@@ -145,12 +151,18 @@ importers:
 
   ui:
     dependencies:
+      '@uvp-eth/store-client':
+        specifier: link:../../uvp-eth/uvp-store/client
+        version: link:../../uvp-eth/uvp-store/client
+      '@uvp-eth/store-spec':
+        specifier: link:../../uvp-eth/uvp-store/spec
+        version: link:../../uvp-eth/uvp-store/spec
+      '@uvp-eth/uvp-client':
+        specifier: link:../../uvp-eth/uvp-client/package
+        version: link:../../uvp-eth/uvp-client/package
       '@zhixu-store/client':
         specifier: workspace:*
         version: link:../client
-      '@zhixu-store/contract':
-        specifier: workspace:*
-        version: link:../contract
     devDependencies:
       '@types/react':
         specifier: ^19.2.14

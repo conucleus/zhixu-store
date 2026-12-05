@@ -19,7 +19,7 @@ import {
   type ChainReadClient,
   type ChainReadFreshnessOptions,
 } from "@uvp-eth/uvp-client/chain-read";
-import { ZERO_BYTES32 } from "@zhixu-store/contract";
+import { ZERO_BYTES32 } from "@uvp-eth/store-spec";
 import {
   REGISTRY_MAX_QUERY_LIMIT,
   RegistryEntryConflictError,
@@ -72,6 +72,7 @@ export interface StoreRouteContext {
   readonly chainReadClient: ChainReadClient;
   readonly adminAuth: AdminAuthPolicy;
   readonly fallbackChainId?: number;
+  readonly complianceAnchorAddress?: Address;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;

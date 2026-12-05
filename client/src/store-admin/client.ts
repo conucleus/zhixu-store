@@ -6,6 +6,9 @@
 
 import {
   StoreReadContractError,
+  type SignedVisibilityPolicyRecordWireInput,
+} from "@uvp-eth/store-spec";
+import {
   decodeStoreAdminSupplierKybAttestationRecordResponse,
   decodeStoreAdminSupplierProfileRecordResponse,
   decodeStoreAdminVisibilityPolicyRecordResponse,
@@ -13,7 +16,6 @@ import {
   decodeStoreAdminZhixuRecordResponse,
   type SignedSupplierKybAttestationRecordWireInput,
   type SignedSupplierProfileRecordWireInput,
-  type SignedVisibilityPolicyRecordWireInput,
   type SignedZhixuAttestationRecordWireInput,
   type SignedZhixuRecordWireInput,
   type StoreAdminSupplierKybAttestationRecord,
@@ -24,19 +26,20 @@ import {
 } from "@zhixu-store/contract";
 import {
   asRecord,
-  defaultStoreFetcher,
-  executeJsonHttpRequest,
+  defaultStoreAdminFetcher,
+  executeJsonPost,
   validateClientConfig,
   validateHttpBaseUrl,
   validatePositiveTimeoutMs,
-  type StoreReadFetcher,
-  type StoreReadHttpResponse,
-} from "../shared/http-read.js";
+  type StoreAdminFetcher,
+  type StoreAdminHttpResponse,
+  type StoreAdminRequestInit,
+} from "../shared/http.js";
 
+export type { SignedVisibilityPolicyRecordWireInput } from "@uvp-eth/store-spec";
 export type {
   SignedSupplierKybAttestationRecordWireInput,
   SignedSupplierProfileRecordWireInput,
-  SignedVisibilityPolicyRecordWireInput,
   SignedZhixuAttestationRecordWireInput,
   SignedZhixuRecordWireInput,
   StoreAdminSupplierKybAttestationRecord,
@@ -45,6 +48,11 @@ export type {
   StoreAdminZhixuAttestationRecord,
   StoreAdminZhixuRecord,
 } from "@zhixu-store/contract";
+export type {
+  StoreAdminFetcher,
+  StoreAdminHttpResponse,
+  StoreAdminRequestInit,
+} from "../shared/http.js";
 
 export type StoreAdminErrorCode =
   | "invalid_config"
@@ -89,18 +97,6 @@ export class StoreAdminError extends Error {
     }
   }
 }
-
-export interface StoreAdminRequestInit {
-  readonly method: "POST";
-  readonly headers: Readonly<Record<string, string>>;
-  readonly body: string;
-  readonly signal: AbortSignal;
-}
-
-export type StoreAdminFetcher = (
-  url: string,
-  init: StoreAdminRequestInit,
-) => Promise<StoreReadHttpResponse>;
 
 export interface CreateStoreAdminClientOptions {
   readonly baseUrl: string;
@@ -153,17 +149,7 @@ export function createStoreAdminClient(options: CreateStoreAdminClientOptions): 
     throw makeConfigError("store admin token must be a non-empty string");
   }
 
-  const rawFetcher = options.fetcher;
-  const fetcher: StoreReadFetcher =
-    rawFetcher === undefined
-      ? defaultStoreFetcher
-      : (url, init) =>
-          rawFetcher(url, {
-            method: "POST",
-            headers: init.headers,
-            body: init.body ?? "",
-            signal: init.signal,
-          });
+  const fetcher: StoreAdminFetcher = options.fetcher ?? defaultStoreAdminFetcher;
 
   async function post<TResult>(
     pathname: string,
@@ -171,9 +157,8 @@ export function createStoreAdminClient(options: CreateStoreAdminClientOptions): 
     description: string,
     decode: (body: unknown) => TResult,
   ): Promise<TResult> {
-    const parsed = await executeJsonHttpRequest({
+    const parsed = await executeJsonPost({
       url: `${baseUrl}${pathname}`,
-      method: "POST",
       headers: {
         accept: "application/json",
         "content-type": "application/json",

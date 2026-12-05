@@ -5,7 +5,8 @@
 
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ConfigError } from "@uvp-eth/service-runtime";
+import { ConfigError, normalizeAddress, type Address } from "@uvp-eth/service-runtime";
+import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import { isSha256HexDigest } from "./admin-auth.js";
 
 export type StoreServiceRuntimeEnv = "local" | "testnet" | "staging" | "production";
@@ -25,6 +26,7 @@ export interface StoreServiceConfig {
   readonly chain: {
     readonly chainId?: number;
     readonly rpcUrl?: string;
+    readonly complianceAnchorAddress?: Address;
     readonly stageViewDelegateEnabled: boolean;
   };
   readonly admin: {
@@ -62,6 +64,14 @@ export function loadStoreServiceConfigFromEnv(
   );
   const chainId = parseOptionalPositiveInteger(env, "UVP_CHAIN_ID");
   const rpcUrl = parseOptionalHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment);
+  const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
+  const complianceAnchorAddress =
+    rawAnchorAddress !== undefined
+      ? normalizeAddress(rawAnchorAddress, "UVP_COMPLIANCE_ANCHOR_ADDRESS")
+      : undefined;
+  if (complianceAnchorAddress === ZERO_ADDRESS) {
+    throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS must not be the zero address");
+  }
   const stageViewDelegateEnabled = parseBoolean(
     env,
     "UVP_STAGE_VIEW_DELEGATE_ENABLED",
@@ -94,6 +104,7 @@ export function loadStoreServiceConfigFromEnv(
     chain: {
       ...(chainId !== undefined ? { chainId } : {}),
       ...(rpcUrl !== undefined ? { rpcUrl } : {}),
+      ...(complianceAnchorAddress !== undefined ? { complianceAnchorAddress } : {}),
       stageViewDelegateEnabled,
     },
     admin: {

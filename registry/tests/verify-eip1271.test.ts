@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { EIP1271_MAGIC_VALUE } from "@zhixu-store/contract";
+import { EIP1271_MAGIC_VALUE } from "@uvp-eth/store-spec";
 import type { Hex } from "viem";
 import { RegistrySignatureError, createViemEip1271Verifier } from "../src/index.js";
 import { assertZhixuRecordSignature } from "../src/verify.js";

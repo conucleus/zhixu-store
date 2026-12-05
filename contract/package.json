@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Browser-safe single source of Zhixu Store EIP-712 registry specs, ZhixuDescriptor validation, and /store/* HTTP wire DTOs and decoders.",
+  "description": "Browser-safe private /admin/store/* write wire contract and decoders for zhixu-store; public Store specs live in @uvp-eth/store-spec.",
   "exports": {
     ".": "./src/index.ts"
   },
@@ -21,8 +21,7 @@
   },
   "dependencies": {
     "@sinclair/typebox": "^0.34.52",
-    "@uvp-eth/chain-read-contract": "link:../../uvp-eth/uvp-protocol/packages/chain-read-contract",
-    "@uvp-eth/protocol-bindings": "link:../../uvp-eth/uvp-protocol/packages/protocol-bindings",
+    "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
     "viem": "^2.21.58"
   },
   "devDependencies": {

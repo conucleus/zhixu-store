@@ -1,8 +1,8 @@
 // Neutral wallet-signed disclosure consent modal with purpose capture.
 // DisclosureScope ("profile" | "disclosure_receipts") is single-sourced in
-// @zhixu-store/contract.
+// @uvp-eth/store-spec.
 
-import type { DisclosureScope } from "@zhixu-store/contract";
+import type { DisclosureScope } from "@uvp-eth/store-spec";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { SCOPE_LABELS, TechnicalDetails } from "./display.js";
 

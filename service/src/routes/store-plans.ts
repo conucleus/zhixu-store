@@ -5,7 +5,7 @@
 // PostgresZhixuRegistryStore descriptors and KYZ attestations, and allows
 // permissionless publisher-signed visibility-policy mirroring verified against
 // finalized on-chain plan state. Store wire DTOs are single-sourced in
-// @zhixu-store/contract.
+// @uvp-eth/store-spec.
 
 import type { ChainOnChainPlan } from "@uvp-eth/chain-read-contract";
 import type { Address, Hex } from "@uvp-eth/service-runtime";
@@ -14,14 +14,14 @@ import {
   computeZhixuAttestationUid,
   parseIsoTimestamp,
   type ParsedIsoTimestamp,
-  type StoreAdminVisibilityPolicyRecordResponse,
   type StorePlanCatalogEntry,
   type StorePlanResponse,
   type StorePlansResponse,
+  type StoreVisibilityPolicyMirrorResponse,
   type StoreVisibilityPolicyResponse,
   type StoreZhixuAttestation,
   type StoreZhixuDescriptor,
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import {
   REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
   REGISTRY_MAX_QUERY_LIMIT,
@@ -426,7 +426,7 @@ async function registerPublicVisibilityPolicyWrite(
       requireMonotonicVersion: true,
       maxVersionsPerKey: REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
     });
-    const response: StoreAdminVisibilityPolicyRecordResponse = { record };
+    const response: StoreVisibilityPolicyMirrorResponse = { record };
     return {
       status: 201,
       body: response,

@@ -22,8 +22,10 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@zhixu-store/client": "workspace:*",
-    "@zhixu-store/contract": "workspace:*"
+    "@uvp-eth/store-client": "link:../../uvp-eth/uvp-store/client",
+    "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
+    "@uvp-eth/uvp-client": "link:../../uvp-eth/uvp-client/package",
+    "@zhixu-store/client": "workspace:*"
   },
   "peerDependencies": {
     "react": ">=18.2.0"

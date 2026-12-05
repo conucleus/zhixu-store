@@ -1,8 +1,8 @@
 // Shared internal display labels, case-insensitive lookup map helper, and
 // collapsible technical-details wrapper for @zhixu-store/ui components.
-// DisclosureScope is single-sourced in @zhixu-store/contract.
+// DisclosureScope is single-sourced in @uvp-eth/store-spec.
 
-import type { DisclosureScope } from "@zhixu-store/contract";
+import type { DisclosureScope } from "@uvp-eth/store-spec";
 import type { ReactNode } from "react";
 
 export type VerificationDisplayStatus = "valid" | "invalid" | "unverified";

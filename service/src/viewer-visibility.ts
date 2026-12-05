@@ -1,6 +1,6 @@
 // DisclosureRequest header signature verification, intra-order VisibilityPolicy
 // rule evaluation over narrow ChainReadClient lookups, and supplier profile
-// visibility gating; EIP-712 domain/types live in @zhixu-store/contract and
+// visibility gating; EIP-712 domain/types live in @uvp-eth/store-spec and
 // signature verification delegates to @zhixu-store/registry.
 
 import type {
@@ -24,7 +24,7 @@ import {
   type StoreDisclosureRequestToken,
   type StoreSupplierProfile,
   type VisibilityPolicyRule,
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import {
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,

@@ -1,5 +1,5 @@
 // Registry input canonicalization: EIP-712 field/key normalization and ISO-8601 UTC
-// validation are single-sourced in @zhixu-store/contract; this module translates registry
+// validation are single-sourced in @uvp-eth/store-spec; this module translates registry
 // error types, enforces text byte bounds, and checks the ECDSA/EIP-1271 signature format.
 
 import type { Address, Hex } from "viem";
@@ -26,7 +26,7 @@ import {
   type NormalizedZhixuAttestationRecordTypedDataInput,
   type NormalizedZhixuRecordTypedDataInput,
   type SupplierProfileVisibility
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import { RegistrySignatureError, RegistryValidationError } from "./errors.js";
 import type {
   DisclosureReceiptRecordInput,

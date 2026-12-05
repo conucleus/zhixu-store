@@ -30,6 +30,7 @@
     "@uvp-eth/chain-read-contract": "link:../../uvp-eth/uvp-protocol/packages/chain-read-contract",
     "@uvp-eth/protocol-bindings": "link:../../uvp-eth/uvp-protocol/packages/protocol-bindings",
     "@uvp-eth/service-runtime": "link:../../uvp-eth/packages/service-runtime",
+    "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
     "@uvp-eth/uvp-client": "link:../../uvp-eth/uvp-client/package",
     "@zhixu-store/contract": "workspace:*",
     "@zhixu-store/registry": "workspace:*",
@@ -39,6 +40,8 @@
   "devDependencies": {
     "@types/node": "^22.15.3",
     "@types/pg": "^8.20.0",
+    "@uvp-eth/store-client": "link:../../uvp-eth/uvp-store/client",
+    "@uvp-eth/store-conformance": "link:../../uvp-eth/uvp-store/conformance",
     "@zhixu-store/client": "workspace:*",
     "tsx": "^4.21.0",
     "typescript": "^5.8.3",

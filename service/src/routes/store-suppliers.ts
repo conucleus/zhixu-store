@@ -4,7 +4,7 @@
 // PostgresZhixuRegistryStore with account cross-checks and on-chain revocation
 // checks, enforces intra-order visibility policies and mandatory fail-closed
 // disclosure audit receipts, and emits wire DTOs single-sourced in
-// @zhixu-store/contract.
+// @uvp-eth/store-spec.
 
 import { randomBytes } from "node:crypto";
 import type {
@@ -22,6 +22,7 @@ import {
   computeDisclosureCommitment,
   computeKybAttestationUid,
   hashCanonicalJson,
+  type StoreDisclosureChallenge,
   type StoreDisclosureReceipt,
   type StoreDisclosureReceiptsResponse,
   type StoreSupplierKybAttestation,
@@ -29,7 +30,7 @@ import {
   type StoreSupplierProjection,
   type StoreSupplierResponse,
   type StoreSuppliersResponse,
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import {
   REGISTRY_MAX_QUERY_LIMIT,
   RegistryEntryConflictError,
@@ -745,6 +746,7 @@ async function finalizePrivateDisclosure(
     params.auth,
     params.disclosedSids,
     params.visibility.commitmentRequiredSids,
+    context.complianceAnchorAddress,
     params.freshness,
   );
   if (!commitmentCheck.ok) {
@@ -782,6 +784,7 @@ async function checkOnChainCommitmentRequirement(
   auth: AuthenticatedDisclosureRequest,
   disclosedPrivateSids: readonly string[],
   commitmentRequiredSids: ReadonlySet<string>,
+  complianceAnchorAddress?: Address,
   freshness?: ChainReadFreshnessOptions,
 ): Promise<
   | { readonly ok: true; readonly commitmentTxHash?: Hex; readonly meta?: ChainReadMeta }
@@ -814,6 +817,14 @@ async function checkOnChainCommitmentRequirement(
       entry.blindedReceiptHash.toLowerCase() === normalizedCommitment,
   );
   if (!onChainCommitment) {
+    const challenge: StoreDisclosureChallenge = {
+      type: "onchain_disclosure_commitment_required",
+      commitment,
+      chainId: auth.chainId,
+      ...(complianceAnchorAddress !== undefined
+        ? { anchorAddress: complianceAnchorAddress }
+        : {}),
+    };
     return {
       ok: false,
       response: {
@@ -823,6 +834,7 @@ async function checkOnChainCommitmentRequirement(
           message:
             "visibility policy requires an on-chain disclosure commitment before reading private data",
           commitment,
+          challenge,
         },
       },
     };

@@ -4,13 +4,10 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Browser-safe Zhixu Store client: /store/* HTTP reader, offline/light-RPC compliance verifiers, supplier onboarding, signed disclosure helpers, and Store EIP-712 typed-data builders.",
+  "description": "Browser-safe private Zhixu Store admin HTTP client and hosted onboarding redirect/popup helpers; open federated Store read/compliance clients live in @uvp-eth/store-client.",
   "exports": {
     ".": "./src/index.ts",
-    "./store-read": "./src/store-read/index.ts",
-    "./store-admin": "./src/store-admin/client.ts",
-    "./compliance": "./src/compliance/index.ts",
-    "./typed-data": "./src/typed-data/index.ts"
+    "./store-admin": "./src/store-admin/client.ts"
   },
   "files": [
     "src",
@@ -26,8 +23,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@uvp-eth/chain-read-contract": "link:../../uvp-eth/uvp-protocol/packages/chain-read-contract",
     "@uvp-eth/protocol-bindings": "link:../../uvp-eth/uvp-protocol/packages/protocol-bindings",
+    "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
     "@zhixu-store/contract": "workspace:*",
     "viem": "^2.21.58"
   },

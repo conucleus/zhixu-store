@@ -3,10 +3,13 @@
 // StoreAdminError classification for 401/403/400/409/wire-mismatch/invalid-config.
 
 import { describe, expect, it } from "vitest";
-import type { Hex } from "viem";
-import { StoreReadContractError, ZERO_BYTES32 } from "@zhixu-store/contract";
+import type { Address, Hex } from "viem";
+import { StoreReadContractError, ZERO_BYTES32 } from "@uvp-eth/store-spec";
 import { StoreAdminError, createStoreAdminClient } from "../../src/store-admin/client.js";
-import { TEST_CHAIN_ID, addr, b32 } from "../helpers/fixtures.js";
+
+const TEST_CHAIN_ID = 31337;
+const addr = (digit: string): Address => `0x${digit.repeat(40)}` as Address;
+const b32 = (hex: string): Hex => `0x${hex.padStart(64, "0")}` as Hex;
 
 const BASE_URL = "http://store.test:8789";
 const PLAN_ID = b32("a");

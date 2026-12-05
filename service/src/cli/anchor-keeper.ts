@@ -17,7 +17,7 @@ import {
   type Hex,
   type Logger,
 } from "@uvp-eth/service-runtime";
-import { ZERO_ADDRESS } from "@zhixu-store/contract";
+import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import {
   PostgresZhixuRegistryStore,
   REGISTRY_MAX_QUERY_LIMIT,

@@ -7,19 +7,19 @@
 
 import {
   COMPLIANCE_BUNDLE_SCHEMA_VERSION,
-  buildOnboardingUrl,
   complianceDocumentContentKey,
   type ComplianceBundle,
   type ComplianceBundleVerificationResult,
   type SupplierKybTrustState,
-} from "@zhixu-store/client/compliance";
-import type { ComplianceProofPackVerificationResult } from "@zhixu-store/client/store-read";
+} from "@uvp-eth/store-client/compliance";
+import type { ComplianceProofPackVerificationResult } from "@uvp-eth/store-client/store-read";
 import {
   ZERO_BYTES32,
   type StoreComplianceProofPack,
   type StoreDisclosureReceipt,
   type StoreSupplierProfile,
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
+import { buildOnboardingUrl } from "@zhixu-store/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { resolveDisclosurePurpose } from "../src/DisclosureConsentModal.js";

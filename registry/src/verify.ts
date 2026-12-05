@@ -13,7 +13,7 @@ import {
   normalizeDisclosureRequestTypedDataInput,
   type DisclosureRequestTypedDataInput,
   type DisclosureScope
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 import { requireSignature } from "./canonical.js";
 import { RegistrySignatureError } from "./errors.js";
 import type {

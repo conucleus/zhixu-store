@@ -22,7 +22,7 @@
     "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@zhixu-store/contract": "workspace:*",
+    "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
     "pg": "^8.20.0",
     "viem": "^2.21.58"
   },

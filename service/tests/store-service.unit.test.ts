@@ -1,9 +1,10 @@
 // Unit tests for @zhixu-store/service pure DB-free helpers: fail-closed env
-// config validation, admin token auth, narrow revocation batching, and
-// anchorer fail-fast validation.
+// config validation, admin token auth, narrow revocation batching, anchorer
+// fail-fast validation, and black-box @uvp-eth/store-conformance wiring.
 
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 import {
   ChainReadError,
@@ -11,8 +12,17 @@ import {
   type ChainReadClient,
 } from "@uvp-eth/uvp-client/chain-read";
 import { ConfigError, noopLogger, type Address, type Hex } from "@uvp-eth/service-runtime";
-import { ZERO_ADDRESS } from "@zhixu-store/contract";
-import type { PostgresZhixuRegistryStore } from "@zhixu-store/registry";
+import { runStoreConformanceSuite } from "@uvp-eth/store-conformance";
+import {
+  ZERO_ADDRESS,
+  ZERO_BYTES32,
+  buildSupplierProfileRecordTypedData,
+} from "@uvp-eth/store-spec";
+import type {
+  PostgresZhixuRegistryStore,
+  SupplierProfileRecord,
+  VisibilityPolicyRecord,
+} from "@zhixu-store/registry";
 import {
   DEFAULT_STORE_SERVICE_PORT,
   RegistryAttestationLimitExceededError,
@@ -478,5 +488,231 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
     );
     expect(storeTouched).toBe(false);
     expect(chainTouched).toBe(false);
+  });
+
+  it("passes all 7 black-box @uvp-eth/store-conformance checks over a live Store HTTP server", async () => {
+    const chainId = 31337;
+    const publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
+    const privateSupplier = privateKeyToAccount(`0x${"22".repeat(32)}`);
+    const viewerSupplier = privateKeyToAccount(`0x${"33".repeat(32)}`);
+
+    const planId = b32(0x101);
+    const planHash = b32(0x102);
+    const orderId = b32(0x103);
+    const viewerStageId = b32(0x201);
+    const targetStageId = b32(0x202);
+    const privateSid = b32(0x301);
+    const viewerSid = b32(0x302);
+
+    const profileTypedData = buildSupplierProfileRecordTypedData({
+      chainId,
+      sid: privateSid,
+      version: 1,
+      entityType: "organization",
+      displayName: "Private Fulfillment Unit",
+      regions: ["US"],
+      categories: ["logistics"],
+      capabilities: ["fulfill"],
+      ownerSid: ZERO_BYTES32,
+      visibility: "private",
+      registeredBy: privateSupplier.address,
+    });
+    const profileSignature = await privateSupplier.signTypedData(profileTypedData);
+
+    const privateProfile: SupplierProfileRecord = {
+      chainId,
+      sid: privateSid,
+      version: 1,
+      entityType: "organization",
+      displayName: "Private Fulfillment Unit",
+      regions: ["US"],
+      categories: ["logistics"],
+      capabilities: ["fulfill"],
+      ownerSid: ZERO_BYTES32,
+      visibility: "private",
+      registeredBy: privateSupplier.address.toLowerCase() as Address,
+      signature: profileSignature.toLowerCase() as Hex,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const policyRules = [
+      {
+        viewerStageId,
+        targetStageIds: [targetStageId],
+        requireOnChainCommitment: true,
+      },
+    ];
+    const visibilityPolicy: VisibilityPolicyRecord = {
+      chainId,
+      planId,
+      planHash,
+      version: 1,
+      rules: policyRules,
+      rulesJson: JSON.stringify(policyRules),
+      registeredBy: publisher.address.toLowerCase() as Address,
+      signature: `0x${"aa".repeat(65)}` as Hex,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const planProvenance = {
+      chainId,
+      contractAddress: REGISTRY_ADDR,
+      blockNumber: "10",
+      transactionHash: b32(0x401),
+      logIndex: 0,
+    };
+    const onChainPlan = {
+      chainId,
+      planId,
+      planHash,
+      stateMachineAddress: REGISTRY_ADDR,
+      hookCount: "1",
+      publisher: publisher.address.toLowerCase() as Address,
+      finalized: true,
+      selectorBindings: [],
+      signalCapabilities: [],
+      supplierBindings: [],
+      registeredAt: planProvenance,
+      updatedAt: planProvenance,
+      proof: {
+        ...planProvenance,
+        eventId: "10:0",
+        eventName: "PlanFinalized",
+        args: {},
+      },
+    };
+    const onChainSuppliers = [
+      {
+        chainId,
+        sid: privateSid,
+        account: privateSupplier.address.toLowerCase() as Address,
+        registeredAtBlock: "10",
+      },
+      {
+        chainId,
+        sid: viewerSid,
+        account: viewerSupplier.address.toLowerCase() as Address,
+        registeredAtBlock: "10",
+      },
+    ];
+    const onChainOrder = {
+      chainId,
+      planId,
+      planHash,
+      orderId,
+      stageSupplierAssignments: {
+        [viewerStageId]: { targetStageId: viewerStageId, supplierId: viewerSid },
+        [targetStageId]: { targetStageId, supplierId: privateSid },
+      },
+    };
+
+    const stubRegistry = {
+      async listLatestZhixuRecords() {
+        return [];
+      },
+      async listZhixuAttestations() {
+        return [];
+      },
+      async listStoreSupplierSids() {
+        return [privateSid];
+      },
+      async listLatestSupplierProfiles() {
+        return [privateProfile];
+      },
+      async getLatestSupplierProfile(key: { readonly sid: string }) {
+        return key.sid.toLowerCase() === privateSid.toLowerCase() ? privateProfile : undefined;
+      },
+      async listSupplierKybAttestations() {
+        return [];
+      },
+      async getLatestVisibilityPolicy() {
+        return visibilityPolicy;
+      },
+    } as unknown as PostgresZhixuRegistryStore;
+
+    const stubChainReadClient = {
+      async listPlans() {
+        return [onChainPlan];
+      },
+      async getPlan(requestedPlanId: string) {
+        return requestedPlanId.toLowerCase() === planId.toLowerCase() ? onChainPlan : undefined;
+      },
+      async listSuppliers(query?: { readonly sids?: readonly string[]; readonly account?: string }) {
+        if (query?.account !== undefined) {
+          const acct = query.account.toLowerCase();
+          return onChainSuppliers.filter((s) => s.account === acct);
+        }
+        if (query?.sids !== undefined) {
+          const wanted = new Set(query.sids.map((s) => s.toLowerCase()));
+          return onChainSuppliers.filter((s) => wanted.has(s.sid));
+        }
+        return onChainSuppliers;
+      },
+      async getSupplier(requestedSid: string) {
+        return onChainSuppliers.find((s) => s.sid === requestedSid.toLowerCase());
+      },
+      async getOrderByPlan(requestedPlanId: string, requestedOrderId: string) {
+        if (
+          requestedPlanId.toLowerCase() === planId.toLowerCase() &&
+          requestedOrderId.toLowerCase() === orderId.toLowerCase()
+        ) {
+          return { order: onChainOrder };
+        }
+        throw new Error(`unexpected order lookup: ${requestedPlanId}/${requestedOrderId}`);
+      },
+      async listComplianceRevocations() {
+        return { revocations: [] };
+      },
+      async listComplianceCommitments() {
+        return { commitments: [] };
+      },
+    } as unknown as ChainReadClient;
+
+    const server = await startStoreApiServer({
+      config: {
+        runtimeEnvironment: "local",
+        database: {
+          registryUrl: "postgres://postgres:test@127.0.0.1:5432/postgres",
+          migrationsAutoRun: false,
+        },
+        chainRead: { baseUrl: "http://127.0.0.1:8787" },
+        chain: {
+          chainId,
+          complianceAnchorAddress: ANCHOR_ADDR,
+          stageViewDelegateEnabled: false,
+        },
+        admin: { tokenHashes: [] },
+        api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
+      },
+      registry: stubRegistry,
+      chainReadClient: stubChainReadClient,
+      logger: noopLogger,
+    });
+
+    try {
+      const serverAddr = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${serverAddr.port}`;
+      const report = await runStoreConformanceSuite({
+        baseUrl,
+        chainId,
+        privateSupplierSid: privateSid,
+        disclosureProbe: {
+          viewerAccount: viewerSupplier.address,
+          signTypedData: (typedData) => viewerSupplier.signTypedData(typedData),
+          targetSid: privateSid,
+          planId,
+          orderId,
+        },
+      });
+
+      expect(report.summary.failed, JSON.stringify(report.checks, null, 2)).toBe(0);
+      expect(report.summary.skipped, JSON.stringify(report.checks, null, 2)).toBe(0);
+      expect(report.summary.passed).toBe(7);
+      expect(
+        report.checks.find((check) => check.id === "disclosure.challenge_or_receipt")?.detail,
+      ).toMatch(/HTTP 403 structured challenge/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

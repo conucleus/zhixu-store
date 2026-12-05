@@ -39,7 +39,7 @@ import {
   buildVisibilityPolicyRecordTypedData,
   buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData
-} from "@zhixu-store/contract";
+} from "@uvp-eth/store-spec";
 
 const testDatabaseUrl = process.env.ZHIXU_REGISTRY_POSTGRES_TEST_URL;
 if (!testDatabaseUrl) {
