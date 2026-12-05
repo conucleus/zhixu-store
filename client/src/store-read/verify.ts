@@ -21,11 +21,13 @@ import {
   ZERO_ADDRESS,
   ZERO_BYTES32,
   buildDisclosureRequestTypedData,
+  buildEntityDelegationTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
   buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData,
   computeDisclosureReceiptLeaf,
+  computeEntityDelegationUid,
   computeKybAttestationUid,
   computeZhixuAttestationUid,
   hashCanonicalJson,
@@ -36,6 +38,7 @@ import {
   type StoreComplianceProofPack,
   type StoreComplianceProofParticipant,
   type StoreDisclosureReceipt,
+  type StoreEntityDelegation,
   type StoreSupplierKybAttestation,
   type StoreSupplierProfile,
   type StoreZhixuAttestation,
@@ -2863,5 +2866,232 @@ export async function verifyComplianceProofPack(
     attestationVerdictsByUid: Object.fromEntries(verdictMap),
     disclosureReceiptAnchoredAtById: Object.fromEntries(receiptAnchoredAtMap),
     disclosureReceiptVerificationsById: Object.fromEntries(receiptVerificationsMap),
+  };
+}
+
+export interface VerifyEntityDelegationOptions extends VerifyComplianceOptions {
+  readonly expectedEntitySid?: Hex;
+  readonly expectedDelegateSid?: Hex;
+  readonly expectedDelegateAccount?: Address;
+  readonly expectedPlanId?: Hex;
+  readonly expectedOrderId?: Hex;
+  readonly expectedAudience?: Address;
+  readonly identityRegistryAddress?: Address;
+  readonly identityRegistryClient?: ChainFactsReader;
+  readonly entityKybAttestations?: readonly StoreSupplierKybAttestation[];
+  readonly requireTrustedEntityKyb?: boolean;
+}
+
+export interface EntityDelegationVerificationResult {
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+  readonly delegationUid?: Hex;
+  readonly onChainRevokedAt?: number;
+  readonly entityKybTrusted?: boolean;
+  readonly entityKybResults?: readonly SupplierKybAttestationVerificationResult[];
+}
+
+export async function verifyEntityDelegation(
+  delegation: StoreEntityDelegation,
+  options?: VerifyEntityDelegationOptions,
+): Promise<EntityDelegationVerificationResult> {
+  const errors: string[] = [];
+
+  if (hasPartialAnchorOptions(options)) {
+    pushUnique(errors, "anchor_config_incomplete");
+  }
+  const hasIdClient = options?.identityRegistryClient !== undefined;
+  const hasIdAddr = options?.identityRegistryAddress !== undefined;
+  if (hasIdClient !== hasIdAddr || (hasIdAddr && !isNonZeroAddress(options.identityRegistryAddress))) {
+    pushUnique(errors, "identity_registry_config_incomplete");
+  }
+
+  let typedData: ReturnType<typeof buildEntityDelegationTypedData>;
+  let delegationUid: Hex;
+  try {
+    typedData = buildEntityDelegationTypedData(delegation);
+    delegationUid = computeEntityDelegationUid(delegation);
+  } catch {
+    errors.push("delegation_invalid_fields");
+    return { valid: false, errors };
+  }
+
+  if (
+    delegation.delegationUid !== undefined &&
+    delegation.delegationUid.toLowerCase() !== delegationUid
+  ) {
+    errors.push("delegation_uid_mismatch");
+  }
+
+  await verifyLightRpcChainId(typedData.domain.chainId, options, errors);
+
+  if (
+    options?.expectedEntitySid !== undefined &&
+    typedData.message.entitySid !== options.expectedEntitySid.toLowerCase()
+  ) {
+    errors.push("delegation_entity_sid_mismatch");
+  }
+  if (
+    options?.expectedDelegateSid !== undefined &&
+    typedData.message.delegateSid !== options.expectedDelegateSid.toLowerCase()
+  ) {
+    errors.push("delegation_delegate_sid_mismatch");
+  }
+  if (
+    options?.expectedDelegateAccount !== undefined &&
+    typedData.message.delegateAccount !== options.expectedDelegateAccount.toLowerCase()
+  ) {
+    errors.push("delegation_delegate_account_mismatch");
+  }
+  if (
+    typedData.message.planId !== ZERO_BYTES32 &&
+    (options?.expectedPlanId === undefined ||
+      typedData.message.planId !== options.expectedPlanId.toLowerCase())
+  ) {
+    errors.push("delegation_plan_scope_mismatch");
+  }
+  if (
+    typedData.message.orderId !== ZERO_BYTES32 &&
+    (options?.expectedOrderId === undefined ||
+      typedData.message.orderId !== options.expectedOrderId.toLowerCase())
+  ) {
+    errors.push("delegation_order_scope_mismatch");
+  }
+  if (
+    typedData.message.audience !== ZERO_ADDRESS &&
+    (options?.expectedAudience === undefined ||
+      typedData.message.audience !== options.expectedAudience.toLowerCase())
+  ) {
+    errors.push("delegation_audience_mismatch");
+  }
+
+  const parsedAsOf =
+    options?.asOf !== undefined
+      ? parseTimestamp(options.asOf)
+      : { seconds: Math.floor(Date.now() / 1000), ms: Date.now() };
+  if (parsedAsOf === undefined) {
+    pushUnique(errors, "invalid_as_of");
+  } else {
+    if (parsedAsOf.seconds < delegation.issuedAt) {
+      errors.push("delegation_not_yet_valid");
+    }
+    if (parsedAsOf.seconds > delegation.expiresAt) {
+      errors.push("delegation_expired");
+    }
+  }
+
+  const sigVerdict = await verifyTypedDataSignature(
+    {
+      address: typedData.message.entityAccount,
+      domain: typedData.domain,
+      types: typedData.types,
+      primaryType: typedData.primaryType,
+      message: typedData.message,
+      signature: delegation.signature,
+    },
+    options,
+  );
+  if (sigVerdict === "eip1271_rpc_required") {
+    errors.push("delegation_eip1271_rpc_required");
+  } else if (sigVerdict !== "valid") {
+    errors.push("delegation_signature_invalid");
+  }
+
+  const idClient =
+    options?.identityRegistryClient ?? options?.chainVerification?.publicClient;
+  const idAddress =
+    options?.identityRegistryAddress ?? options?.chainVerification?.identityRegistryAddress;
+  if (idClient !== undefined && isNonZeroAddress(idAddress)) {
+    try {
+      const [onChainEntityAccount, onChainDelegateAccount] = await Promise.all([
+        idClient.readContract({
+          address: idAddress,
+          abi: IDENTITY_REGISTRY_ABI,
+          functionName: "accountOf",
+          args: [typedData.message.entitySid],
+        }),
+        idClient.readContract({
+          address: idAddress,
+          abi: IDENTITY_REGISTRY_ABI,
+          functionName: "accountOf",
+          args: [typedData.message.delegateSid],
+        }),
+      ]);
+      if (
+        typeof onChainEntityAccount !== "string" ||
+        !isNonZeroAddress(onChainEntityAccount) ||
+        onChainEntityAccount.toLowerCase() !== typedData.message.entityAccount
+      ) {
+        errors.push("delegation_entity_account_mismatch");
+      }
+      if (
+        typeof onChainDelegateAccount !== "string" ||
+        !isNonZeroAddress(onChainDelegateAccount) ||
+        onChainDelegateAccount.toLowerCase() !== typedData.message.delegateAccount
+      ) {
+        errors.push("delegation_delegate_account_mismatch");
+      }
+    } catch {
+      errors.push("delegation_identity_registry_rpc_failed");
+    }
+  }
+
+  let onChainRevokedAt: number | undefined;
+  const anchorConfig = resolveAnchorConfig(options);
+  if (anchorConfig !== undefined) {
+    try {
+      const revoked = await readOnChainRevokedAt(
+        anchorConfig,
+        typedData.message.entityAccount,
+        delegationUid,
+      );
+      if (revoked === undefined) {
+        errors.push("delegation_revocation_rpc_failed");
+      } else if (revoked > 0n) {
+        const revokedSec =
+          revoked <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(revoked) : Number.MAX_SAFE_INTEGER;
+        onChainRevokedAt = revokedSec;
+        if (parsedAsOf === undefined || revokedSec <= parsedAsOf.seconds) {
+          errors.push("delegation_revoked_on_chain");
+        }
+      }
+    } catch {
+      errors.push("delegation_revocation_rpc_failed");
+    }
+  }
+
+  let entityKybTrusted: boolean | undefined;
+  let entityKybResults: SupplierKybAttestationVerificationResult[] | undefined;
+  if (options?.entityKybAttestations !== undefined) {
+    entityKybResults = await Promise.all(
+      options.entityKybAttestations.map((attestation) =>
+        verifySupplierKybAttestation(
+          {
+            chainId: typedData.domain.chainId,
+            sid: typedData.message.entitySid,
+            attestation,
+          },
+          options,
+        ),
+      ),
+    );
+    entityKybTrusted = entityKybResults.some(
+      (result) =>
+        result.valid &&
+        result.signedStatus === "attested" &&
+        (options.trustedCaAddresses === undefined || result.trusted === true),
+    );
+    if (options.requireTrustedEntityKyb !== false && !entityKybTrusted) {
+      errors.push("delegation_entity_kyb_untrusted");
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    delegationUid,
+    ...(onChainRevokedAt !== undefined ? { onChainRevokedAt } : {}),
+    ...(entityKybTrusted !== undefined ? { entityKybTrusted } : {}),
+    ...(entityKybResults !== undefined ? { entityKybResults } : {}),
   };
 }

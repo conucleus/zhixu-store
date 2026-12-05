@@ -35,6 +35,7 @@ export {
   type StoreDisclosureReceipt,
   type StoreDisclosureReceiptsResponse,
   type StoreDisclosureRequestToken,
+  type StoreEntityDelegation,
   type StorePlanCatalogEntry,
   type StorePlanResponse,
   type StorePlansResponse,

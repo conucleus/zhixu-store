@@ -24,6 +24,7 @@ export const SUPPLIER_PROFILE_RECORD_PRIMARY_TYPE = "SupplierProfileRecord";
 export const SUPPLIER_KYB_ATTESTATION_RECORD_PRIMARY_TYPE = "SupplierKybAttestationRecord";
 export const VISIBILITY_POLICY_RECORD_PRIMARY_TYPE = "VisibilityPolicyRecord";
 export const DISCLOSURE_REQUEST_PRIMARY_TYPE = "DisclosureRequest";
+export const ENTITY_DELEGATION_PRIMARY_TYPE = "EntityDelegation";
 
 export const DISCLOSURE_SCOPES = ["profile", "disclosure_receipts"] as const;
 export type DisclosureScope = (typeof DISCLOSURE_SCOPES)[number];
@@ -158,6 +159,20 @@ export const DISCLOSURE_REQUEST_TYPED_DATA_FIELDS: readonly ZhixuRegistryTypedDa
   { name: "nonce", type: "bytes32" },
   { name: "issuedAt", type: "uint256" },
   { name: "expiresAt", type: "uint256" },
+];
+
+export const ENTITY_DELEGATION_TYPED_DATA_FIELDS: readonly ZhixuRegistryTypedDataField[] = [
+  { name: "chainId", type: "uint256" },
+  { name: "entitySid", type: "bytes32" },
+  { name: "entityAccount", type: "address" },
+  { name: "delegateSid", type: "bytes32" },
+  { name: "delegateAccount", type: "address" },
+  { name: "planId", type: "bytes32" },
+  { name: "orderId", type: "bytes32" },
+  { name: "audience", type: "address" },
+  { name: "issuedAt", type: "uint256" },
+  { name: "expiresAt", type: "uint256" },
+  { name: "nonce", type: "bytes32" },
 ];
 
 export interface ZhixuRegistryDomain {
@@ -473,6 +488,57 @@ export interface DisclosureRequestTypedData {
   readonly message: DisclosureRequestMessage;
 }
 
+export interface EntityDelegationTypedDataInput {
+  readonly chainId: number;
+  readonly entitySid: string;
+  readonly entityAccount: string;
+  readonly delegateSid: string;
+  readonly delegateAccount: string;
+  readonly planId?: string;
+  readonly orderId?: string;
+  readonly audience?: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly nonce: string;
+}
+
+export interface NormalizedEntityDelegationTypedDataInput {
+  readonly chainId: number;
+  readonly entitySid: Hex;
+  readonly entityAccount: Address;
+  readonly delegateSid: Hex;
+  readonly delegateAccount: Address;
+  readonly planId: Hex;
+  readonly orderId: Hex;
+  readonly audience: Address;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly nonce: Hex;
+}
+
+export interface EntityDelegationMessage extends Record<string, unknown> {
+  readonly chainId: bigint;
+  readonly entitySid: Hex;
+  readonly entityAccount: Address;
+  readonly delegateSid: Hex;
+  readonly delegateAccount: Address;
+  readonly planId: Hex;
+  readonly orderId: Hex;
+  readonly audience: Address;
+  readonly issuedAt: bigint;
+  readonly expiresAt: bigint;
+  readonly nonce: Hex;
+}
+
+export interface EntityDelegationTypedData {
+  readonly domain: ZhixuRegistryDomain;
+  readonly types: {
+    readonly EntityDelegation: readonly ZhixuRegistryTypedDataField[];
+  };
+  readonly primaryType: typeof ENTITY_DELEGATION_PRIMARY_TYPE;
+  readonly message: EntityDelegationMessage;
+}
+
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
 export const ZERO_BYTES32 = `0x${"0".repeat(64)}` as Hex;
 export const ZERO_ADDRESS = `0x${"0".repeat(40)}` as Address;
@@ -623,6 +689,30 @@ export function buildDisclosureRequestTypedData(
       nonce: fields.nonce,
       issuedAt: BigInt(fields.issuedAt),
       expiresAt: BigInt(fields.expiresAt),
+    },
+  };
+}
+
+export function buildEntityDelegationTypedData(
+  input: EntityDelegationTypedDataInput,
+): EntityDelegationTypedData {
+  const fields = normalizeEntityDelegationTypedDataInput(input);
+  return {
+    domain: buildZhixuRegistryDomain(fields.chainId),
+    types: { EntityDelegation: ENTITY_DELEGATION_TYPED_DATA_FIELDS },
+    primaryType: ENTITY_DELEGATION_PRIMARY_TYPE,
+    message: {
+      chainId: BigInt(fields.chainId),
+      entitySid: fields.entitySid,
+      entityAccount: fields.entityAccount,
+      delegateSid: fields.delegateSid,
+      delegateAccount: fields.delegateAccount,
+      planId: fields.planId,
+      orderId: fields.orderId,
+      audience: fields.audience,
+      issuedAt: BigInt(fields.issuedAt),
+      expiresAt: BigInt(fields.expiresAt),
+      nonce: fields.nonce,
     },
   };
 }
@@ -843,6 +933,87 @@ const KYB_ATTESTATION_UID_DOMAIN = keccak256(toHex("uvp.kyb.attestation.uid.v1")
 const ZHIXU_ATTESTATION_UID_DOMAIN = keccak256(toHex("uvp.zhixu.attestation.uid.v1"));
 const DISCLOSURE_COMMITMENT_DOMAIN = keccak256(toHex("uvp.disclosure.commitment.v1"));
 const DISCLOSURE_RECEIPT_LEAF_DOMAIN = keccak256(toHex("uvp.disclosure.receipt.leaf.v1"));
+const ENTITY_DELEGATION_UID_DOMAIN = keccak256(toHex("uvp.entity.delegation.uid.v1"));
+
+export function normalizeEntityDelegationTypedDataInput(
+  input: EntityDelegationTypedDataInput,
+): NormalizedEntityDelegationTypedDataInput {
+  const chainId = normalizeZhixuRegistryChainId(input.chainId);
+  const entitySid = requireNonZeroBytes32(input.entitySid, "entitySid");
+  const entityAccount = normalizeZhixuRegistryAddress(input.entityAccount, "entityAccount");
+  if (entityAccount === ZERO_ADDRESS) {
+    throw new TypeError("entityAccount must be non-zero");
+  }
+  const delegateSid = requireNonZeroBytes32(input.delegateSid, "delegateSid");
+  if (delegateSid === entitySid) {
+    throw new TypeError("delegateSid must differ from entitySid");
+  }
+  const delegateAccount = normalizeZhixuRegistryAddress(input.delegateAccount, "delegateAccount");
+  if (delegateAccount === ZERO_ADDRESS) {
+    throw new TypeError("delegateAccount must be non-zero");
+  }
+  const planId = optionalBytes32(input.planId, "planId");
+  const orderId = optionalBytes32(input.orderId, "orderId");
+  const audience =
+    input.audience === undefined
+      ? ZERO_ADDRESS
+      : normalizeZhixuRegistryAddress(input.audience, "audience");
+  const issuedAt = requirePositiveSafeInteger(input.issuedAt, "issuedAt");
+  const expiresAt = requirePositiveSafeInteger(input.expiresAt, "expiresAt");
+  if (expiresAt <= issuedAt) {
+    throw new TypeError("expiresAt must be greater than issuedAt");
+  }
+  const nonce = requireNonZeroBytes32(input.nonce, "nonce");
+  return {
+    chainId,
+    entitySid,
+    entityAccount,
+    delegateSid,
+    delegateAccount,
+    planId,
+    orderId,
+    audience,
+    issuedAt,
+    expiresAt,
+    nonce,
+  };
+}
+
+export function computeEntityDelegationUid(input: EntityDelegationTypedDataInput): Hex {
+  const fields = normalizeEntityDelegationTypedDataInput(input);
+  return keccak256(
+    encodeAbiParameters(
+      [
+        { type: "bytes32" },
+        { type: "uint256" },
+        { type: "bytes32" },
+        { type: "address" },
+        { type: "bytes32" },
+        { type: "address" },
+        { type: "bytes32" },
+        { type: "bytes32" },
+        { type: "address" },
+        { type: "uint256" },
+        { type: "uint256" },
+        { type: "bytes32" },
+      ],
+      [
+        ENTITY_DELEGATION_UID_DOMAIN,
+        BigInt(fields.chainId),
+        fields.entitySid,
+        fields.entityAccount,
+        fields.delegateSid,
+        fields.delegateAccount,
+        fields.planId,
+        fields.orderId,
+        fields.audience,
+        BigInt(fields.issuedAt),
+        BigInt(fields.expiresAt),
+        fields.nonce,
+      ],
+    ),
+  ).toLowerCase() as Hex;
+}
 
 export function computeZhixuAttestationUid(input: {
   readonly chainId: number;

@@ -153,6 +153,27 @@ export const StoreDisclosureRequestTokenSchema = Type.Object(
 export interface StoreDisclosureRequestToken
   extends DeepReadonly<Static<typeof StoreDisclosureRequestTokenSchema>> {}
 
+export const StoreEntityDelegationSchema = Type.Object(
+  {
+    chainId: PositiveSafeIntSchema,
+    entitySid: NonZeroBytes32Schema,
+    entityAccount: NonZeroAddressSchema,
+    delegateSid: NonZeroBytes32Schema,
+    delegateAccount: NonZeroAddressSchema,
+    planId: Type.Optional(Bytes32Schema),
+    orderId: Type.Optional(Bytes32Schema),
+    audience: Type.Optional(AddressSchema),
+    issuedAt: PositiveSafeIntSchema,
+    expiresAt: PositiveSafeIntSchema,
+    nonce: NonZeroBytes32Schema,
+    delegationUid: Type.Optional(NonZeroBytes32Schema),
+    signature: HexSignatureSchema,
+  },
+  { additionalProperties: false },
+);
+export interface StoreEntityDelegation
+  extends DeepReadonly<Static<typeof StoreEntityDelegationSchema>> {}
+
 function encodeBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {

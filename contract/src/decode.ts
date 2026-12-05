@@ -14,7 +14,11 @@ import {
   decodeReadMetaWire,
 } from "@uvp-eth/chain-read-contract";
 import { StoreReadContractError } from "./errors.js";
-import { ZERO_BYTES32, normalizeVisibilityPolicyRules } from "./registry.js";
+import {
+  ZERO_BYTES32,
+  computeEntityDelegationUid,
+  normalizeVisibilityPolicyRules,
+} from "./registry.js";
 import * as wire from "./store-wire.js";
 
 export function decodeStoreDisclosureRequestTokenWire(
@@ -26,6 +30,29 @@ export function decodeStoreDisclosureRequestTokenWire(
     throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");
   }
   return token;
+}
+
+export function decodeStoreEntityDelegationWire(
+  value: unknown,
+  path = "entityDelegation",
+): wire.StoreEntityDelegation {
+  const delegation = assertSchema(wire.StoreEntityDelegationSchema, value, path);
+  if (delegation.delegateSid.toLowerCase() === delegation.entitySid.toLowerCase()) {
+    throw new StoreReadContractError(`${path}.delegateSid`, "must differ from entitySid");
+  }
+  if (delegation.expiresAt <= delegation.issuedAt) {
+    throw new StoreReadContractError(`${path}.expiresAt`, "must be greater than issuedAt");
+  }
+  if (delegation.delegationUid !== undefined) {
+    const expectedUid = computeEntityDelegationUid(delegation);
+    if (delegation.delegationUid.toLowerCase() !== expectedUid) {
+      throw new StoreReadContractError(
+        `${path}.delegationUid`,
+        "must match canonical EntityDelegation UID",
+      );
+    }
+  }
+  return delegation;
 }
 
 export function decodeStoreDisclosureReceiptsResponse(

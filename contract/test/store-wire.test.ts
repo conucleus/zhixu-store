@@ -11,6 +11,7 @@ import {
   StoreReadContractError,
   ZERO_ADDRESS,
   ZERO_BYTES32,
+  computeEntityDelegationUid,
   decodeStoreAdminSupplierKybAttestationRecordResponse,
   decodeStoreAdminSupplierProfileRecordResponse,
   decodeStoreAdminVisibilityPolicyRecordResponse,
@@ -19,6 +20,7 @@ import {
   decodeStoreComplianceProofPack,
   decodeStoreDisclosureReceiptsResponse,
   decodeStoreDisclosureRequestTokenWire,
+  decodeStoreEntityDelegationWire,
   decodeStorePlanResponse,
   decodeStorePlansResponse,
   decodeStoreSupplierResponse,
@@ -544,6 +546,31 @@ describe("store read wire contract", () => {
       (error: unknown) =>
         error instanceof StoreReadContractError &&
         error.path === "response.receipts[0].anchorTxHash",
+    );
+
+    const delegationBase = {
+      chainId: CHAIN_ID,
+      entitySid: bytes32("e"),
+      entityAccount: address("e"),
+      delegateSid: bytes32("d"),
+      delegateAccount: address("d"),
+      issuedAt: 1_700_000_000,
+      expiresAt: 1_700_003_600,
+      nonce: bytes32("9"),
+      signature: "0x1234" as Hex,
+    };
+    const delegationUid = computeEntityDelegationUid(delegationBase);
+    const decodedDelegation = decodeStoreEntityDelegationWire({ ...delegationBase, delegationUid });
+    assert.equal(decodedDelegation.delegationUid, delegationUid);
+    assert.throws(
+      () => decodeStoreEntityDelegationWire({ ...delegationBase, delegateSid: delegationBase.entitySid }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "entityDelegation.delegateSid",
+    );
+    assert.throws(
+      () => decodeStoreEntityDelegationWire({ ...delegationBase, delegationUid: bytes32("f") }),
+      (error: unknown) =>
+        error instanceof StoreReadContractError && error.path === "entityDelegation.delegationUid",
     );
   });
 

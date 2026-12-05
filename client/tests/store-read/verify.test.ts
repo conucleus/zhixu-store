@@ -13,6 +13,7 @@ import {
   COMPLIANCE_PROOF_PACK_SCHEMA_VERSION,
   verifyComplianceProofPack,
   verifyDisclosureReceiptInclusion,
+  verifyEntityDelegation,
   verifySupplierKybAttestation,
   verifySupplierProfile,
   verifyZhixuAttestation,
@@ -25,6 +26,7 @@ import {
   type StoreZhixuAttestation,
   type VerifyComplianceOptions,
 } from "../../src/store-read/index.js";
+import { signEntityDelegation } from "../../src/compliance/index.js";
 import { ZERO_ADDRESS, ZERO_BYTES32, hashCanonicalJson } from "../../src/typed-data/index.js";
 import {
   ATTESTED_AT_SEC,
@@ -1347,5 +1349,71 @@ describe("compliance proof pack: Light-RPC Multicall3 & security attack regressi
         expect(res.errors).toContain(expected);
       }
     }
+
+    const delegateSid = b32("d1");
+    const delegateAcct = privateKeyToAccount(generatePrivateKey());
+    const buyerAcct = privateKeyToAccount(generatePrivateKey());
+    const { delegation, delegationUid } = await signEntityDelegation({
+      signTypedData: (td) => fixture.supplierAcct.signTypedData(td),
+      chainId: TEST_CHAIN_ID,
+      entitySid: fixture.sid,
+      entityAccount: fixture.supplierAcct.address,
+      delegateSid,
+      delegateAccount: delegateAcct.address,
+      planId: fixture.planId,
+      audience: buyerAcct.address,
+      nowSec: ORDER_TIMESTAMP_SEC,
+      ttlSeconds: 3600,
+    });
+    const entityKyb = fixture.pack.participants[0]!.kybAttestations;
+    const idClient: ChainFactsReader = {
+      getChainId: async () => TEST_CHAIN_ID,
+      readContract: async ({ args }) =>
+        args?.[0] === fixture.sid.toLowerCase()
+          ? fixture.supplierAcct.address
+          : delegateAcct.address,
+    };
+    const anchorClient = (revokedAt: bigint): ComplianceAnchorReader => ({
+      getChainId: async () => TEST_CHAIN_ID,
+      readContract: async ({ functionName, args }) =>
+        functionName === "attestationRevokedAt" &&
+        args[1] === delegationUid
+          ? revokedAt
+          : 0n,
+    });
+
+    const okDelegation = await verifyEntityDelegation(delegation, {
+      asOf: ORDER_TIMESTAMP_SEC + 60,
+      expectedChainId: TEST_CHAIN_ID,
+      expectedPlanId: fixture.planId,
+      expectedAudience: buyerAcct.address,
+      identityRegistryAddress: TEST_IDENTITY_REGISTRY,
+      identityRegistryClient: idClient,
+      anchorAddress: TEST_ANCHOR_ADDRESS,
+      publicClient: anchorClient(0n),
+      trustedCaAddresses: [fixture.registrarAcct.address],
+      entityKybAttestations: entityKyb,
+    });
+    expect(okDelegation.valid).toBe(true);
+    expect(okDelegation.entityKybTrusted).toBe(true);
+    expect(okDelegation.delegationUid).toBe(delegationUid);
+
+    const revokedDelegation = await verifyEntityDelegation(delegation, {
+      asOf: ORDER_TIMESTAMP_SEC + 60,
+      expectedPlanId: fixture.planId,
+      expectedAudience: ANCHORER_B,
+      anchorAddress: TEST_ANCHOR_ADDRESS,
+      publicClient: anchorClient(BigInt(ORDER_TIMESTAMP_SEC + 10)),
+      trustedCaAddresses: [ANCHORER_B],
+      entityKybAttestations: entityKyb,
+    });
+    expect(revokedDelegation.valid).toBe(false);
+    expect(revokedDelegation.errors).toEqual(
+      expect.arrayContaining([
+        "delegation_audience_mismatch",
+        "delegation_revoked_on_chain",
+        "delegation_entity_kyb_untrusted",
+      ]),
+    );
   });
 });

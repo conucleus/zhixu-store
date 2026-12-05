@@ -6,6 +6,7 @@ import {
   MAX_EIP1271_SIGNATURE_BYTES,
   buildDisclosureMerkleTree,
   buildDisclosureRequestTypedData,
+  buildEntityDelegationTypedData,
   buildSupplierKybAttestationRecordTypedData,
   buildSupplierProfileRecordTypedData,
   buildVisibilityPolicyRecordTypedData,
@@ -13,6 +14,7 @@ import {
   buildZhixuRecordTypedData,
   computeDisclosureCommitment,
   computeDisclosureReceiptLeaf,
+  computeEntityDelegationUid,
   computeKybAttestationUid,
   computeZhixuAttestationUid,
   isValidHexSignature,
@@ -509,6 +511,32 @@ describe("registry EIP-712", () => {
           expiresAt: 1_760_000_300,
         }),
       { name: "TypeError", message: "expiresAt must be greater than issuedAt" },
+    );
+
+    const delegationInput = {
+      chainId: 31337,
+      entitySid: bytes32("e1"),
+      entityAccount: account.address,
+      delegateSid: bytes32("d1"),
+      delegateAccount: "0x00000000000000000000000000000000000000d1" as Address,
+      planId,
+      issuedAt: 1_760_000_000,
+      expiresAt: 1_760_003_600,
+      nonce,
+    };
+    const delegationTyped = buildEntityDelegationTypedData(delegationInput);
+    assert.equal(delegationTyped.primaryType, "EntityDelegation");
+    assert.equal(delegationTyped.message.orderId, zeroBytes32);
+    const delegationSig = await account.signTypedData(delegationTyped);
+    assert.equal(
+      (await recoverTypedDataAddress({ ...delegationTyped, signature: delegationSig })).toLowerCase(),
+      accountAddress,
+    );
+    const delegationUid = computeEntityDelegationUid(delegationInput);
+    assert.equal(delegationUid, computeEntityDelegationUid({ ...delegationInput, orderId: zeroBytes32 }));
+    assert.throws(
+      () => buildEntityDelegationTypedData({ ...delegationInput, delegateSid: delegationInput.entitySid }),
+      { name: "TypeError", message: "delegateSid must differ from entitySid" },
     );
   });
 

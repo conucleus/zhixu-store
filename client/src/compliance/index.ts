@@ -11,6 +11,7 @@ export type {
 } from "./federated-stores.js";
 export * from "./onboarding.js";
 export * from "./disclosure.js";
+export * from "./delegation.js";
 export * from "./bundle.js";
 export { DISCLOSURE_SCOPES, type DisclosureScope } from "@zhixu-store/contract";
 export { COMPLIANCE_ANCHOR_ABI } from "@uvp-eth/protocol-bindings";
