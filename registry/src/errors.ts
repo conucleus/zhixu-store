@@ -14,6 +14,15 @@ export class RegistrySignatureError extends Error {
   }
 }
 
+export class Eip1271RpcError extends Error {
+  override readonly name = "Eip1271RpcError";
+  readonly code = "eip1271_rpc_unavailable";
+
+  constructor(message: string, options?: { readonly cause?: unknown }) {
+    super(message, options);
+  }
+}
+
 export class RegistryEntryConflictError extends Error {
   override readonly name = "RegistryEntryConflictError";
   readonly code = "registry_entry_conflict";

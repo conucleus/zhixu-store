@@ -19,6 +19,8 @@ import {
   normalizeListUnanchoredDisclosureReceiptsQuery,
   normalizeListZhixuAttestationsQuery,
   normalizeMarkDisclosureReceiptsAnchoredInput,
+  normalizeMarkDisclosureReceiptsPendingAnchorInput,
+  normalizeRecordPendingAnchorTxHashInput,
   normalizeRegisterVisibilityPolicyOptions,
   normalizeSupplierKybAttestationRecordFields,
   normalizeSupplierProfileLookupKey,
@@ -47,11 +49,15 @@ import type {
   ListUnanchoredDisclosureReceiptsQuery,
   ListZhixuAttestationsQuery,
   MarkDisclosureReceiptsAnchoredInput,
+  MarkDisclosureReceiptsPendingAnchorInput,
+  PendingDisclosureAnchorBatch,
+  RecordPendingAnchorTxHashInput,
   SignedSupplierKybAttestationRecordInput,
   SignedSupplierProfileRecordInput,
   SignedVisibilityPolicyRecordInput,
   SignedZhixuAttestationRecordInput,
   SignedZhixuRecordInput,
+  StoreSupplierSidsPage,
   SupplierKybAttestationRecord,
   SupplierProfileLookupKey,
   SupplierProfileRecord,
@@ -750,19 +756,61 @@ export class PostgresZhixuRegistryStore {
     query: ListStoreSupplierSidsQuery
   ): Promise<readonly Hex[]> {
     const normalized = normalizeListStoreSupplierSidsQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    let afterClause = "";
+    if (normalized.afterSid !== undefined) {
+      params.push(normalized.afterSid);
+      afterClause = ` AND sid > $${params.length}`;
+    }
+    params.push(normalized.limit);
+    const limitParam = params.length;
     const result = await this.#query<{ readonly sid: string }>(
       "listStoreSupplierSids",
       `SELECT sid
        FROM (
-         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1
+         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1${afterClause}
          UNION
-         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1
+         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1${afterClause}
        ) AS sids
        ORDER BY sid ASC
-       LIMIT $2`,
-      [normalized.chainId, normalized.limit]
+       LIMIT $${limitParam}`,
+      params
     );
     return result.rows.map((row) => row.sid as Hex);
+  }
+
+  async listStoreSupplierSidsPage(
+    query: ListStoreSupplierSidsQuery
+  ): Promise<StoreSupplierSidsPage> {
+    const normalized = normalizeListStoreSupplierSidsQuery(query);
+    const params: unknown[] = [normalized.chainId];
+    let afterClause = "";
+    if (normalized.afterSid !== undefined) {
+      params.push(normalized.afterSid);
+      afterClause = ` AND sid > $${params.length}`;
+    }
+    params.push(normalized.limit + 1);
+    const limitParam = params.length;
+    const result = await this.#query<{ readonly sid: string }>(
+      "listStoreSupplierSidsPage",
+      `SELECT sid
+       FROM (
+         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1${afterClause}
+         UNION
+         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1${afterClause}
+       ) AS sids
+       ORDER BY sid ASC
+       LIMIT $${limitParam}`,
+      params
+    );
+    const hasMore = result.rows.length > normalized.limit;
+    const sids = result.rows.slice(0, normalized.limit).map((row) => row.sid as Hex);
+    const nextCursor = hasMore ? sids[sids.length - 1] : undefined;
+    return {
+      sids,
+      hasMore,
+      ...(nextCursor !== undefined ? { nextCursor } : {}),
+    };
   }
 
   async registerSupplierKybAttestation(
@@ -1046,6 +1094,78 @@ export class PostgresZhixuRegistryStore {
     return result.rows.map(disclosureReceiptFromRow);
   }
 
+  async listPendingAnchorBatch(
+    query: { readonly chainId: number }
+  ): Promise<PendingDisclosureAnchorBatch | undefined> {
+    const normalized = normalizeListUnanchoredDisclosureReceiptsQuery({ chainId: query.chainId });
+    const rootResult = await this.#query<{ readonly pending_anchor_root: string }>(
+      "listPendingAnchorBatch",
+      `SELECT pending_anchor_root
+       FROM zhixu_registry_disclosure_receipts
+       WHERE chain_id = $1 AND anchor_root IS NULL AND pending_anchor_root IS NOT NULL
+       ORDER BY created_at ASC, receipt_id ASC
+       LIMIT 1`,
+      [normalized.chainId]
+    );
+    const pendingRoot = rootResult.rows[0]?.pending_anchor_root as Hex | undefined;
+    if (!pendingRoot) {
+      return undefined;
+    }
+    const rowsResult = await this.#query<
+      DisclosureReceiptRow & { readonly pending_anchor_tx_hash: string | null }
+    >(
+      "listPendingAnchorBatch",
+      `SELECT ${DISCLOSURE_RECEIPT_COLUMNS}, pending_anchor_tx_hash
+       FROM zhixu_registry_disclosure_receipts
+       WHERE chain_id = $1 AND anchor_root IS NULL AND pending_anchor_root = $2
+       ORDER BY created_at ASC, receipt_id ASC`,
+      [normalized.chainId, pendingRoot]
+    );
+    if (rowsResult.rows.length === 0) {
+      return undefined;
+    }
+    const pendingTxHash = rowsResult.rows.find((row) => row.pending_anchor_tx_hash !== null)
+      ?.pending_anchor_tx_hash as Hex | undefined;
+    return {
+      anchorRoot: pendingRoot,
+      ...(pendingTxHash !== undefined ? { pendingTxHash } : {}),
+      receipts: rowsResult.rows.map(disclosureReceiptFromRow),
+    };
+  }
+
+  async markReceiptsPendingAnchor(
+    input: MarkDisclosureReceiptsPendingAnchorInput
+  ): Promise<number> {
+    const normalized = normalizeMarkDisclosureReceiptsPendingAnchorInput(input);
+    const result = await this.#query(
+      "markReceiptsPendingAnchor",
+      `UPDATE zhixu_registry_disclosure_receipts
+       SET pending_anchor_root = $1
+       WHERE chain_id = $2
+         AND receipt_id = ANY($3::text[])
+         AND anchor_root IS NULL
+         AND pending_anchor_root IS NULL`,
+      [normalized.anchorRoot, normalized.chainId, normalized.receiptIds]
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async recordPendingAnchorTxHash(
+    input: RecordPendingAnchorTxHashInput
+  ): Promise<number> {
+    const normalized = normalizeRecordPendingAnchorTxHashInput(input);
+    const result = await this.#query(
+      "recordPendingAnchorTxHash",
+      `UPDATE zhixu_registry_disclosure_receipts
+       SET pending_anchor_tx_hash = $1
+       WHERE chain_id = $2
+         AND pending_anchor_root = $3
+         AND anchor_root IS NULL`,
+      [normalized.txHash, normalized.chainId, normalized.anchorRoot]
+    );
+    return result.rowCount ?? 0;
+  }
+
   async markReceiptsAnchored(input: MarkDisclosureReceiptsAnchoredInput): Promise<number> {
     const normalized = normalizeMarkDisclosureReceiptsAnchoredInput(input);
     const receiptIds = normalized.entries.map((entry) => entry.receiptId);
@@ -1053,7 +1173,12 @@ export class PostgresZhixuRegistryStore {
     const result = await this.#query(
       "markReceiptsAnchored",
       `UPDATE zhixu_registry_disclosure_receipts AS r
-       SET anchor_root = $1, anchorer = $2, anchor_tx_hash = $3, merkle_proof_json = v.merkle_proof_json
+       SET anchor_root = $1,
+           anchorer = $2,
+           anchor_tx_hash = $3,
+           merkle_proof_json = v.merkle_proof_json,
+           pending_anchor_root = NULL,
+           pending_anchor_tx_hash = NULL
        FROM unnest($4::text[], $5::text[]) AS v(receipt_id, merkle_proof_json)
        WHERE r.chain_id = $6 AND r.receipt_id = v.receipt_id AND r.anchor_root IS NULL`,
       [

@@ -23,6 +23,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@uvp-eth/chain-read-contract": "link:../../uvp-eth/uvp-protocol/packages/chain-read-contract",
     "@uvp-eth/protocol-bindings": "link:../../uvp-eth/uvp-protocol/packages/protocol-bindings",
     "@uvp-eth/store-spec": "link:../../uvp-eth/uvp-store/spec",
     "@zhixu-store/contract": "workspace:*",

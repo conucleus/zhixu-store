@@ -3,9 +3,9 @@
 // @uvp-eth/uvp-client/core and federated KYB trust reads live in
 // @uvp-eth/store-client/compliance.
 
+import { validateHttpBaseUrl } from "@uvp-eth/chain-read-contract/http";
 import { normalizeAddress } from "@uvp-eth/protocol-bindings";
 import type { Address } from "viem";
-import { validateHttpBaseUrl } from "./shared/http.js";
 
 export type OnboardingStoreTab = "identity" | "track-record" | "disclosures" | "verify";
 
@@ -89,8 +89,12 @@ export function openOnboardingFlow(params: OpenOnboardingFlowParams): () => void
     return () => {};
   }
 
+  let popup: Window | null = null;
   const onMessage = (event: MessageEvent): void => {
     if (event.origin !== expectedOrigin) {
+      return;
+    }
+    if (popup !== null && event.source !== popup) {
       return;
     }
     const data = event.data;
@@ -104,7 +108,12 @@ export function openOnboardingFlow(params: OpenOnboardingFlowParams): () => void
   };
 
   globalThis.window.addEventListener("message", onMessage);
-  globalThis.window.open(url, "uvp-onboarding", "popup=yes,width=560,height=760");
+  popup = globalThis.window.open(url, "uvp-onboarding", "popup=yes,width=560,height=760");
+  if (popup === null) {
+    globalThis.window.removeEventListener("message", onMessage);
+    globalThis.window.location.assign(url);
+    return () => {};
+  }
 
   return () => {
     globalThis.window.removeEventListener("message", onMessage);

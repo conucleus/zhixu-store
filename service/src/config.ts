@@ -3,9 +3,14 @@
 // admin write token SHA-256 hashes, and optional read-only RPC/delegate/CORS
 // server settings fail-closed.
 
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
-import { ConfigError, normalizeAddress, type Address } from "@uvp-eth/service-runtime";
+import {
+  ConfigError,
+  isLoopbackBindHost,
+  normalizeAddress,
+  parseAllowedOrigins,
+  parseTrustedProxyIps,
+  type Address,
+} from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import { isSha256HexDigest } from "./admin-auth.js";
 
@@ -36,6 +41,7 @@ export interface StoreServiceConfig {
     readonly host: string;
     readonly port: number;
     readonly corsAllowedOrigins: readonly string[];
+    readonly trustedProxyIps?: readonly string[];
   };
 }
 
@@ -46,7 +52,7 @@ export function loadStoreServiceConfigFromEnv(
 ): StoreServiceConfig {
   const host = optionalEnv(env, "ZHIXU_STORE_HOST") ?? "127.0.0.1";
   const explicitRuntimeEnv = optionalEnv(env, "ZHIXU_STORE_RUNTIME_ENV");
-  if (explicitRuntimeEnv === undefined && !isLoopbackHost(host)) {
+  if (explicitRuntimeEnv === undefined && !isLoopbackBindHost(host)) {
     throw new ConfigError(
       "ZHIXU_STORE_RUNTIME_ENV must be explicitly set when ZHIXU_STORE_HOST is not a loopback host",
     );
@@ -84,7 +90,18 @@ export function loadStoreServiceConfigFromEnv(
   }
   const adminTokenHashes = parseAdminTokenHashes(env, "ZHIXU_STORE_ADMIN_TOKEN_HASHES");
   const port = parsePort(env, "ZHIXU_STORE_PORT", DEFAULT_STORE_SERVICE_PORT);
-  const corsAllowedOrigins = parseStringList(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS");
+  const corsAllowedOrigins = [
+    ...parseAllowedOrigins(
+      optionalEnv(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS"),
+      "ZHIXU_STORE_CORS_ALLOWED_ORIGINS",
+    ),
+  ];
+  const trustedProxyIps = [
+    ...parseTrustedProxyIps(
+      optionalEnv(env, "ZHIXU_STORE_TRUSTED_PROXY_IPS"),
+      "ZHIXU_STORE_TRUSTED_PROXY_IPS",
+    ),
+  ];
   const migrationsAutoRun = parseBoolean(
     env,
     "ZHIXU_STORE_MIGRATIONS_AUTO_RUN",
@@ -114,6 +131,7 @@ export function loadStoreServiceConfigFromEnv(
       host,
       port,
       corsAllowedOrigins,
+      ...(trustedProxyIps.length > 0 ? { trustedProxyIps } : {}),
     },
   };
 }
@@ -204,23 +222,13 @@ function validateHttpEndpointUrl(
   if (
     runtimeEnvironment !== "local" &&
     parsed.protocol !== "https:" &&
-    !isLoopbackHost(parsed.hostname.toLowerCase())
+    !isLoopbackBindHost(parsed.hostname.toLowerCase())
   ) {
     throw new ConfigError(
       `${envName} must use https in ${runtimeEnvironment} (http is only allowed for loopback hosts)`,
     );
   }
   return strictEndpoint ? raw.replace(/\/+$/u, "") : raw;
-}
-
-export function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase();
-  return (
-    normalized === "localhost" ||
-    normalized === "127.0.0.1" ||
-    normalized === "::1" ||
-    normalized === "[::1]"
-  );
 }
 
 export function parsePositiveSafeInteger(raw: string | undefined, label: string): number {
@@ -238,14 +246,6 @@ export function parsePositiveSafeInteger(raw: string | undefined, label: string)
 export function parseOptionalPositiveInteger(env: ServiceEnv, name: string): number | undefined {
   const raw = optionalEnv(env, name);
   return raw === undefined ? undefined : parsePositiveSafeInteger(raw, name);
-}
-
-export function isDirectRun(metaUrl: string, argv: readonly string[] = process.argv): boolean {
-  const entrypoint = argv[1];
-  if (typeof entrypoint !== "string" || entrypoint.length === 0) {
-    return false;
-  }
-  return metaUrl === pathToFileURL(resolve(entrypoint)).href;
 }
 
 function parsePort(env: ServiceEnv, name: string, fallback: number): number {
@@ -280,17 +280,6 @@ function parseBoolean(env: ServiceEnv, name: string, fallback: boolean): boolean
     default:
       throw new ConfigError(`${name} must be true or false`);
   }
-}
-
-function parseStringList(env: ServiceEnv, name: string): readonly string[] {
-  const raw = optionalEnv(env, name);
-  if (!raw) {
-    return [];
-  }
-  return raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
 }
 
 function parseAdminTokenHashes(env: ServiceEnv, name: string): readonly string[] {

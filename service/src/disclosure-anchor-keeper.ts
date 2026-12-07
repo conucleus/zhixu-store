@@ -14,27 +14,50 @@ import {
   type Address,
   type Hex,
 } from "@uvp-eth/service-runtime";
-import type { PostgresZhixuRegistryStore } from "@zhixu-store/registry";
+import type {
+  DisclosureReceiptRecord,
+  PostgresZhixuRegistryStore,
+} from "@zhixu-store/registry";
 
 export type DisclosureAnchorStore = Pick<
   PostgresZhixuRegistryStore,
   "listUnanchoredDisclosureReceipts" | "markReceiptsAnchored"
->;
+> &
+  Partial<
+    Pick<
+      PostgresZhixuRegistryStore,
+      "listPendingAnchorBatch" | "markReceiptsPendingAnchor" | "recordPendingAnchorTxHash"
+    >
+  >;
 
 export interface AnchoredRootOnChainInfo {
   readonly anchoredAt: number;
   readonly transactionHash?: Hex;
 }
 
+export interface AnchorRootOnChainOptions {
+  readonly signal?: AbortSignal;
+  readonly onTransactionSubmitted?: (txHash: Hex) => Promise<void> | void;
+}
+
 export interface RunDisclosureAnchorBatchParams {
   readonly chainId: number;
   readonly anchorer: Address;
   readonly store: DisclosureAnchorStore;
-  readonly anchorRootOnChain: (merkleRoot: Hex, batchMetaHash: Hex) => Promise<Hex>;
+  readonly anchorRootOnChain: (
+    merkleRoot: Hex,
+    batchMetaHash: Hex,
+    options?: AnchorRootOnChainOptions,
+  ) => Promise<Hex>;
   readonly findAnchoredRootOnChain?: (
     merkleRoot: Hex,
   ) => Promise<AnchoredRootOnChainInfo | undefined>;
+  readonly waitForPendingTransaction?: (
+    txHash: Hex,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<"confirmed" | "reverted" | "not_found">;
   readonly batchSize?: number;
+  readonly signal?: AbortSignal;
 }
 
 export interface RunDisclosureAnchorBatchResult {
@@ -52,13 +75,26 @@ export async function runDisclosureAnchorBatch(
   if (anchorer === ZERO_ADDRESS) {
     throw new ConfigError("anchorer must not be the zero address");
   }
+  throwIfAborted(params.signal);
 
-  const unanchored = await params.store.listUnanchoredDisclosureReceipts({
-    chainId: params.chainId,
-    ...(params.batchSize !== undefined ? { limit: params.batchSize } : {}),
-  });
-  if (unanchored.length === 0) {
-    return { anchoredCount: 0 };
+  let unanchored: readonly DisclosureReceiptRecord[];
+  let pendingTxHash: Hex | undefined;
+  let recoveredPending = false;
+  const pendingBatch = params.store.listPendingAnchorBatch
+    ? await params.store.listPendingAnchorBatch({ chainId: params.chainId })
+    : undefined;
+  if (pendingBatch && pendingBatch.receipts.length > 0) {
+    unanchored = pendingBatch.receipts;
+    pendingTxHash = pendingBatch.pendingTxHash;
+    recoveredPending = true;
+  } else {
+    unanchored = await params.store.listUnanchoredDisclosureReceipts({
+      chainId: params.chainId,
+      ...(params.batchSize !== undefined ? { limit: params.batchSize } : {}),
+    });
+    if (unanchored.length === 0) {
+      return { anchoredCount: 0 };
+    }
   }
 
   const leaves = unanchored.map((receipt) => receipt.receiptId);
@@ -70,20 +106,69 @@ export async function runDisclosureAnchorBatch(
     lastReceiptId: leaves[leaves.length - 1],
   });
 
+  throwIfAborted(params.signal);
+  if (!recoveredPending && params.store.markReceiptsPendingAnchor) {
+    await params.store.markReceiptsPendingAnchor({
+      chainId: params.chainId,
+      anchorRoot: tree.root,
+      receiptIds: leaves,
+    });
+  }
+
+  throwIfAborted(params.signal);
   let anchored = false;
   let anchorTxHash: Hex | undefined;
   if (params.findAnchoredRootOnChain) {
     const existing = await params.findAnchoredRootOnChain(tree.root);
     if (existing && existing.anchoredAt > 0) {
       anchored = true;
-      anchorTxHash = existing.transactionHash;
+      anchorTxHash = existing.transactionHash ?? pendingTxHash;
+    }
+  }
+  if (!anchored && pendingTxHash !== undefined && params.waitForPendingTransaction) {
+    throwIfAborted(params.signal);
+    const pendingStatus = await params.waitForPendingTransaction(
+      pendingTxHash,
+      params.signal !== undefined ? { signal: params.signal } : undefined,
+    );
+    if (pendingStatus === "confirmed") {
+      anchored = true;
+      anchorTxHash = pendingTxHash;
+    } else {
+      pendingTxHash = undefined;
+      if (params.findAnchoredRootOnChain) {
+        const existing = await params.findAnchoredRootOnChain(tree.root);
+        if (existing && existing.anchoredAt > 0) {
+          anchored = true;
+          anchorTxHash = existing.transactionHash;
+        }
+      }
     }
   }
   if (!anchored) {
+    throwIfAborted(params.signal);
+    const previousPendingTxHash = pendingTxHash;
+    let submittedTxHash: Hex | undefined;
     try {
-      anchorTxHash = await params.anchorRootOnChain(tree.root, batchMetaHash);
+      anchorTxHash = await params.anchorRootOnChain(tree.root, batchMetaHash, {
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        onTransactionSubmitted: async (txHash) => {
+          submittedTxHash = txHash;
+          pendingTxHash = txHash;
+          if (params.store.recordPendingAnchorTxHash) {
+            await params.store.recordPendingAnchorTxHash({
+              chainId: params.chainId,
+              anchorRoot: tree.root,
+              txHash,
+            });
+          }
+        },
+      });
       anchored = true;
     } catch (error) {
+      if (params.signal?.aborted) {
+        throw error;
+      }
       if (!isRootAlreadyAnchoredError(error) || !params.findAnchoredRootOnChain) {
         throw error;
       }
@@ -92,10 +177,14 @@ export async function runDisclosureAnchorBatch(
         throw error;
       }
       anchored = true;
-      anchorTxHash = existing.transactionHash;
+      // Never persist a newly submitted transaction hash that just failed/reverted.
+      anchorTxHash =
+        existing.transactionHash ??
+        (submittedTxHash === undefined ? previousPendingTxHash : undefined);
     }
   }
 
+  throwIfAborted(params.signal);
   const entries = unanchored.map((receipt, index) => ({
     receiptId: receipt.receiptId,
     merkleProof: tree.proofs[index]!,
@@ -115,6 +204,14 @@ export async function runDisclosureAnchorBatch(
     ...(anchorTxHash !== undefined ? { anchorTxHash } : {}),
     batchMetaHash,
   };
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) {
+    return;
+  }
+  const reason: unknown = signal.reason;
+  throw reason instanceof Error ? reason : new Error("disclosure anchor batch aborted");
 }
 
 function isRootAlreadyAnchoredError(error: unknown): boolean {

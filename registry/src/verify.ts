@@ -15,7 +15,7 @@ import {
   type DisclosureScope
 } from "@uvp-eth/store-spec";
 import { requireSignature } from "./canonical.js";
-import { RegistrySignatureError } from "./errors.js";
+import { Eip1271RpcError, RegistrySignatureError } from "./errors.js";
 import type {
   SupplierKybAttestationRecordFields,
   SupplierProfileRecordFields,
@@ -74,6 +74,48 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
+const CONTRACT_REVERT_ERROR_NAMES = new Set([
+  "ContractFunctionRevertedError",
+  "ExecutionRevertedError",
+  "ContractFunctionZeroDataError",
+  "AbiDecodingZeroDataError",
+]);
+
+export function isContractRevertError(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !visited.has(current)) {
+    visited.add(current);
+    const record = current as {
+      readonly name?: unknown;
+      readonly code?: unknown;
+      readonly message?: unknown;
+      readonly shortMessage?: unknown;
+      readonly cause?: unknown;
+    };
+    if (typeof record.name === "string" && CONTRACT_REVERT_ERROR_NAMES.has(record.name)) {
+      return true;
+    }
+    if (record.code === 3) {
+      return true;
+    }
+    if (
+      typeof record.shortMessage === "string" &&
+      /execution reverted|returned no data/iu.test(record.shortMessage)
+    ) {
+      return true;
+    }
+    if (
+      typeof record.message === "string" &&
+      /execution reverted|returned no data/iu.test(record.message)
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
 export function createViemEip1271Verifier(
   publicClient: {
     getCode(args: { address: Address }): Promise<Hex | undefined>;
@@ -88,11 +130,16 @@ export function createViemEip1271Verifier(
 ): Eip1271SignatureVerifier {
   const timeoutMs = options?.timeoutMs ?? 3000;
   return async ({ account, digest, signature }) => {
+    let code: Hex | undefined;
     try {
-      const code = await withTimeout(publicClient.getCode({ address: account }), timeoutMs);
-      if (!code || code === "0x") {
-        return false;
-      }
+      code = await withTimeout(publicClient.getCode({ address: account }), timeoutMs);
+    } catch (error) {
+      throw new Eip1271RpcError("EIP-1271 getCode RPC failed", { cause: error });
+    }
+    if (!code || code === "0x") {
+      return false;
+    }
+    try {
       const result = await withTimeout(
         publicClient.readContract({
           address: account,
@@ -103,8 +150,11 @@ export function createViemEip1271Verifier(
         timeoutMs
       );
       return typeof result === "string" && result.toLowerCase() === EIP1271_MAGIC_VALUE;
-    } catch {
-      return false;
+    } catch (error) {
+      if (isContractRevertError(error)) {
+        return false;
+      }
+      throw new Eip1271RpcError("EIP-1271 isValidSignature RPC failed", { cause: error });
     }
   };
 }

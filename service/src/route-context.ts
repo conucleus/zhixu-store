@@ -13,7 +13,6 @@ import {
   type Address,
   type Hex,
 } from "@uvp-eth/service-runtime";
-export { redactEndpointErrorMessage } from "@uvp-eth/service-runtime";
 import {
   ChainReadError,
   type ChainReadClient,
@@ -108,6 +107,15 @@ export class RegistryAttestationLimitExceededError extends Error {
     super(
       `${entityKind} ${entityId} reached the unfiltered attestation query limit (${rowLimit}); specify explicit attester or registrar filters`,
     );
+  }
+}
+
+export class StageViewDelegateRpcError extends Error {
+  override readonly name = "StageViewDelegateRpcError";
+  readonly code = "stage_view_delegate_rpc_unavailable" as const;
+
+  constructor(message: string, options?: { readonly cause?: unknown }) {
+    super(message, options);
   }
 }
 

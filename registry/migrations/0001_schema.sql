@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_profiles (
   PRIMARY KEY (chain_id, sid, registered_by, version)
 );
 
+CREATE INDEX IF NOT EXISTS zhixu_registry_supplier_profiles_latest_idx
+  ON zhixu_registry_supplier_profiles (chain_id, sid, version DESC, registered_by ASC);
+
 CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_kyb_attestations (
   chain_id BIGINT NOT NULL,
   sid TEXT NOT NULL CHECK (octet_length(sid) = 66),
@@ -81,6 +84,9 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_kyb_attestations (
   created_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (chain_id, sid, registrar_account, version)
 );
+
+CREATE INDEX IF NOT EXISTS zhixu_registry_supplier_kyb_attestations_latest_idx
+  ON zhixu_registry_supplier_kyb_attestations (chain_id, sid, registrar_account, version DESC);
 
 CREATE TABLE IF NOT EXISTS zhixu_registry_visibility_policies (
   chain_id BIGINT NOT NULL,
@@ -118,6 +124,8 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_disclosure_receipts (
   anchorer TEXT CHECK (anchorer IS NULL OR (octet_length(anchorer) = 42 AND anchorer <> '0x0000000000000000000000000000000000000000')),
   anchor_tx_hash TEXT CHECK (anchor_tx_hash IS NULL OR octet_length(anchor_tx_hash) = 66),
   merkle_proof_json TEXT CHECK (merkle_proof_json IS NULL OR octet_length(merkle_proof_json) <= 65536),
+  pending_anchor_root TEXT CHECK (pending_anchor_root IS NULL OR octet_length(pending_anchor_root) = 66),
+  pending_anchor_tx_hash TEXT CHECK (pending_anchor_tx_hash IS NULL OR octet_length(pending_anchor_tx_hash) = 66),
   created_at TIMESTAMPTZ NOT NULL,
   PRIMARY KEY (chain_id, viewer_account, nonce),
   UNIQUE (chain_id, receipt_id),
@@ -136,3 +144,7 @@ CREATE INDEX IF NOT EXISTS zhixu_registry_disclosure_receipts_disclosed_sids_idx
 CREATE INDEX IF NOT EXISTS zhixu_registry_disclosure_receipts_unanchored_idx
   ON zhixu_registry_disclosure_receipts (chain_id, created_at ASC)
   WHERE anchor_root IS NULL;
+
+CREATE INDEX IF NOT EXISTS zhixu_registry_disclosure_receipts_pending_anchor_idx
+  ON zhixu_registry_disclosure_receipts (chain_id, pending_anchor_root, created_at ASC)
+  WHERE anchor_root IS NULL AND pending_anchor_root IS NOT NULL;

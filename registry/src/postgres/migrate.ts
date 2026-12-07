@@ -17,7 +17,7 @@ export async function runRegistryMigrations(
   const now = options.now ?? (() => new Date());
   const versions = migrationVersions(directory);
 
-  return withMigrationClient(target, async (client) => {
+  return withMigrationClient(target, async (client, markBroken) => {
     await client.query("BEGIN");
     try {
       await client.query("SELECT pg_advisory_xact_lock(hashtext('zhixu_registry_migrations'))");
@@ -47,6 +47,7 @@ export async function runRegistryMigrations(
       try {
         await client.query("ROLLBACK");
       } catch {
+        markBroken();
       }
       throw error;
     }
@@ -55,17 +56,20 @@ export async function runRegistryMigrations(
 
 async function withMigrationClient<T>(
   target: Client | Pool,
-  run: (client: Client | PoolClient) => Promise<T>
+  run: (client: Client | PoolClient, markBroken: () => void) => Promise<T>
 ): Promise<T> {
   if (isPool(target)) {
     const client = await target.connect();
+    let broken = false;
     try {
-      return await run(client);
+      return await run(client, () => {
+        broken = true;
+      });
     } finally {
-      client.release();
+      client.release(broken);
     }
   }
-  return run(target);
+  return run(target, () => {});
 }
 
 function isPool(target: Client | Pool): target is Pool {

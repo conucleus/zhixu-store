@@ -143,7 +143,14 @@ export interface ListLatestSupplierProfilesQuery {
 
 export interface ListStoreSupplierSidsQuery {
   readonly chainId: number;
+  readonly afterSid?: string;
   readonly limit?: number;
+}
+
+export interface StoreSupplierSidsPage {
+  readonly sids: readonly Hex[];
+  readonly hasMore: boolean;
+  readonly nextCursor?: Hex;
 }
 
 export type SupplierKybAttestationRecordFields = Omit<
@@ -274,4 +281,22 @@ export interface MarkDisclosureReceiptsAnchoredInput {
   readonly anchorer: string;
   readonly anchorTxHash?: string;
   readonly entries: readonly AnchoredDisclosureReceiptProof[];
+}
+
+export interface PendingDisclosureAnchorBatch {
+  readonly anchorRoot: Hex;
+  readonly pendingTxHash?: Hex;
+  readonly receipts: readonly DisclosureReceiptRecord[];
+}
+
+export interface MarkDisclosureReceiptsPendingAnchorInput {
+  readonly chainId: number;
+  readonly anchorRoot: string;
+  readonly receiptIds: readonly string[];
+}
+
+export interface RecordPendingAnchorTxHashInput {
+  readonly chainId: number;
+  readonly anchorRoot: string;
+  readonly txHash: string;
 }

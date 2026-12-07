@@ -718,7 +718,7 @@ function mapZhixuAttestations(
         : {}),
       ...(attesterSid !== undefined ? { attesterSid } : {}),
       attesterAccount: record.attesterAccount.toLowerCase() as Address,
-      ...(onChainRevokedAt !== undefined ? { onChainRevokedAt: String(onChainRevokedAt) } : {}),
+      ...(revokedAtEffectiveTime ? { onChainRevokedAt: String(onChainRevokedAt) } : {}),
       attesterName: record.attesterName,
       level: record.level,
       status: revokedAtEffectiveTime ? "revoked" : record.status,

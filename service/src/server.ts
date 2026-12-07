@@ -21,7 +21,9 @@ import {
   createRedactingLogger,
   createSlidingWindowRateLimiter,
   extractClientIp,
-  redactSecrets,
+  isDirectCliEntry,
+  isLoopbackBindHost,
+  redactEndpointErrorMessage,
   type Address,
   type ConcurrencyGate,
   type Hex,
@@ -37,19 +39,18 @@ import {
 import { ZHIXU_ADMIN_TOKEN_HEADER } from "@zhixu-store/contract";
 import {
   createViemEip1271Verifier,
+  isContractRevertError,
   PostgresZhixuRegistryStore,
   runRegistryMigrations,
   type Eip1271SignatureVerifier,
 } from "@zhixu-store/registry";
 import {
-  isDirectRun,
-  isLoopbackHost,
   loadStoreServiceConfigFromEnv,
   type StoreServiceConfig,
 } from "./config.js";
 import {
+  StageViewDelegateRpcError,
   normalizeCorrelationId,
-  redactEndpointErrorMessage,
   type StageViewDelegateChecker,
   type StoreApiResponse,
 } from "./route-context.js";
@@ -73,9 +74,18 @@ const DEFAULT_PUBLIC_READ_RATE_LIMIT = {
 const DEFAULT_RPC_CONCURRENCY_LIMIT = 16;
 
 const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 5_000;
-const poolEndByServer = new WeakMap<Server, () => Promise<void>>();
+const DEFAULT_POOL_STATEMENT_TIMEOUT_MS = 30_000;
+const DEFAULT_POOL_QUERY_TIMEOUT_MS = 30_000;
+const serverLifecycleByServer = new WeakMap<
+  Server,
+  {
+    readonly closePool: () => Promise<void>;
+    readonly beginShutdown: () => void;
+  }
+>();
 
 interface StageViewDelegateReadClient {
+  getCode(args: { readonly address: Address }): Promise<Hex | undefined>;
   readContract(args: {
     readonly address: Address;
     readonly abi: typeof STAGE_VIEWER_AUTHORIZER_ABI;
@@ -84,30 +94,66 @@ interface StageViewDelegateReadClient {
   }): Promise<boolean>;
 }
 
+async function withRpcTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function createViemStageViewDelegateChecker(
   publicClient: StageViewDelegateReadClient,
   logger: Logger,
   timeoutMs = 3_000,
 ): StageViewDelegateChecker {
   return async ({ contractAddress, planId, orderId, stageId, viewerSid }) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let code: Hex | undefined;
     try {
-      const allowed = await Promise.race([
+      code = await withRpcTimeout(
+        publicClient.getCode({ address: contractAddress }),
+        timeoutMs,
+        "stage view delegate getCode",
+      );
+    } catch (error) {
+      logger.warn("stage view delegate getCode RPC failed", {
+        contractAddress,
+        planId,
+        orderId,
+        stageId,
+        message: redactEndpointErrorMessage(error),
+      });
+      throw new StageViewDelegateRpcError("stage view delegate getCode RPC failed", {
+        cause: error,
+      });
+    }
+    if (!code || code === "0x") {
+      return false;
+    }
+    try {
+      const allowed = await withRpcTimeout(
         publicClient.readContract({
           address: contractAddress,
           abi: STAGE_VIEWER_AUTHORIZER_ABI,
           functionName: "isAuthorizedStageViewer",
           args: [planId, orderId, stageId, viewerSid],
         }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("stage view delegate check timed out")),
-            timeoutMs,
-          );
-        }),
-      ]);
+        timeoutMs,
+        "stage view delegate check",
+      );
       return allowed === true;
     } catch (error) {
+      if (isContractRevertError(error)) {
+        return false;
+      }
       logger.warn("stage view delegate check failed", {
         contractAddress,
         planId,
@@ -115,11 +161,7 @@ function createViemStageViewDelegateChecker(
         stageId,
         message: redactEndpointErrorMessage(error),
       });
-      return false;
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
+      throw new StageViewDelegateRpcError("stage view delegate RPC failed", { cause: error });
     }
   };
 }
@@ -155,6 +197,14 @@ export async function startStoreApiServer(
       "UVP_RPC_URL is required when UVP_STAGE_VIEW_DELEGATE_ENABLED is true",
     );
   }
+  if (publicClient && config.chain.chainId !== undefined) {
+    const rpcChainId = await publicClient.getChainId();
+    if (rpcChainId !== config.chain.chainId) {
+      throw new ConfigError(
+        `UVP_CHAIN_ID (${config.chain.chainId}) does not match RPC chainId (${rpcChainId})`,
+      );
+    }
+  }
   const eip1271Verifier =
     options.eip1271Verifier ??
     (publicClient ? createViemEip1271Verifier(publicClient) : undefined);
@@ -176,12 +226,16 @@ export async function startStoreApiServer(
   let registryPool: Pool | undefined;
   let registry = options.registry;
   let server: Server;
+  let shuttingDown = false;
+  const inFlightResponses = new Set<ServerResponse>();
 
   try {
     if (!registry) {
       registryPool = new Pool({
         connectionString: config.database.registryUrl,
         connectionTimeoutMillis: DEFAULT_POOL_CONNECTION_TIMEOUT_MS,
+        statement_timeout: DEFAULT_POOL_STATEMENT_TIMEOUT_MS,
+        query_timeout: DEFAULT_POOL_QUERY_TIMEOUT_MS,
       });
       registryPool.on("error", (error: Error) => {
         logger.error("registry postgres pool error", {
@@ -215,7 +269,7 @@ export async function startStoreApiServer(
         tokenHashes: config.admin.tokenHashes,
         allowUnauthenticatedLocal:
           config.runtimeEnvironment === "local" &&
-          isLoopbackHost(config.api.host) &&
+          isLoopbackBindHost(config.api.host) &&
           config.admin.tokenHashes.length === 0,
       },
       ...(config.chain.chainId !== undefined ? { fallbackChainId: config.chain.chainId } : {}),
@@ -229,6 +283,7 @@ export async function startStoreApiServer(
     });
 
     const allowedOrigins = new Set(config.api.corsAllowedOrigins);
+    const trustedProxyIps = new Set(config.api.trustedProxyIps ?? []);
     const publicWriteRateLimiter =
       options.publicWriteRateLimiter ??
       createSlidingWindowRateLimiter(DEFAULT_PUBLIC_WRITE_RATE_LIMIT);
@@ -240,6 +295,30 @@ export async function startStoreApiServer(
 
     server = createServer((request, response) => {
       const requestId = requestIdFromHeaders(request);
+      if (shuttingDown) {
+        setCorsHeaders(response, request, allowedOrigins);
+        response.setHeader("x-request-id", requestId);
+        response.setHeader("connection", "close");
+        sendJsonResponse(
+          response,
+          {
+            status: 503,
+            body: {
+              error: "service_shutting_down",
+              message: "server is shutting down",
+              retryable: true,
+            },
+          },
+          requestId,
+        );
+        return;
+      }
+
+      inFlightResponses.add(response);
+      response.once("close", () => {
+        inFlightResponses.delete(response);
+      });
+
       void (async () => {
         setCorsHeaders(response, request, allowedOrigins);
         response.setHeader("x-request-id", requestId);
@@ -258,18 +337,22 @@ export async function startStoreApiServer(
               },
             },
             requestId,
+            shuttingDown,
           );
           return;
         }
 
         if (request.method === "OPTIONS") {
+          if (shuttingDown && !response.headersSent) {
+            response.setHeader("connection", "close");
+          }
           response.statusCode = 204;
           response.end();
           return;
         }
 
         const method = request.method ?? "GET";
-        const clientIp = extractClientIp(request);
+        const clientIp = extractClientIp(request, { trustedProxyIps });
         const rateLimitDecision = checkPublicRateLimit(
           method,
           url.pathname,
@@ -282,13 +365,18 @@ export async function startStoreApiServer(
             rateLimitDecision.retryAfterSeconds,
             "too many requests",
           );
-          const responseBody = sendJsonResponse(response, rejectedResponse, requestId);
+          const responseBody = sendJsonResponse(
+            response,
+            rejectedResponse,
+            requestId,
+            shuttingDown,
+          );
           logger.info("store api request completed", {
             requestId,
             method,
             pathname: url.pathname,
             status: rejectedResponse.status,
-            ...extractResponseLogFields(redactSecrets(responseBody)),
+            ...extractResponseLogFields(responseBody),
           });
           return;
         }
@@ -297,7 +385,7 @@ export async function startStoreApiServer(
         if (method === "POST") {
           const parsedBody = await readJsonBody(request, MAX_REQUEST_BODY_BYTES);
           if (!parsedBody.ok) {
-            sendJsonResponse(response, parsedBody.response, requestId);
+            sendJsonResponse(response, parsedBody.response, requestId, shuttingDown);
             return;
           }
           body = parsedBody.body;
@@ -311,13 +399,18 @@ export async function startStoreApiServer(
               1,
               "too many concurrent requests",
             );
-            const responseBody = sendJsonResponse(response, rejectedResponse, requestId);
+            const responseBody = sendJsonResponse(
+              response,
+              rejectedResponse,
+              requestId,
+              shuttingDown,
+            );
             logger.info("store api request completed", {
               requestId,
               method,
               pathname: url.pathname,
               status: rejectedResponse.status,
-              ...extractResponseLogFields(redactSecrets(responseBody)),
+              ...extractResponseLogFields(responseBody),
             });
             return;
           }
@@ -333,47 +426,52 @@ export async function startStoreApiServer(
             ...(body !== undefined ? { body } : {}),
           });
 
-          const responseBody = sendJsonResponse(response, apiResponse, requestId);
+          const responseBody = sendJsonResponse(response, apiResponse, requestId, shuttingDown);
           logger.info("store api request completed", {
             requestId,
             method,
             pathname: url.pathname,
             status: apiResponse.status,
-            ...extractResponseLogFields(redactSecrets(responseBody)),
+            ...extractResponseLogFields(responseBody),
           });
         } finally {
           releaseConcurrency?.();
         }
-      })().catch((error: unknown) => {
-        const message = redactEndpointErrorMessage(error);
-        logger.error("store api request failed", {
-          requestId,
-          method: request.method,
-          pathname: request.url ?? "/",
-          status: 500,
-          errorCode: "internal_server_error",
-          message,
-        });
-        if (response.headersSent || response.writableEnded) {
-          if (!response.writableEnded) {
-            response.end();
-          }
-          return;
-        }
-        setCorsHeaders(response, request, allowedOrigins);
-        response.setHeader("x-request-id", requestId);
-        sendJsonResponse(
-          response,
-          {
+      })()
+        .catch((error: unknown) => {
+          const message = redactEndpointErrorMessage(error);
+          logger.error("store api request failed", {
+            requestId,
+            method: request.method,
+            pathname: request.url ?? "/",
             status: 500,
-            body: {
-              error: "internal_server_error",
-              message,
+            errorCode: "internal_server_error",
+            message,
+          });
+          if (response.headersSent || response.writableEnded) {
+            if (!response.writableEnded) {
+              response.end();
+            }
+            return;
+          }
+          setCorsHeaders(response, request, allowedOrigins);
+          response.setHeader("x-request-id", requestId);
+          sendJsonResponse(
+            response,
+            {
+              status: 500,
+              body: {
+                error: "internal_server_error",
+                message,
+              },
             },
-          },
-          requestId,
-        );
-      });
+            requestId,
+            shuttingDown,
+          );
+        })
+        .finally(() => {
+          inFlightResponses.delete(response);
+        });
     });
 
     server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
@@ -412,7 +510,15 @@ export async function startStoreApiServer(
     });
     return poolEndPromise;
   };
-  poolEndByServer.set(server, closeRegistryPool);
+  const beginShutdown = (): void => {
+    shuttingDown = true;
+    for (const activeResponse of inFlightResponses) {
+      if (!activeResponse.headersSent && !activeResponse.writableEnded) {
+        activeResponse.setHeader("connection", "close");
+      }
+    }
+  };
+  serverLifecycleByServer.set(server, { closePool: closeRegistryPool, beginShutdown });
 
   server.on("close", () => {
     void closeRegistryPool();
@@ -534,8 +640,12 @@ function sendJsonResponse(
   response: ServerResponse,
   apiResponse: StoreApiResponse,
   requestId: string,
+  closeConnection = false,
 ): unknown {
   response.statusCode = apiResponse.status;
+  if (closeConnection && !response.headersSent) {
+    response.setHeader("connection", "close");
+  }
   if (apiResponse.headers) {
     for (const [headerName, headerValue] of Object.entries(apiResponse.headers)) {
       response.setHeader(headerName, headerValue);
@@ -562,7 +672,7 @@ function setCorsHeaders(
   );
   response.setHeader(
     "access-control-expose-headers",
-    "retry-after, x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by",
+    "retry-after, x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by, x-uvp-next-cursor, x-uvp-has-more",
   );
   response.setHeader("access-control-max-age", "86400");
   const origin = request.headers.origin?.trim() ?? "";
@@ -680,6 +790,8 @@ function installGracefulShutdown(server: Server): void {
     }
     shuttingDown = true;
     logger.info("zhixu store api server shutting down", { signal });
+    const lifecycle = serverLifecycleByServer.get(server);
+    lifecycle?.beginShutdown();
     const forceExitTimer = setTimeout(() => {
       logger.warn("zhixu store api server forced shutdown after timeout", { signal });
       process.exit(1);
@@ -687,9 +799,8 @@ function installGracefulShutdown(server: Server): void {
     forceExitTimer.unref();
     server.close((error) => {
       void (async () => {
-        const closePool = poolEndByServer.get(server);
-        if (closePool) {
-          await closePool();
+        if (lifecycle) {
+          await lifecycle.closePool();
         }
         clearTimeout(forceExitTimer);
         process.exit(error ? 1 : 0);
@@ -701,7 +812,7 @@ function installGracefulShutdown(server: Server): void {
   process.once("SIGTERM", () => shutdown("SIGTERM"));
 }
 
-if (isDirectRun(import.meta.url)) {
+if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   void startStoreApiServer()
     .then((server) => {
       installGracefulShutdown(server);

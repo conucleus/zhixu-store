@@ -11,8 +11,10 @@ import {
   ConfigError,
   consoleLogger,
   createRedactingLogger,
+  isDirectCliEntry,
   normalizeAddress,
   normalizeBytes32,
+  redactEndpointErrorMessage,
   type Address,
   type Hex,
   type Logger,
@@ -23,7 +25,6 @@ import {
   REGISTRY_MAX_QUERY_LIMIT,
 } from "@zhixu-store/registry";
 import {
-  isDirectRun,
   optionalEnv,
   parseOptionalPositiveInteger,
   parsePositiveSafeInteger,
@@ -35,14 +36,16 @@ import {
 } from "../config.js";
 import {
   runDisclosureAnchorBatch,
+  type AnchorRootOnChainOptions,
   type AnchoredRootOnChainInfo,
   type DisclosureAnchorStore,
   type RunDisclosureAnchorBatchResult,
 } from "../disclosure-anchor-keeper.js";
-import { redactEndpointErrorMessage } from "../route-context.js";
 
 const DEFAULT_ANCHOR_INTERVAL_MS = 30_000;
 const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 5_000;
+const DEFAULT_POOL_STATEMENT_TIMEOUT_MS = 30_000;
+const DEFAULT_POOL_QUERY_TIMEOUT_MS = 30_000;
 const DEFAULT_RECEIPT_TIMEOUT_MS = 120_000;
 const ADVISORY_LOCK_ACQUIRE_SQL =
   "SELECT pg_try_advisory_lock(hashtext('zhixu_store_disclosure_anchor_keeper'), $1::int4) AS acquired";
@@ -132,7 +135,15 @@ export interface ViemDisclosureAnchorClient {
   readonly findAnchoredRootOnChain: (
     merkleRoot: Hex,
   ) => Promise<AnchoredRootOnChainInfo | undefined>;
-  readonly anchorRootOnChain: (merkleRoot: Hex, batchMetaHash: Hex) => Promise<Hex>;
+  readonly waitForPendingTransaction?: (
+    txHash: Hex,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<"confirmed" | "reverted" | "not_found">;
+  readonly anchorRootOnChain: (
+    merkleRoot: Hex,
+    batchMetaHash: Hex,
+    options?: AnchorRootOnChainOptions,
+  ) => Promise<Hex>;
 }
 
 export async function createViemDisclosureAnchorClient(params: {
@@ -178,20 +189,67 @@ export async function createViemDisclosureAnchorClient(params: {
       }
       return { anchoredAt };
     },
-    async anchorRootOnChain(merkleRoot: Hex, batchMetaHash: Hex): Promise<Hex> {
+    async waitForPendingTransaction(
+      txHash: Hex,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<"confirmed" | "reverted" | "not_found"> {
+      options?.signal?.throwIfAborted();
+      try {
+        const receipt = await publicClient.getTransactionReceipt({ hash: txHash });
+        return receipt.status === "success" ? "confirmed" : "reverted";
+      } catch {
+        // Receipt not yet available; check whether the transaction is still in mempool.
+      }
+      options?.signal?.throwIfAborted();
+      try {
+        await publicClient.getTransaction({ hash: txHash });
+      } catch {
+        return "not_found";
+      }
+      const receipt = await raceWithAbort(
+        publicClient.waitForTransactionReceipt({
+          hash: txHash,
+          timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
+        }),
+        options?.signal,
+      );
+      options?.signal?.throwIfAborted();
+      return receipt.status === "success" ? "confirmed" : "reverted";
+    },
+    async anchorRootOnChain(
+      merkleRoot: Hex,
+      batchMetaHash: Hex,
+      options?: AnchorRootOnChainOptions,
+    ): Promise<Hex> {
+      options?.signal?.throwIfAborted();
       const txHash = await walletClient.writeContract({
         address: params.complianceAnchorAddress,
         abi: COMPLIANCE_ANCHOR_ABI,
         functionName: "anchorDisclosureRoot",
         args: [merkleRoot, batchMetaHash],
       });
-      const receipt = await publicClient.waitForTransactionReceipt({
-        hash: txHash,
-        timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
-      });
+      await options?.onTransactionSubmitted?.(txHash);
+      const receipt = await raceWithAbort(
+        publicClient.waitForTransactionReceipt({
+          hash: txHash,
+          timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
+        }),
+        options?.signal,
+      );
       if (receipt.status !== "success") {
+        const rawAnchoredAt = await publicClient.readContract({
+          address: params.complianceAnchorAddress,
+          abi: COMPLIANCE_ANCHOR_ABI,
+          functionName: "disclosureRootAnchoredAt",
+          args: [account.address, merkleRoot],
+        });
+        const anchoredAt = Number(rawAnchoredAt);
+        if (Number.isSafeInteger(anchoredAt) && anchoredAt > 0) {
+          throw new Error(`RootAlreadyAnchored: anchorDisclosureRoot transaction reverted: ${txHash}`);
+        }
         throw new Error(`anchorDisclosureRoot transaction reverted: ${txHash}`);
       }
+      options?.signal?.throwIfAborted();
       return txHash;
     },
   };
@@ -257,6 +315,8 @@ export async function runAnchorKeeperCli(
       ownedPool = new Pool({
         connectionString: config.registryDatabaseUrl,
         connectionTimeoutMillis: DEFAULT_POOL_CONNECTION_TIMEOUT_MS,
+        statement_timeout: DEFAULT_POOL_STATEMENT_TIMEOUT_MS,
+        query_timeout: DEFAULT_POOL_QUERY_TIMEOUT_MS,
       });
       ownedPool.on("error", (error: Error) => {
         logger.error("registry postgres pool error", {
@@ -271,14 +331,18 @@ export async function runAnchorKeeperCli(
     const advisoryLockKey = anchorClient.chainId & 0x7fffffff;
 
     const runOnce = async (): Promise<RunDisclosureAnchorBatchResult | undefined> => {
-      const executeBatch = (): Promise<RunDisclosureAnchorBatchResult> =>
+      const executeBatch = (signal?: AbortSignal): Promise<RunDisclosureAnchorBatchResult> =>
         runDisclosureAnchorBatch({
           chainId: anchorClient.chainId,
           anchorer: anchorClient.anchorerAddress,
           store: activeStore,
           anchorRootOnChain: anchorClient.anchorRootOnChain,
           findAnchoredRootOnChain: anchorClient.findAnchoredRootOnChain,
+          ...(anchorClient.waitForPendingTransaction !== undefined
+            ? { waitForPendingTransaction: anchorClient.waitForPendingTransaction }
+            : {}),
           ...(config.batchSize !== undefined ? { batchSize: config.batchSize } : {}),
+          ...(signal !== undefined ? { signal } : {}),
         });
 
       if (!advisoryLockPool) {
@@ -289,8 +353,12 @@ export async function runAnchorKeeperCli(
       let acquired = false;
       let unlockFailed = false;
       let clientErrored = false;
+      const abortController = new AbortController();
       const onClientError = (error: Error) => {
         clientErrored = true;
+        abortController.abort(
+          new Error("advisory lock Postgres connection lost", { cause: error }),
+        );
         logger.warn("advisory lock Postgres client error", {
           message: redactEndpointErrorMessage(error),
         });
@@ -308,7 +376,7 @@ export async function runAnchorKeeperCli(
           });
           return undefined;
         }
-        return await executeBatch();
+        return await executeBatch(abortController.signal);
       } finally {
         if (acquired && !clientErrored) {
           try {
@@ -412,7 +480,34 @@ export async function runAnchorKeeperCli(
   }
 }
 
-if (isDirectRun(import.meta.url)) {
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    const reason: unknown = signal.reason;
+    return Promise.reject(reason instanceof Error ? reason : new Error("operation aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      const reason: unknown = signal.reason;
+      reject(reason instanceof Error ? reason : new Error("operation aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+if (isDirectCliEntry(import.meta.url, process.argv[1])) {
   void runAnchorKeeperCli().catch((error: unknown) => {
     const logger = createRedactingLogger(consoleLogger, true);
     logger.error("disclosure anchor keeper failed", {

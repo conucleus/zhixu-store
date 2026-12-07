@@ -3,7 +3,7 @@
 // authenticated /admin/store/* write routes, propagating ChainReadError and
 // registry storage/validation failures explicitly.
 
-import type { Address } from "@uvp-eth/service-runtime";
+import { redactEndpointErrorMessage, type Address } from "@uvp-eth/service-runtime";
 import {
   STORE_DISCOVERY_PATH,
   STORE_SPEC_VERSION,
@@ -11,6 +11,7 @@ import {
 } from "@uvp-eth/store-spec";
 import { ChainReadError, type ChainReadClient } from "@uvp-eth/uvp-client/chain-read";
 import {
+  Eip1271RpcError,
   RegistryStorageError,
   RegistryValidationError,
   type Eip1271SignatureVerifier,
@@ -20,8 +21,8 @@ import type { AdminAuthPolicy } from "./admin-auth.js";
 import {
   InvalidPathParameterError,
   RegistryAttestationLimitExceededError,
+  StageViewDelegateRpcError,
   invalidPathParameterResponse,
-  redactEndpointErrorMessage,
   resolveRouteChainId,
   type StageViewDelegateChecker,
   type StoreApiRequest,
@@ -159,6 +160,26 @@ function mapUnhandledError(error: unknown): StoreApiResponse {
       body: {
         error: "invalid_query",
         message: error.message || "invalid registry query",
+      },
+    };
+  }
+  if (error instanceof Eip1271RpcError) {
+    return {
+      status: 503,
+      body: {
+        error: error.code,
+        message: "EIP-1271 signature verification RPC is unavailable",
+        retryable: true,
+      },
+    };
+  }
+  if (error instanceof StageViewDelegateRpcError) {
+    return {
+      status: 503,
+      body: {
+        error: error.code,
+        message: "stage view delegate verification RPC is unavailable",
+        retryable: true,
       },
     };
   }

@@ -2,12 +2,26 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 jobs:
-  check-and-unit-test:
+  check-build-and-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: zhixu_store_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d zhixu_store_test"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
     steps:
       - name: Checkout zhixu-store
         uses: actions/checkout@v4
@@ -44,6 +58,10 @@ jobs:
         working-directory: uvp-eth
         run: pnpm install --frozen-lockfile
 
+      - name: Build uvp-eth workspace packages
+        working-directory: uvp-eth
+        run: pnpm build
+
       - name: Install zhixu-store dependencies
         working-directory: zhixu-store
         run: pnpm install --frozen-lockfile
@@ -52,6 +70,12 @@ jobs:
         working-directory: zhixu-store
         run: pnpm check
 
-      - name: Run zhixu-store unit tests
+      - name: Build zhixu-store
         working-directory: zhixu-store
-        run: pnpm test:unit
+        run: pnpm build
+
+      - name: Run zhixu-store tests
+        working-directory: zhixu-store
+        env:
+          ZHIXU_REGISTRY_POSTGRES_TEST_URL: postgres://postgres:postgres@127.0.0.1:5432/zhixu_store_test?sslmode=disable
+        run: pnpm test

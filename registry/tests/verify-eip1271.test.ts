@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { EIP1271_MAGIC_VALUE } from "@uvp-eth/store-spec";
 import type { Hex } from "viem";
-import { RegistrySignatureError, createViemEip1271Verifier } from "../src/index.js";
+import { Eip1271RpcError, RegistrySignatureError, createViemEip1271Verifier } from "../src/index.js";
 import { assertZhixuRecordSignature } from "../src/verify.js";
 
 const BASE_ZHIXU_FIELDS = {
@@ -70,7 +70,7 @@ describe("EIP-1271 signature verification", () => {
           eip1271Verifier: timeoutVerifier
         }),
       (error: unknown) =>
-        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+        error instanceof Eip1271RpcError && error.code === "eip1271_rpc_unavailable"
     );
 
     const getCodeTimeoutVerifier = createViemEip1271Verifier(
@@ -86,7 +86,7 @@ describe("EIP-1271 signature verification", () => {
           eip1271Verifier: getCodeTimeoutVerifier
         }),
       (error: unknown) =>
-        error instanceof RegistrySignatureError && error.code === "registry_signature_invalid"
+        error instanceof Eip1271RpcError && error.code === "eip1271_rpc_unavailable"
     );
   });
 

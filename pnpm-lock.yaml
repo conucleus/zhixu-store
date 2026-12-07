@@ -27,6 +27,9 @@ importers:
 
   client:
     dependencies:
+      '@uvp-eth/chain-read-contract':
+        specifier: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
+        version: link:../../uvp-eth/uvp-protocol/packages/chain-read-contract
       '@uvp-eth/protocol-bindings':
         specifier: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings
         version: link:../../uvp-eth/uvp-protocol/packages/protocol-bindings

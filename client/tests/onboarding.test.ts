@@ -50,11 +50,13 @@ describe("hosted onboarding URL and popup flow", () => {
     const listeners = new Set<(event: MessageEvent) => void>();
     const opened: string[] = [];
     const assigned: string[] = [];
+    const mockPopup = {} as Window;
+    let nextPopup: Window | null = mockPopup;
 
     vi.stubGlobal("window", {
       open: (url: string) => {
         opened.push(url);
-        return null;
+        return nextPopup;
       },
       location: {
         assign: (url: string) => {
@@ -83,13 +85,14 @@ describe("hosted onboarding URL and popup flow", () => {
     });
     expect(opened).toEqual([`https://store.example.org/onboarding?chainId=${CHAIN_ID}&tab=disclosures`]);
 
-    const dispatch = (origin: string, data: unknown) => {
+    const dispatch = (origin: string, data: unknown, source: unknown = mockPopup) => {
       for (const listener of listeners) {
-        listener({ origin, data } as MessageEvent);
+        listener({ origin, data, source } as MessageEvent);
       }
     };
 
     dispatch("https://evil.example.org", { type: ONBOARDING_REFRESH_MESSAGE_TYPE });
+    dispatch("https://store.example.org", { type: ONBOARDING_REFRESH_MESSAGE_TYPE }, {} as Window);
     dispatch("https://store.example.org", { type: "other.message" });
     dispatch("https://store.example.org", ONBOARDING_REFRESH_MESSAGE_TYPE);
     expect(onRefreshSignal).not.toHaveBeenCalled();
@@ -101,7 +104,21 @@ describe("hosted onboarding URL and popup flow", () => {
     dispatch("https://store.example.org", { type: ONBOARDING_REFRESH_MESSAGE_TYPE });
     expect(onRefreshSignal).toHaveBeenCalledTimes(1);
 
+    nextPopup = null;
+    openOnboardingFlow({
+      storeOrigin: "https://store.example.org",
+      chainId: CHAIN_ID,
+      tab: "identity",
+      mode: "popup",
+      onRefreshSignal,
+    });
+    expect(listeners.size).toBe(0);
+    expect(assigned).toEqual([`https://store.example.org/onboarding?chainId=${CHAIN_ID}&tab=identity`]);
+
     openOnboardingFlow({ storeOrigin: "https://store.example.org", chainId: CHAIN_ID, mode: "redirect" });
-    expect(assigned).toEqual([`https://store.example.org/onboarding?chainId=${CHAIN_ID}`]);
+    expect(assigned).toEqual([
+      `https://store.example.org/onboarding?chainId=${CHAIN_ID}&tab=identity`,
+      `https://store.example.org/onboarding?chainId=${CHAIN_ID}`,
+    ]);
   });
 });

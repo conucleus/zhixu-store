@@ -859,8 +859,8 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
     expect(body.plans[0]?.attestations[0]).toMatchObject({
       attestationUid: revokedUid,
       status: "attested",
-      onChainRevokedAt: String(revokedAfterAsOf),
     });
+    expect(body.plans[0]?.attestations[0]?.onChainRevokedAt).toBeUndefined();
   });
 
   it("enforces injected publicReadRateLimiter, publicWriteRateLimiter, and rpcConcurrencyGate with HTTP 429 and retry-after", async () => {

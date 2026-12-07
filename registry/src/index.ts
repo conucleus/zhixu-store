@@ -6,12 +6,14 @@ export * from "./types.js";
 export * from "./errors.js";
 export {
   REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+  REGISTRY_DEFAULT_QUERY_LIMIT,
   REGISTRY_MAX_QUERY_LIMIT,
   validateVisibilityPolicyRecordInput,
   type ValidatedVisibilityPolicyRecordInput
 } from "./canonical.js";
 export {
   createViemEip1271Verifier,
+  isContractRevertError,
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,
   type SignatureVerifyOptions,

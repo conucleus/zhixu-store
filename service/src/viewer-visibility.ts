@@ -26,6 +26,7 @@ import {
   type VisibilityPolicyRule,
 } from "@uvp-eth/store-spec";
 import {
+  Eip1271RpcError,
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,
   type VerifiedDisclosureRequest,
@@ -217,7 +218,10 @@ export async function authenticateDisclosureRequestHeader(params: {
         ? { eip1271Verifier: params.eip1271Verifier }
         : undefined,
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof Eip1271RpcError) {
+      throw error;
+    }
     return invalidDisclosureRequestResponse(
       "x-uvp-disclosure-request signature verification failed",
     );
@@ -409,19 +413,15 @@ async function isViewerAuthorizedForStage(params: {
   if (!stageSupplier) {
     return false;
   }
-  try {
-    return (
-      (await params.stageViewDelegateChecker({
-        contractAddress: stageSupplier.account,
-        planId: params.order.planId,
-        orderId: params.order.orderId,
-        stageId: params.viewerStageId,
-        viewerSid: params.requesterSid,
-      })) === true
-    );
-  } catch {
-    return false;
-  }
+  return (
+    (await params.stageViewDelegateChecker({
+      contractAddress: stageSupplier.account,
+      planId: params.order.planId,
+      orderId: params.order.orderId,
+      stageId: params.viewerStageId,
+      viewerSid: params.requesterSid,
+    })) === true
+  );
 }
 
 function collectStageSupplierSids(
