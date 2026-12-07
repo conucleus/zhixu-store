@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-unit-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout zhixu-store
+        uses: actions/checkout@v4
+        with:
+          path: zhixu-store
+
+      - name: Read pinned uvp-eth commit
+        id: uvp_eth
+        run: echo "ref=$(tr -d '[:space:]' < zhixu-store/uvp-eth.commit)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout uvp-eth sibling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/uvp-eth
+          ref: ${{ steps.uvp_eth.outputs.ref }}
+          path: uvp-eth
+          token: ${{ secrets.UVP_ETH_TOKEN || github.token }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: |
+            uvp-eth/pnpm-lock.yaml
+            zhixu-store/pnpm-lock.yaml
+
+      - name: Install uvp-eth workspace dependencies
+        working-directory: uvp-eth
+        run: pnpm install --frozen-lockfile
+
+      - name: Install zhixu-store dependencies
+        working-directory: zhixu-store
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck zhixu-store
+        working-directory: zhixu-store
+        run: pnpm check
+
+      - name: Run zhixu-store unit tests
+        working-directory: zhixu-store
+        run: pnpm test:unit

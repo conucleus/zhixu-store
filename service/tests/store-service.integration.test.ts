@@ -102,7 +102,6 @@ const SID_PREV = b32("26");
 const PLAN_A = b32("31");
 const PLAN_B = b32("32");
 const PLAN_COMMITTED_ONLY = b32("33");
-const PLAN_UNWATCHED = b32("39");
 const PLAN_HASH_A = b32("41");
 const PLAN_HASH_B = b32("42");
 const PLAN_HASH_C = b32("43");
@@ -125,14 +124,6 @@ const publicSupplierAcct = privateKeyToAccount(generatePrivateKey());
 const kybOnlySupplierAcct = privateKeyToAccount(generatePrivateKey());
 const anonymousSupplierAcct = privateKeyToAccount(generatePrivateKey());
 const anchorerAcct = privateKeyToAccount(generatePrivateKey());
-
-const SCOPED_META: ChainReadMeta = {
-  scannedThroughBlock: "42",
-  syncStatus: "current",
-  scope: "scoped",
-  watchedPlanIds: [PLAN_A],
-  servedBy: "local",
-};
 
 const FULL_META: ChainReadMeta = {
   scannedThroughBlock: "20",
@@ -276,7 +267,6 @@ function makeChainReadStub(initial: {
   readonly revocations?: readonly ChainComplianceRevocation[];
   readonly commitments?: readonly ChainDisclosureCommitment[];
   readonly meta?: ChainReadMeta;
-  readonly unwatchedPlanIds?: readonly Hex[];
   readonly maxScannedBlock?: bigint;
   readonly transportError?: boolean;
 }): ChainReadStub {
@@ -286,8 +276,6 @@ function makeChainReadStub(initial: {
   const revocations = [...(initial.revocations ?? [])];
   let commitments = [...(initial.commitments ?? [])];
   const meta = initial.meta ?? FULL_META;
-  const unwatched = new Set((initial.unwatchedPlanIds ?? []).map((id) => id.toLowerCase()));
-  const watchedPlanIds = plans.map((p) => p.planId);
   const getPlanCalls: string[] = [];
   const revocationCalls: ChainComplianceRevocationsQuery[] = [];
   const commitmentCalls: ChainComplianceCommitmentsQuery[] = [];
@@ -311,18 +299,6 @@ function makeChainReadStub(initial: {
           requiredBlock: required.toString(),
         });
       }
-    }
-  };
-
-  const guardPlan = (planId: string) => {
-    if (unwatched.has(planId.toLowerCase())) {
-      throw new ChainReadError("plan_not_watched", "plan is not watched", {
-        status: 422,
-        serverErrorCode: "plan_not_watched",
-        retryable: false,
-        planId: planId.toLowerCase(),
-        watchedPlanIds,
-      });
     }
   };
 
@@ -358,18 +334,6 @@ function makeChainReadStub(initial: {
     },
     async listPlans(query?: ChainOnChainPlansQuery) {
       guard(query?.minBlock);
-      const requestedUnwatched = (query?.planIds ?? []).filter((id) =>
-        unwatched.has(id.toLowerCase()),
-      );
-      if (requestedUnwatched.length > 0) {
-        throw new ChainReadError("plan_not_watched", "plan is not watched", {
-          status: 422,
-          serverErrorCode: "plan_not_watched",
-          retryable: false,
-          unwatchedPlanIds: requestedUnwatched,
-          watchedPlanIds,
-        });
-      }
       return plans.filter((p) => {
         if (
           query?.planIds &&
@@ -390,7 +354,6 @@ function makeChainReadStub(initial: {
     async getPlan(planId: string, options?: ChainReadFreshnessOptions) {
       guard(options?.minBlock);
       getPlanCalls.push(planId);
-      guardPlan(planId);
       return plans.find((p) => p.planId.toLowerCase() === planId.toLowerCase());
     },
     async getOrderByPlan(
@@ -399,7 +362,6 @@ function makeChainReadStub(initial: {
       options?: ChainReadFreshnessOptions,
     ) {
       guard(options?.minBlock);
-      guardPlan(planId);
       const order = orders.find(
         (o) =>
           o.planId.toLowerCase() === planId.toLowerCase() &&
@@ -888,8 +850,7 @@ beforeAll(async () => {
         ],
       }),
     ],
-    meta: SCOPED_META,
-    unwatchedPlanIds: [PLAN_UNWATCHED],
+    meta: FULL_META,
     maxScannedBlock: 42n,
   });
 
@@ -1149,13 +1110,6 @@ describe("zhixu-store-service Postgres + HTTP integration", () => {
     expect(
       verifyDisclosureMerkleProof(expectedLeaf, receipt.merkleProof!, receipt.anchorRoot!),
     ).toBe(true);
-
-    const unwatchedRes = await fetch(`${baseUrl}/store/plans/${PLAN_UNWATCHED}`);
-    expect(unwatchedRes.status).toBe(422);
-    expect(await unwatchedRes.json()).toMatchObject({
-      error: "plan_not_watched",
-      planId: PLAN_UNWATCHED,
-    });
 
     const behindRes = await fetch(`${baseUrl}/store/plans?minBlock=100`);
     expect(behindRes.status).toBe(503);

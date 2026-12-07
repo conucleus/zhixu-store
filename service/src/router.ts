@@ -190,20 +190,6 @@ function mapChainReadError(error: ChainReadError): StoreApiResponse {
       },
     };
   }
-  if (error.code === "plan_not_watched") {
-    return {
-      status: 422,
-      body: {
-        error: "plan_not_watched",
-        ...(error.planId !== undefined ? { planId: error.planId } : {}),
-        ...(error.unwatchedPlanIds !== undefined
-          ? { unwatchedPlanIds: error.unwatchedPlanIds }
-          : {}),
-        ...(error.watchedPlanIds !== undefined ? { watchedPlanIds: error.watchedPlanIds } : {}),
-        message: redactEndpointErrorMessage(error),
-      },
-    };
-  }
   return {
     status: 503,
     body: {
