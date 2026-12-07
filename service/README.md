@@ -12,7 +12,7 @@
 
 - `GET /healthz`
 - `GET /.well-known/uvp-store`（返回 `@uvp-eth/store-spec` `StoreDiscoveryDocument`：`specVersion: "uvp.store.v1"`、`chainIds`、可选 `complianceAnchorAddress` 与 `capabilities`）
-- `GET /store/suppliers`（未传 `?sids=` 时目录读取锚定本店本地已登记 Profile/KYB 的 SID 列表，按字典序最多返回 500 个本地 SID，本店空目录时返回空列表；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；触发链上披露承诺门禁时返回 403 及结构化 `challenge`）
+- `GET /store/suppliers`（未传 `?sids=` 时目录读取锚定本店本地已登记 Profile/KYB 的 SID 列表，按字典序支持 `?limit=` / `?cursor=` keyset 分页并返回 `nextCursor` / `hasMore`，本店空目录时返回空列表；支持 `?sids=`、`?registrars=`、`?region=`、`?category=`、`?capability=`、`?activeOnly=`、`?planId=&orderId=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；触发链上披露承诺门禁时返回 403 及结构化 `challenge`）
 - `GET /store/suppliers/:sid`（支持 `?registrars=`（上限 100 项）、`?planId=&orderId=`、`?minBlock=`；`public` Profile 免签名返回，私密主体或缺 Profile 时 fail-closed 并落库披露回执；触发链上披露承诺门禁时返回 403 及结构化 `challenge`）
 - `GET /store/suppliers/:sid/disclosure-receipts`（需主体本人签名 `DisclosureRequest`）
 - `GET /store/plans`（支持 `?planIds=`、`?publishers=`、`?attesters=`、`?attestedOnly=`、`?asOf=`、`?region=`、`?category=`、`?capability=`、`?minBlock=`；所有 GET CSV 列表参数上限为 100 项；未传 `?attesters=` 时返回库内全部合法签名 KYZ）
@@ -35,6 +35,7 @@
 - `ZHIXU_STORE_HOST`（默认 `127.0.0.1`）、`ZHIXU_STORE_PORT`（默认 `8789`）。
 - `ZHIXU_STORE_ADMIN_TOKEN_HASHES`（可选，非 `local` 或非 loopback 监听地址启用管理写入时必填）：逗号分隔的 64 位十六进制 SHA-256 哈希；用于校验 `Authorization: Bearer <token>` 或 `x-zhixu-admin-token`，未配置时管理写接口 fail-closed 返回 `403`；所有 `POST` 路由均强制要求 `Content-Type: application/json`。
 - `ZHIXU_STORE_CORS_ALLOWED_ORIGINS`（可选）：逗号分隔的允许 Origin 列表。
+- `ZHIXU_STORE_TRUSTED_PROXY_IPS`（可选）：逗号分隔的可信反向代理 IP 列表（仅匹配来源才采信 `X-Forwarded-For`）。
 - `ZHIXU_STORE_MIGRATIONS_AUTO_RUN`（默认 `false`）：启动时是否自动执行 `@zhixu-store/registry` 迁移。
 - `CHAIN_SERVICES_READ_TIMEOUT_MS`（可选）：读链服务 HTTP 超时毫秒数。
 - `UVP_CHAIN_ID`（可选）：链 ID（未设置时按需经 `/chain/sync-state` 解析；在 `anchor-keeper` 中显式设置时会与 RPC `eth_chainId` 对拍）。
