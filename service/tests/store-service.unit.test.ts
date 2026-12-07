@@ -11,22 +11,34 @@ import {
   type ChainComplianceRevocationsQuery,
   type ChainReadClient,
 } from "@uvp-eth/uvp-client/chain-read";
-import { ConfigError, noopLogger, type Address, type Hex } from "@uvp-eth/service-runtime";
+import {
+  ConfigError,
+  createConcurrencyGate,
+  createSlidingWindowRateLimiter,
+  noopLogger,
+  type Address,
+  type Hex,
+} from "@uvp-eth/service-runtime";
 import { runStoreConformanceSuite } from "@uvp-eth/store-conformance";
 import {
+  UVP_DISCLOSURE_REQUEST_HEADER,
   ZERO_ADDRESS,
   ZERO_BYTES32,
   buildSupplierProfileRecordTypedData,
+  computeZhixuAttestationUid,
+  type StorePlansResponse,
 } from "@uvp-eth/store-spec";
 import type {
   PostgresZhixuRegistryStore,
   SupplierProfileRecord,
   VisibilityPolicyRecord,
+  ZhixuAttestationRecord,
 } from "@zhixu-store/registry";
 import {
   DEFAULT_STORE_SERVICE_PORT,
   RegistryAttestationLimitExceededError,
   authorizeAdminRequest,
+  createStoreApiRouter,
   createViemDisclosureAnchorClient,
   hashAdminToken,
   loadAnchorKeeperConfig,
@@ -712,6 +724,233 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
         report.checks.find((check) => check.id === "disclosure.challenge_or_receipt")?.detail,
       ).toMatch(/HTTP 403 structured challenge/i);
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("filters GET /store/plans?asOf=<T>&attestedOnly=true by historical revocation and attestation effective time", async () => {
+    const chainId = 31337;
+    const asOfIso = "2026-06-01T00:00:00.000Z";
+    const asOfEpochSeconds = Math.floor(Date.parse(asOfIso) / 1000);
+    const revokedAfterAsOf = asOfEpochSeconds + 3600;
+
+    const planRevokedAfterT = b32(0x501);
+    const planRevokedAfterTHash = b32(0x502);
+    const planAttestedAfterT = b32(0x503);
+    const planAttestedAfterTHash = b32(0x504);
+
+    const makeOnChainPlan = (planId: Hex, planHash: Hex) => {
+      const provenance = {
+        chainId,
+        contractAddress: REGISTRY_ADDR,
+        blockNumber: "10",
+        transactionHash: b32(0x599),
+        logIndex: 0,
+      };
+      return {
+        chainId,
+        planId,
+        planHash,
+        stateMachineAddress: REGISTRY_ADDR,
+        hookCount: "1",
+        publisher: addr(0x555),
+        finalized: true,
+        selectorBindings: [],
+        signalCapabilities: [],
+        supplierBindings: [],
+        registeredAt: provenance,
+        updatedAt: provenance,
+        proof: {
+          ...provenance,
+          eventId: "10:0",
+          eventName: "PlanFinalized",
+          args: {},
+        },
+      };
+    };
+
+    const attesterA = addr(0x201);
+    const attesterB = addr(0x202);
+    const attestationRevokedAfterT: ZhixuAttestationRecord = {
+      chainId,
+      planId: planRevokedAfterT,
+      planHash: planRevokedAfterTHash,
+      descriptorHash: ZERO_BYTES32,
+      version: 1,
+      attesterSid: ZERO_BYTES32,
+      attesterName: "CA Alpha",
+      level: "verified",
+      status: "attested",
+      attestedAt: "2026-05-01T00:00:00.000Z",
+      proofHash: b32(0x601),
+      attesterAccount: attesterA,
+      signature: `0x${"ab".repeat(65)}` as Hex,
+      createdAt: "2026-05-01T00:00:00.000Z",
+    };
+    const attestationEffectiveAfterT: ZhixuAttestationRecord = {
+      chainId,
+      planId: planAttestedAfterT,
+      planHash: planAttestedAfterTHash,
+      descriptorHash: ZERO_BYTES32,
+      version: 1,
+      attesterSid: ZERO_BYTES32,
+      attesterName: "CA Beta",
+      level: "verified",
+      status: "attested",
+      attestedAt: "2026-06-02T00:00:00.000Z",
+      proofHash: b32(0x602),
+      attesterAccount: attesterB,
+      signature: `0x${"cd".repeat(65)}` as Hex,
+      createdAt: "2026-05-01T00:00:00.000Z",
+    };
+
+    const revokedUid = computeZhixuAttestationUid({
+      chainId: attestationRevokedAfterT.chainId,
+      planId: attestationRevokedAfterT.planId,
+      planHash: attestationRevokedAfterT.planHash,
+      descriptorHash: attestationRevokedAfterT.descriptorHash,
+      attesterAccount: attestationRevokedAfterT.attesterAccount,
+      version: attestationRevokedAfterT.version,
+      proofHash: attestationRevokedAfterT.proofHash,
+    });
+
+    const router = createStoreApiRouter({
+      registry: {
+        async listLatestZhixuRecords() {
+          return [];
+        },
+        async listZhixuAttestations() {
+          return [attestationRevokedAfterT, attestationEffectiveAfterT];
+        },
+      } as unknown as PostgresZhixuRegistryStore,
+      chainReadClient: {
+        async listPlans() {
+          return [
+            makeOnChainPlan(planRevokedAfterT, planRevokedAfterTHash),
+            makeOnChainPlan(planAttestedAfterT, planAttestedAfterTHash),
+          ];
+        },
+        async listComplianceRevocations() {
+          return {
+            revocations: [
+              {
+                anchorAddress: ANCHOR_ADDR,
+                revoker: attesterA,
+                uid: revokedUid,
+                revokedAt: revokedAfterAsOf,
+              },
+            ],
+          };
+        },
+      } as unknown as ChainReadClient,
+      now: () => new Date("2026-07-01T00:00:00.000Z"),
+    });
+
+    const response = await router.handle({
+      method: "GET",
+      pathname: "/store/plans",
+      query: { asOf: asOfIso, attestedOnly: "true" },
+    });
+
+    expect(response.status).toBe(200);
+    const body = response.body as StorePlansResponse;
+    expect(body.plans.map((plan) => plan.planId)).toEqual([planRevokedAfterT]);
+    expect(body.plans[0]?.attestations).toHaveLength(1);
+    expect(body.plans[0]?.attestations[0]).toMatchObject({
+      attestationUid: revokedUid,
+      status: "attested",
+      onChainRevokedAt: String(revokedAfterAsOf),
+    });
+  });
+
+  it("enforces injected publicReadRateLimiter, publicWriteRateLimiter, and rpcConcurrencyGate with HTTP 429 and retry-after", async () => {
+    let signalInFlight!: () => void;
+    const inFlightEntered = new Promise<void>((resolve) => {
+      signalInFlight = resolve;
+    });
+    let releaseInFlight!: () => void;
+    const inFlightGate = new Promise<void>((resolve) => {
+      releaseInFlight = resolve;
+    });
+    let listPlansCalls = 0;
+
+    const server = await startStoreApiServer({
+      config: {
+        runtimeEnvironment: "local",
+        database: {
+          registryUrl: "postgres://postgres:test@127.0.0.1:5432/postgres",
+          migrationsAutoRun: false,
+        },
+        chainRead: { baseUrl: "http://127.0.0.1:8787" },
+        chain: { chainId: 31337, stageViewDelegateEnabled: false },
+        admin: { tokenHashes: [] },
+        api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
+      },
+      registry: {} as PostgresZhixuRegistryStore,
+      chainReadClient: {
+        async listPlans() {
+          listPlansCalls += 1;
+          if (listPlansCalls === 1) {
+            signalInFlight();
+            await inFlightGate;
+          }
+          return [];
+        },
+      } as unknown as ChainReadClient,
+      publicReadRateLimiter: createSlidingWindowRateLimiter({ maxRequests: 2, windowMs: 60_000 }),
+      publicWriteRateLimiter: createSlidingWindowRateLimiter({ maxRequests: 1, windowMs: 60_000 }),
+      rpcConcurrencyGate: createConcurrencyGate(1),
+      logger: noopLogger,
+    });
+
+    try {
+      const serverAddr = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${serverAddr.port}`;
+
+      const firstRpcReadPromise = fetch(`${baseUrl}/store/plans`, {
+        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: "probe" },
+      });
+      await inFlightEntered;
+
+      const saturatedRpcRead = await fetch(`${baseUrl}/store/plans`, {
+        headers: { [UVP_DISCLOSURE_REQUEST_HEADER]: "probe" },
+      });
+      expect(saturatedRpcRead.status).toBe(429);
+      expect(saturatedRpcRead.headers.get("retry-after")).toBe("1");
+      await expect(saturatedRpcRead.json()).resolves.toMatchObject({
+        error: "rate_limit_exceeded",
+      });
+
+      releaseInFlight();
+      const firstRpcRead = await firstRpcReadPromise;
+      expect(firstRpcRead.status).toBe(200);
+
+      const rateLimitedRead = await fetch(`${baseUrl}/store/plans`);
+      expect(rateLimitedRead.status).toBe(429);
+      expect(rateLimitedRead.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+      await expect(rateLimitedRead.json()).resolves.toMatchObject({
+        error: "rate_limit_exceeded",
+      });
+
+      const firstWrite = await fetch(`${baseUrl}/store/visibility-policies`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(firstWrite.status).toBe(400);
+
+      const rateLimitedWrite = await fetch(`${baseUrl}/store/visibility-policies`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(rateLimitedWrite.status).toBe(429);
+      expect(rateLimitedWrite.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+      await expect(rateLimitedWrite.json()).resolves.toMatchObject({
+        error: "rate_limit_exceeded",
+      });
+    } finally {
+      releaseInFlight();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

@@ -221,6 +221,7 @@ async function listPlansRead(
       entry.preparedAttestations,
       revocationsResult.revokedAtByKey,
       entry.verifiedDescriptor,
+      query.asOf,
     );
     if (
       query.attestedOnly === true &&
@@ -295,6 +296,7 @@ async function getPlanRead(
     preparedAttestations,
     revocationsResult.revokedAtByKey,
     verifiedDescriptor,
+    query.asOf,
   );
   const plan: StorePlanCatalogEntry = {
     ...found,
@@ -691,11 +693,15 @@ function mapZhixuAttestations(
   prepared: readonly PreparedZhixuAttestation[],
   revokedAtByKey: ReadonlyMap<string, number>,
   verifiedDescriptor: StoreZhixuDescriptor | undefined,
+  asOf?: ParsedIsoTimestamp,
 ): readonly StoreZhixuAttestation[] {
   return prepared.map(({ record, attestationUid }): StoreZhixuAttestation => {
     const onChainRevokedAt = revokedAtByKey.get(
       attestationRevocationKey(record.attesterAccount, attestationUid),
     );
+    const revokedAtEffectiveTime =
+      onChainRevokedAt !== undefined &&
+      (asOf === undefined || onChainRevokedAt <= asOf.epochSeconds);
     const descriptorHash = normalizeOptionalNonZeroBytes32(record.descriptorHash);
     const attesterSid = normalizeOptionalNonZeroBytes32(record.attesterSid);
     return {
@@ -715,7 +721,7 @@ function mapZhixuAttestations(
       ...(onChainRevokedAt !== undefined ? { onChainRevokedAt: String(onChainRevokedAt) } : {}),
       attesterName: record.attesterName,
       level: record.level,
-      status: onChainRevokedAt !== undefined ? "revoked" : record.status,
+      status: revokedAtEffectiveTime ? "revoked" : record.status,
       attestedAt: record.attestedAt,
       ...(record.expiresAt ? { expiresAt: record.expiresAt } : {}),
       proofHash: record.proofHash.toLowerCase() as Hex,
@@ -731,6 +737,10 @@ function isAttestationActive(
   effectiveNowMs: number,
 ): boolean {
   if (attestation.status !== "attested") {
+    return false;
+  }
+  const attestedAtMs = Date.parse(attestation.attestedAt);
+  if (Number.isNaN(attestedAtMs) || attestedAtMs > effectiveNowMs) {
     return false;
   }
   if (attestation.expiresAt === undefined) {

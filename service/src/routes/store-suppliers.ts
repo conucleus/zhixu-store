@@ -969,7 +969,7 @@ function buildSupplierProjection(
     registryAddress: onChain.registryAddress,
     sid: onChain.sid,
     account: onChain.account,
-    onChainStatus: onChain ? "active" : "unknown",
+    onChainStatus: "active",
     registeredAt: onChain.registeredAt,
     ...(profile ? { profile } : {}),
     kybAttestations,
@@ -994,12 +994,6 @@ function parseSuppliersQuery(
   const orderContext = parseOptionalOrderContextQuery(query);
   if (!orderContext.ok) {
     return orderContext;
-  }
-
-  if (query?.activeOnly !== undefined && query.activeOnly !== "") {
-    if (query.activeOnly !== "true" && query.activeOnly !== "false") {
-      return invalidQuery("activeOnly must be true or false");
-    }
   }
 
   const sids = parseOptionalBytes32ListQuery(query?.sids, "sids");

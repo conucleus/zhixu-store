@@ -39,8 +39,15 @@ import {
   type DisclosureAnchorStore,
   type RunDisclosureAnchorBatchResult,
 } from "../disclosure-anchor-keeper.js";
+import { redactEndpointErrorMessage } from "../route-context.js";
 
 const DEFAULT_ANCHOR_INTERVAL_MS = 30_000;
+const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 5_000;
+const DEFAULT_RECEIPT_TIMEOUT_MS = 120_000;
+const ADVISORY_LOCK_ACQUIRE_SQL =
+  "SELECT pg_try_advisory_lock(hashtext('zhixu_store_disclosure_anchor_keeper'), $1::int4) AS acquired";
+const ADVISORY_LOCK_RELEASE_SQL =
+  "SELECT pg_advisory_unlock(hashtext('zhixu_store_disclosure_anchor_keeper'), $1::int4)";
 
 export interface AnchorKeeperCliConfig {
   readonly runtimeEnvironment: StoreServiceRuntimeEnv;
@@ -178,7 +185,10 @@ export async function createViemDisclosureAnchorClient(params: {
         functionName: "anchorDisclosureRoot",
         args: [merkleRoot, batchMetaHash],
       });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+      const receipt = await publicClient.waitForTransactionReceipt({
+        hash: txHash,
+        timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
+      });
       if (receipt.status !== "success") {
         throw new Error(`anchorDisclosureRoot transaction reverted: ${txHash}`);
       }
@@ -230,12 +240,87 @@ export async function runAnchorKeeperCli(
   process.once("SIGINT", onSigint);
   process.once("SIGTERM", onSigterm);
 
+  const sleepInterval = async (): Promise<void> => {
+    await new Promise<void>((resolveSleep) => {
+      wakeSleep = resolveSleep;
+      sleepTimer = setTimeout(() => {
+        sleepTimer = undefined;
+        wakeSleep = undefined;
+        resolveSleep();
+      }, config.intervalMs);
+    });
+  };
+
   try {
     let store = options?.store;
     if (!store) {
-      ownedPool = new Pool({ connectionString: config.registryDatabaseUrl });
+      ownedPool = new Pool({
+        connectionString: config.registryDatabaseUrl,
+        connectionTimeoutMillis: DEFAULT_POOL_CONNECTION_TIMEOUT_MS,
+      });
+      ownedPool.on("error", (error: Error) => {
+        logger.error("registry postgres pool error", {
+          message: redactEndpointErrorMessage(error),
+        });
+      });
       store = new PostgresZhixuRegistryStore({ pool: ownedPool });
     }
+
+    const activeStore = store;
+    const advisoryLockPool = ownedPool;
+    const advisoryLockKey = anchorClient.chainId & 0x7fffffff;
+
+    const runOnce = async (): Promise<RunDisclosureAnchorBatchResult | undefined> => {
+      const executeBatch = (): Promise<RunDisclosureAnchorBatchResult> =>
+        runDisclosureAnchorBatch({
+          chainId: anchorClient.chainId,
+          anchorer: anchorClient.anchorerAddress,
+          store: activeStore,
+          anchorRootOnChain: anchorClient.anchorRootOnChain,
+          findAnchoredRootOnChain: anchorClient.findAnchoredRootOnChain,
+          ...(config.batchSize !== undefined ? { batchSize: config.batchSize } : {}),
+        });
+
+      if (!advisoryLockPool) {
+        return executeBatch();
+      }
+
+      const client = await advisoryLockPool.connect();
+      let acquired = false;
+      let unlockFailed = false;
+      let clientErrored = false;
+      const onClientError = (error: Error) => {
+        clientErrored = true;
+        logger.warn("advisory lock Postgres client error", {
+          message: redactEndpointErrorMessage(error),
+        });
+      };
+      client.on("error", onClientError);
+      try {
+        const lockResult = await client.query<{ acquired: boolean }>(ADVISORY_LOCK_ACQUIRE_SQL, [
+          advisoryLockKey,
+        ]);
+        acquired = lockResult.rows[0]?.acquired === true;
+        if (!acquired) {
+          logger.info("disclosure anchor batch skipped: advisory lock held by another instance", {
+            chainId: anchorClient.chainId,
+            anchorer: anchorClient.anchorerAddress,
+          });
+          return undefined;
+        }
+        return await executeBatch();
+      } finally {
+        if (acquired && !clientErrored) {
+          try {
+            await client.query(ADVISORY_LOCK_RELEASE_SQL, [advisoryLockKey]);
+          } catch {
+            unlockFailed = true;
+          }
+        }
+        client.off("error", onClientError);
+        client.release(unlockFailed || clientErrored);
+      }
+    };
 
     const results: RunDisclosureAnchorBatchResult[] = [];
     let lastResult: RunDisclosureAnchorBatchResult | undefined;
@@ -248,14 +333,37 @@ export async function runAnchorKeeperCli(
     });
 
     for (;;) {
-      const batchResult = await runDisclosureAnchorBatch({
-        chainId: anchorClient.chainId,
-        anchorer: anchorClient.anchorerAddress,
-        store,
-        anchorRootOnChain: anchorClient.anchorRootOnChain,
-        findAnchoredRootOnChain: anchorClient.findAnchoredRootOnChain,
-        ...(config.batchSize !== undefined ? { batchSize: config.batchSize } : {}),
-      });
+      let batchResult: RunDisclosureAnchorBatchResult | undefined;
+      try {
+        batchResult = await runOnce();
+      } catch (error) {
+        if (config.once) {
+          throw error;
+        }
+        logger.error("disclosure anchor batch failed", {
+          chainId: anchorClient.chainId,
+          anchorer: anchorClient.anchorerAddress,
+          message: redactEndpointErrorMessage(error),
+        });
+        if (stopping) {
+          break;
+        }
+        await sleepInterval();
+        if (stopping) {
+          break;
+        }
+        continue;
+      }
+      if (batchResult === undefined) {
+        if (config.once || stopping) {
+          break;
+        }
+        await sleepInterval();
+        if (stopping) {
+          break;
+        }
+        continue;
+      }
       if (config.once) {
         results.push(batchResult);
       } else {
@@ -283,14 +391,7 @@ export async function runAnchorKeeperCli(
       }
 
       if (batchResult.anchoredCount === 0) {
-        await new Promise<void>((resolveSleep) => {
-          wakeSleep = resolveSleep;
-          sleepTimer = setTimeout(() => {
-            sleepTimer = undefined;
-            wakeSleep = undefined;
-            resolveSleep();
-          }, config.intervalMs);
-        });
+        await sleepInterval();
         if (stopping) {
           break;
         }
@@ -315,7 +416,7 @@ if (isDirectRun(import.meta.url)) {
   void runAnchorKeeperCli().catch((error: unknown) => {
     const logger = createRedactingLogger(consoleLogger, true);
     logger.error("disclosure anchor keeper failed", {
-      message: error instanceof Error ? error.message : String(error),
+      message: redactEndpointErrorMessage(error),
     });
     process.exit(1);
   });

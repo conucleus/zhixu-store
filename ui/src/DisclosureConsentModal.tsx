@@ -28,12 +28,24 @@ function samePurposeOptions(
   return left.every((value, index) => value === right[index]);
 }
 
+function resolveFallbackPurpose(
+  defaultPurpose: string | undefined,
+  purposeOptions: readonly string[] | undefined,
+): string {
+  if (purposeOptions !== undefined && purposeOptions.length > 0) {
+    return defaultPurpose !== undefined && purposeOptions.includes(defaultPurpose)
+      ? defaultPurpose
+      : purposeOptions[0]!;
+  }
+  return defaultPurpose ?? "";
+}
+
 export function resolveDisclosurePurpose(
   previous: DisclosurePurposeSyncState,
   next: DisclosurePurposeSyncState,
   currentPurpose: string,
 ): string {
-  const fallbackPurpose = next.defaultPurpose ?? next.purposeOptions?.[0] ?? "";
+  const fallbackPurpose = resolveFallbackPurpose(next.defaultPurpose, next.purposeOptions);
   if ((!previous.open && next.open) || previous.defaultPurpose !== next.defaultPurpose) {
     return fallbackPurpose;
   }
@@ -74,7 +86,9 @@ export function DisclosureConsentModal({
   onCancel,
   className,
 }: DisclosureConsentModalProps) {
-  const [purpose, setPurpose] = useState<string>(defaultPurpose ?? purposeOptions?.[0] ?? "");
+  const [purpose, setPurpose] = useState<string>(() =>
+    resolveFallbackPurpose(defaultPurpose, purposeOptions),
+  );
   const prevSyncRef = useRef<DisclosurePurposeSyncState>({
     open,
     defaultPurpose,

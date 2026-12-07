@@ -1,7 +1,8 @@
 // Node HTTP server entrypoint for @zhixu-store/service: wires exclusive
 // PostgresZhixuRegistryStore, HTTP ChainReadClient, optional read-only viem
 // EIP-1271/stageViewDelegate verifiers, authenticated admin write routes,
-// bounded JSON request bodies, CORS, and graceful shutdown.
+// public rate limiting and RPC concurrency gating, bounded JSON request
+// bodies, CORS, and graceful shutdown.
 
 import { randomUUID } from "node:crypto";
 import {
@@ -16,12 +17,19 @@ import { STAGE_VIEWER_AUTHORIZER_ABI } from "@uvp-eth/protocol-bindings";
 import {
   ConfigError,
   consoleLogger,
+  createConcurrencyGate,
   createRedactingLogger,
+  createSlidingWindowRateLimiter,
+  extractClientIp,
   redactSecrets,
   type Address,
+  type ConcurrencyGate,
   type Hex,
   type Logger,
+  type RateLimitDecision,
+  type SlidingWindowRateLimiter,
 } from "@uvp-eth/service-runtime";
+import { UVP_DISCLOSURE_REQUEST_HEADER } from "@uvp-eth/store-spec";
 import {
   createChainReadClient,
   type ChainReadClient,
@@ -52,6 +60,20 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 10_000;
 const MAX_REQUEST_BODY_BYTES = 1_048_576;
+const PUBLIC_STORE_PATH_PREFIX = "/store/";
+const PUBLIC_VISIBILITY_POLICY_PATH = "/store/visibility-policies";
+const DEFAULT_PUBLIC_WRITE_RATE_LIMIT = {
+  maxRequests: 30,
+  windowMs: 60_000,
+} as const;
+const DEFAULT_PUBLIC_READ_RATE_LIMIT = {
+  maxRequests: 120,
+  windowMs: 60_000,
+} as const;
+const DEFAULT_RPC_CONCURRENCY_LIMIT = 16;
+
+const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 5_000;
+const poolEndByServer = new WeakMap<Server, () => Promise<void>>();
 
 interface StageViewDelegateReadClient {
   readContract(args: {
@@ -64,6 +86,7 @@ interface StageViewDelegateReadClient {
 
 function createViemStageViewDelegateChecker(
   publicClient: StageViewDelegateReadClient,
+  logger: Logger,
   timeoutMs = 3_000,
 ): StageViewDelegateChecker {
   return async ({ contractAddress, planId, orderId, stageId, viewerSid }) => {
@@ -84,7 +107,14 @@ function createViemStageViewDelegateChecker(
         }),
       ]);
       return allowed === true;
-    } catch {
+    } catch (error) {
+      logger.warn("stage view delegate check failed", {
+        contractAddress,
+        planId,
+        orderId,
+        stageId,
+        message: redactEndpointErrorMessage(error),
+      });
       return false;
     } finally {
       if (timer !== undefined) {
@@ -100,6 +130,9 @@ export interface StartStoreApiServerOptions {
   readonly chainReadClient?: ChainReadClient;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
+  readonly publicWriteRateLimiter?: SlidingWindowRateLimiter;
+  readonly publicReadRateLimiter?: SlidingWindowRateLimiter;
+  readonly rpcConcurrencyGate?: ConcurrencyGate;
   readonly logger?: Logger;
   readonly now?: () => Date;
 }
@@ -128,7 +161,7 @@ export async function startStoreApiServer(
   const stageViewDelegateChecker =
     options.stageViewDelegateChecker ??
     (config.chain.stageViewDelegateEnabled && publicClient
-      ? createViemStageViewDelegateChecker(publicClient)
+      ? createViemStageViewDelegateChecker(publicClient, logger)
       : undefined);
 
   const chainReadClient =
@@ -146,7 +179,15 @@ export async function startStoreApiServer(
 
   try {
     if (!registry) {
-      registryPool = new Pool({ connectionString: config.database.registryUrl });
+      registryPool = new Pool({
+        connectionString: config.database.registryUrl,
+        connectionTimeoutMillis: DEFAULT_POOL_CONNECTION_TIMEOUT_MS,
+      });
+      registryPool.on("error", (error: Error) => {
+        logger.error("registry postgres pool error", {
+          message: redactEndpointErrorMessage(error),
+        });
+      });
       if (config.database.migrationsAutoRun) {
         await runRegistryMigrations(registryPool);
       }
@@ -188,6 +229,14 @@ export async function startStoreApiServer(
     });
 
     const allowedOrigins = new Set(config.api.corsAllowedOrigins);
+    const publicWriteRateLimiter =
+      options.publicWriteRateLimiter ??
+      createSlidingWindowRateLimiter(DEFAULT_PUBLIC_WRITE_RATE_LIMIT);
+    const publicReadRateLimiter =
+      options.publicReadRateLimiter ??
+      createSlidingWindowRateLimiter(DEFAULT_PUBLIC_READ_RATE_LIMIT);
+    const rpcConcurrencyGate =
+      options.rpcConcurrencyGate ?? createConcurrencyGate(DEFAULT_RPC_CONCURRENCY_LIMIT);
 
     server = createServer((request, response) => {
       const requestId = requestIdFromHeaders(request);
@@ -220,6 +269,30 @@ export async function startStoreApiServer(
         }
 
         const method = request.method ?? "GET";
+        const clientIp = extractClientIp(request);
+        const rateLimitDecision = checkPublicRateLimit(
+          method,
+          url.pathname,
+          clientIp,
+          publicWriteRateLimiter,
+          publicReadRateLimiter,
+        );
+        if (rateLimitDecision && !rateLimitDecision.allowed) {
+          const rejectedResponse = rateLimitExceededResponse(
+            rateLimitDecision.retryAfterSeconds,
+            "too many requests",
+          );
+          const responseBody = sendJsonResponse(response, rejectedResponse, requestId);
+          logger.info("store api request completed", {
+            requestId,
+            method,
+            pathname: url.pathname,
+            status: rejectedResponse.status,
+            ...extractResponseLogFields(redactSecrets(responseBody)),
+          });
+          return;
+        }
+
         let body: unknown;
         if (method === "POST") {
           const parsedBody = await readJsonBody(request, MAX_REQUEST_BODY_BYTES);
@@ -230,22 +303,47 @@ export async function startStoreApiServer(
           body = parsedBody.body;
         }
 
-        const apiResponse = await router.handle({
-          method,
-          pathname: url.pathname,
-          query: Object.fromEntries(url.searchParams),
-          headers: normalizeHeaders(request.headers),
-          ...(body !== undefined ? { body } : {}),
-        });
+        let releaseConcurrency: (() => void) | undefined;
+        if (requiresRpcConcurrencyGate(method, url.pathname, request.headers)) {
+          const acquired = rpcConcurrencyGate.tryAcquire();
+          if (!acquired) {
+            const rejectedResponse = rateLimitExceededResponse(
+              1,
+              "too many concurrent requests",
+            );
+            const responseBody = sendJsonResponse(response, rejectedResponse, requestId);
+            logger.info("store api request completed", {
+              requestId,
+              method,
+              pathname: url.pathname,
+              status: rejectedResponse.status,
+              ...extractResponseLogFields(redactSecrets(responseBody)),
+            });
+            return;
+          }
+          releaseConcurrency = acquired;
+        }
 
-        const responseBody = sendJsonResponse(response, apiResponse, requestId);
-        logger.info("store api request completed", {
-          requestId,
-          method,
-          pathname: url.pathname,
-          status: apiResponse.status,
-          ...extractResponseLogFields(redactSecrets(responseBody)),
-        });
+        try {
+          const apiResponse = await router.handle({
+            method,
+            pathname: url.pathname,
+            query: Object.fromEntries(url.searchParams),
+            headers: normalizeHeaders(request.headers),
+            ...(body !== undefined ? { body } : {}),
+          });
+
+          const responseBody = sendJsonResponse(response, apiResponse, requestId);
+          logger.info("store api request completed", {
+            requestId,
+            method,
+            pathname: url.pathname,
+            status: apiResponse.status,
+            ...extractResponseLogFields(redactSecrets(responseBody)),
+          });
+        } finally {
+          releaseConcurrency?.();
+        }
       })().catch((error: unknown) => {
         const message = redactEndpointErrorMessage(error);
         logger.error("store api request failed", {
@@ -302,10 +400,22 @@ export async function startStoreApiServer(
     throw error;
   }
 
-  server.on("close", () => {
-    if (registryPool) {
-      void registryPool.end();
+  let poolEndPromise: Promise<void> | undefined;
+  const closeRegistryPool = (): Promise<void> => {
+    if (!registryPool) {
+      return Promise.resolve();
     }
+    poolEndPromise ??= registryPool.end().catch((error: unknown) => {
+      logger.warn("failed to close registry postgres pool", {
+        message: redactEndpointErrorMessage(error),
+      });
+    });
+    return poolEndPromise;
+  };
+  poolEndByServer.set(server, closeRegistryPool);
+
+  server.on("close", () => {
+    void closeRegistryPool();
   });
 
   logger.info("zhixu store api server listening", {
@@ -452,7 +562,7 @@ function setCorsHeaders(
   );
   response.setHeader(
     "access-control-expose-headers",
-    "x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by",
+    "retry-after, x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by",
   );
   response.setHeader("access-control-max-age", "86400");
   const origin = request.headers.origin?.trim() ?? "";
@@ -460,6 +570,58 @@ function setCorsHeaders(
     response.setHeader("access-control-allow-origin", origin);
     response.setHeader("vary", "Origin");
   }
+}
+
+function checkPublicRateLimit(
+  method: string,
+  pathname: string,
+  clientIp: string,
+  publicWriteRateLimiter: SlidingWindowRateLimiter,
+  publicReadRateLimiter: SlidingWindowRateLimiter,
+): RateLimitDecision | undefined {
+  if (method === "POST" && pathname === PUBLIC_VISIBILITY_POLICY_PATH) {
+    return publicWriteRateLimiter.check(clientIp);
+  }
+  if (method === "GET" && pathname.startsWith(PUBLIC_STORE_PATH_PREFIX)) {
+    return publicReadRateLimiter.check(clientIp);
+  }
+  return undefined;
+}
+
+function requiresRpcConcurrencyGate(
+  method: string,
+  pathname: string,
+  headers: IncomingMessage["headers"],
+): boolean {
+  if (method === "POST" && pathname === PUBLIC_VISIBILITY_POLICY_PATH) {
+    return true;
+  }
+  if (method === "GET" && pathname.startsWith(PUBLIC_STORE_PATH_PREFIX)) {
+    const disclosureHeader = headers[UVP_DISCLOSURE_REQUEST_HEADER];
+    if (typeof disclosureHeader === "string") {
+      return disclosureHeader.trim().length > 0;
+    }
+    if (Array.isArray(disclosureHeader)) {
+      return disclosureHeader.some((value) => value.trim().length > 0);
+    }
+  }
+  return false;
+}
+
+function rateLimitExceededResponse(
+  retryAfterSeconds: number,
+  message: string,
+): StoreApiResponse {
+  return {
+    status: 429,
+    headers: {
+      "retry-after": String(retryAfterSeconds),
+    },
+    body: {
+      error: "rate_limit_exceeded",
+      message,
+    },
+  };
 }
 
 function normalizeHeaders(
@@ -510,21 +672,28 @@ function jsonReplacer(_key: string, value: unknown): unknown {
 }
 
 function installGracefulShutdown(server: Server): void {
+  const logger = createRedactingLogger(consoleLogger, true);
   let shuttingDown = false;
   const shutdown = (signal: NodeJS.Signals): void => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    consoleLogger.info("zhixu store api server shutting down", { signal });
+    logger.info("zhixu store api server shutting down", { signal });
     const forceExitTimer = setTimeout(() => {
-      consoleLogger.warn("zhixu store api server forced shutdown after timeout", { signal });
+      logger.warn("zhixu store api server forced shutdown after timeout", { signal });
       process.exit(1);
     }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
     forceExitTimer.unref();
     server.close((error) => {
-      clearTimeout(forceExitTimer);
-      process.exit(error ? 1 : 0);
+      void (async () => {
+        const closePool = poolEndByServer.get(server);
+        if (closePool) {
+          await closePool();
+        }
+        clearTimeout(forceExitTimer);
+        process.exit(error ? 1 : 0);
+      })();
     });
     server.closeIdleConnections?.();
   };
@@ -533,7 +702,15 @@ function installGracefulShutdown(server: Server): void {
 }
 
 if (isDirectRun(import.meta.url)) {
-  void startStoreApiServer().then((server) => {
-    installGracefulShutdown(server);
-  });
+  void startStoreApiServer()
+    .then((server) => {
+      installGracefulShutdown(server);
+    })
+    .catch((error: unknown) => {
+      const logger = createRedactingLogger(consoleLogger, true);
+      logger.error("zhixu store api server failed to start", {
+        message: redactEndpointErrorMessage(error),
+      });
+      process.exit(1);
+    });
 }
