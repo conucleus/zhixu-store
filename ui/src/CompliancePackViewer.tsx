@@ -232,13 +232,19 @@ export function CompliancePackViewer({
           : "invalid";
 
   const isPackVerified = verificationStatus === "valid";
-  const chainFactsVerified = proofPackResult?.chainFactsVerified === true;
+  const chainFactsStatus =
+    proofPackResult?.chainFactsStatus ??
+    (proofPackResult?.chainFactsVerified === true ? "verified" : "not_checked");
+  const chainFactsVerified = chainFactsStatus === "verified";
   const trustedCaChecked = proofPackResult?.trustedCaChecked === true;
   const trustedPlanIdSet = new Set(
     trustedCaChecked ? proofPackResult.trustedPlanIds.map((id) => id.toLowerCase()) : [],
   );
   const trustedParticipantSidSet = new Set(
     trustedCaChecked ? proofPackResult.trustedParticipantSids.map((sid) => sid.toLowerCase()) : [],
+  );
+  const contractChipParticipantSidSet = new Set(
+    (proofPackResult?.contractChipParticipantSids ?? []).map((sid) => sid.toLowerCase()),
   );
   const revokedUidSet = new Set(
     (proofPackResult?.onChainRevokedUids ?? []).map((uid) => uid.toLowerCase()),
@@ -316,13 +322,16 @@ export function CompliancePackViewer({
 
         <p
           data-uvp-field="chain-facts-status"
+          data-uvp-chain-facts-status={proofPackResult === undefined ? "not_checked" : chainFactsStatus}
           data-uvp-chain-facts-verified={chainFactsVerified ? "true" : "false"}
         >
           {proofPackResult === undefined
             ? "Public records not checked"
-            : chainFactsVerified
+            : chainFactsStatus === "verified"
               ? "Confirmed against public records"
-              : "Offline check only"}
+              : chainFactsStatus === "failed"
+                ? "Public records verification failed"
+                : "Offline check only"}
         </p>
 
         {verificationErrors.length > 0 ? (
@@ -567,11 +576,13 @@ export function CompliancePackViewer({
       <section data-uvp-section="participants">
         <h3>Participants &amp; credentials</h3>
         {resolvedPack.participants.map((participant) => {
-          const participantTrust = resolveTrust(
-            trustedParticipantSidSet,
-            participant.sid,
-            "Verified",
-          );
+          const isContractChip = contractChipParticipantSidSet.has(participant.sid.toLowerCase());
+          const participantTrust =
+            isPackVerified &&
+            isContractChip &&
+            !trustedParticipantSidSet.has(participant.sid.toLowerCase())
+              ? { status: "trusted" as const, label: "Automated rule contract" }
+              : resolveTrust(trustedParticipantSidSet, participant.sid, "Verified");
           const registrationConfirmed =
             isPackVerified && chainFactsVerified && participant.onChainStatus === "active";
 
