@@ -1,0 +1,3 @@
+{
+  "install": "set -euo pipefail && git config --global --replace-all url.\"https://github.com/\".insteadOf \"git@github.com:\" \"^git@github\\.com:$\" && if [ -n \"${CI_SUBMODULE_TOKEN:-}\" ]; then git config --global --unset-all url.\"https://x-access-token:${CI_SUBMODULE_TOKEN}@github.com/conucleus/frontend-shared\".insteadOf 2>/dev/null || true; git config --global --add url.\"https://x-access-token:${CI_SUBMODULE_TOKEN}@github.com/conucleus/frontend-shared\".insteadOf \"https://github.com/conucleus/frontend-shared\"; git config --global --add url.\"https://x-access-token:${CI_SUBMODULE_TOKEN}@github.com/conucleus/frontend-shared\".insteadOf \"git@github.com:conucleus/frontend-shared\"; fi && git submodule update --init --recursive"
+}
