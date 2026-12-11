@@ -19,7 +19,7 @@
 ## 2. 红线
 
 1. **无许可底层身份与联邦信任正交分离；不做裁定、不存证件原件、不做主观评分。** 链上 `UVPIdentityRegistry` 仅维护无许可的 2 态注册（`unregistered` / `registered`），无链上 registrar 授权或 `pending` 门禁。`ZhixuRecord` 与 `SupplierProfileRecord` 登记 permissionless（登记 ≠ 背书）；`ZhixuAttestationRecord` 与 `SupplierKybAttestationRecord` 只记录独立联邦 CA 签名的 KYZ/KYB 背书摘要（level/status/attestedAt/expiresAt/proofHash/proofUri），由客户端按 CA 白名单与抗投毒语义独立验真，不托管证件原件或审计原件、不做主观信任评分或推荐。
-2. **全链路零 Dock 语义。** 链上 `UVPDockController` 是唯一拓扑真相，Dock 规则校验由应用方自主把关；本组件只承载服务商 KYB 与秩序 KYZ，不登记 Dock 拓扑或 Dock 背书，可见性策略规则（`VisibilityPolicyRule`）同样不包含 `viaDockId`/`dockDirection` 等跨 Dock 字段。
+2. **全链路零 Dock 语义。** 链上 `UVPDockSupplier` 是唯一拓扑真相，Dock 规则校验由应用方自主把关；本组件只承载服务商 KYB 与秩序 KYZ，不登记 Dock 拓扑或 Dock 背书，可见性策略规则（`VisibilityPolicyRule`）同样不包含 `viaDockId`/`dockDirection` 等跨 Dock 字段。
 3. **多商店联邦与客户端拼包，不设中心化证明包服务端。** 服务端不提供 `compliance-proof-packs` 聚合路由；合规证明包由客户端（`@uvp-eth/store-client`）并发聚合链读骨架与多商店资料组装（`assembleMultiStoreComplianceBundle`），并通过可插拔 `FilePayloadVerifier` 与可选 Light-RPC 链事实核验 fail-closed 验真。
 4. **不成为事实来源。** 不解释合约、不裁决真伪、不参与订单授权；只登记签名自述、背书摘要、可见性策略与披露回执。
 5. **不存业务原件。** 只存 descriptor/metadata/proof hash 与 URI；正文、证件原件、密钥、凭据在组件外。

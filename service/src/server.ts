@@ -31,7 +31,10 @@ import {
   type RateLimitDecision,
   type SlidingWindowRateLimiter,
 } from "@uvp-eth/service-runtime";
-import { UVP_DISCLOSURE_REQUEST_HEADER } from "@uvp-eth/store-spec";
+import {
+  UVP_DISCLOSURE_REQUEST_HEADER,
+  isContractRevertError,
+} from "@uvp-eth/store-spec";
 import {
   createChainReadClient,
   type ChainReadClient,
@@ -39,7 +42,6 @@ import {
 import { ZHIXU_ADMIN_TOKEN_HEADER } from "@zhixu-store/contract";
 import {
   createViemEip1271Verifier,
-  isContractRevertError,
   PostgresZhixuRegistryStore,
   runRegistryMigrations,
   type Eip1271SignatureVerifier,

@@ -284,7 +284,13 @@ export async function createViemDisclosureAnchorClient(params: {
       options?.signal?.throwIfAborted();
       try {
         const receipt = await publicClient.getTransactionReceipt({ hash: txHash });
-        return receipt.status === "success" ? "confirmed" : "reverted";
+        if (receipt.status !== "success") {
+          return "reverted";
+        }
+        return receipt.from.toLowerCase() === anchorerAddress.toLowerCase() &&
+          receipt.to?.toLowerCase() === params.complianceAnchorAddress.toLowerCase()
+          ? "confirmed"
+          : "not_found";
       } catch {
         // Receipt not yet available; check whether the transaction is still in mempool.
       }
@@ -308,7 +314,13 @@ export async function createViemDisclosureAnchorClient(params: {
         options?.signal,
       );
       options?.signal?.throwIfAborted();
-      return receipt.status === "success" ? "confirmed" : "reverted";
+      if (receipt.status !== "success") {
+        return "reverted";
+      }
+      return receipt.from.toLowerCase() === anchorerAddress.toLowerCase() &&
+        receipt.to?.toLowerCase() === params.complianceAnchorAddress.toLowerCase()
+        ? "confirmed"
+        : "not_found";
     },
     async anchorRootOnChain(
       merkleRoot: Hex,

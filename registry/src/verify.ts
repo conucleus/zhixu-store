@@ -10,6 +10,7 @@ import {
   buildVisibilityPolicyRecordTypedData,
   buildZhixuAttestationRecordTypedData,
   buildZhixuRecordTypedData,
+  isContractRevertError,
   normalizeDisclosureRequestTypedDataInput,
   type DisclosureRequestTypedDataInput,
   type DisclosureScope
@@ -72,48 +73,6 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
       clearTimeout(timer);
     }
   }
-}
-
-const CONTRACT_REVERT_ERROR_NAMES = new Set([
-  "ContractFunctionRevertedError",
-  "ExecutionRevertedError",
-  "ContractFunctionZeroDataError",
-  "AbiDecodingZeroDataError",
-]);
-
-export function isContractRevertError(error: unknown): boolean {
-  const visited = new Set<unknown>();
-  let current: unknown = error;
-  while (current && typeof current === "object" && !visited.has(current)) {
-    visited.add(current);
-    const record = current as {
-      readonly name?: unknown;
-      readonly code?: unknown;
-      readonly message?: unknown;
-      readonly shortMessage?: unknown;
-      readonly cause?: unknown;
-    };
-    if (typeof record.name === "string" && CONTRACT_REVERT_ERROR_NAMES.has(record.name)) {
-      return true;
-    }
-    if (record.code === 3) {
-      return true;
-    }
-    if (
-      typeof record.shortMessage === "string" &&
-      /execution reverted|returned no data/iu.test(record.shortMessage)
-    ) {
-      return true;
-    }
-    if (
-      typeof record.message === "string" &&
-      /execution reverted|returned no data/iu.test(record.message)
-    ) {
-      return true;
-    }
-    current = record.cause;
-  }
-  return false;
 }
 
 export function createViemEip1271Verifier(

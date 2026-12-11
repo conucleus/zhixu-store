@@ -25,7 +25,7 @@
 
 1. **开源契约单源归 `@uvp-eth/store-spec`，私有管理写契约归 `contract/`。** 公开 `UVPZhixuRegistry/1` EIP-712、`ZhixuDescriptor`、`/.well-known/uvp-store`、403 `challenge` 与 `/store/*` wire DTO/解码器单向从 `@uvp-eth/store-spec` 导入；`@zhixu-store/contract` 仅保留私有 `/admin/store/*` 管理写契约；公开读/验真/拼包客户端单向从 `@uvp-eth/store-client` 导入；Layer 1 链上注册读取单向从 `@uvp-eth/uvp-client/core` 导入。
 2. **无许可底层身份与联邦信任分离；不存证件原件、不做主观评分。** 链上身份仅 2 态（无 registrar/pending 门禁）；`ZhixuRecord` 与 `SupplierProfileRecord` 登记 permissionless（登记 ≠ 背书）；`ZhixuAttestationRecord` 与 `SupplierKybAttestationRecord` 只承载独立联邦 CA 签名的追加式 KYZ/KYB 背书摘要（含 `proofHash`/`proofUri`），不存原件、不做主观评分。
-3. **全链路零 Dock 语义。** 链上 `UVPDockController` 是唯一拓扑真相，Dock 规则校验由应用方自主把关；本仓只管服务商 KYB 与秩序 KYZ，不登记 Dock 拓扑或 Dock 背书，可见性策略规则不含 `viaDockId`/`dockDirection`。
+3. **全链路零 Dock 语义。** 链上 `UVPDockSupplier` 是唯一拓扑真相，Dock 规则校验由应用方自主把关；本仓只管服务商 KYB 与秩序 KYZ，不登记 Dock 拓扑或 Dock 背书，可见性策略规则不含 `viaDockId`/`dockDirection`。
 4. **多商店联邦与客户端拼包。** 服务端不提供 `compliance-proof-packs` 聚合接口；合规证明包由客户端（`@uvp-eth/store-client`）多商店组装，单证核验走可插拔 `FilePayloadVerifier`（无实际字节时标 `unverified_no_content`，绝不轻信预存布尔值），链上事实可由客户端 Light-RPC 独立复核。
 5. **写必须验签。** 任何写路径（含公网发布方自镜像 `POST /store/visibility-policies`）先验 EIP-712 / EIP-1271 签名；签名不符显式失败；只追加、唯一键、重复或违反版本护栏报错，不提供 update/delete；披露回执仅限 `"profile" | "disclosure_receipts"` scope，锚定必须持久化非零 `anchorer`。
 6. **不当事实来源。** 不解释合约、不裁决真伪、不参与订单授权、不做第二身份登记；只存 opaque refs，不存正文/密钥/凭据。

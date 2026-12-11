@@ -1109,17 +1109,30 @@ export class PostgresZhixuRegistryStore {
     input: MarkDisclosureReceiptsPendingAnchorInput
   ): Promise<number> {
     const normalized = normalizeMarkDisclosureReceiptsPendingAnchorInput(input);
-    const result = await this.#query(
-      "markReceiptsPendingAnchor",
-      `UPDATE zhixu_registry_disclosure_receipts
-       SET pending_anchor_root = $1
-       WHERE chain_id = $2
-         AND receipt_id = ANY($3::text[])
-         AND anchor_root IS NULL
-         AND pending_anchor_root IS NULL`,
-      [normalized.anchorRoot, normalized.chainId, normalized.receiptIds]
-    );
-    return result.rowCount ?? 0;
+    return this.#withTransaction("markReceiptsPendingAnchor", async (client) => {
+      const result = await client.query(
+        `UPDATE zhixu_registry_disclosure_receipts
+         SET pending_anchor_root = $1
+         WHERE chain_id = $2
+           AND receipt_id = ANY($3::text[])
+           AND anchor_root IS NULL
+           AND pending_anchor_root IS NULL`,
+        [normalized.anchorRoot, normalized.chainId, normalized.receiptIds]
+      );
+      const updated = result.rowCount ?? 0;
+      if (updated !== normalized.receiptIds.length) {
+        throw new RegistryEntryConflictError(
+          `concurrent anchor batch conflict: expected to mark ${normalized.receiptIds.length} receipts pending, marked ${updated}`,
+          {
+            chainId: normalized.chainId,
+            anchorRoot: normalized.anchorRoot,
+            expectedCount: normalized.receiptIds.length,
+            updatedCount: updated
+          }
+        );
+      }
+      return updated;
+    });
   }
 
   async recordPendingAnchorTxHash(

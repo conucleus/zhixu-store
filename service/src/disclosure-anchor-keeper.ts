@@ -99,6 +99,15 @@ export async function runDisclosureAnchorBatch(
 
   const leaves = unanchored.map((receipt) => receipt.receiptId);
   const tree = buildDisclosureMerkleTree(leaves);
+  if (
+    recoveredPending &&
+    pendingBatch &&
+    tree.root.toLowerCase() !== pendingBatch.anchorRoot.toLowerCase()
+  ) {
+    throw new Error(
+      `recovered pending anchor batch root mismatch: computed ${tree.root}, expected ${pendingBatch.anchorRoot}`,
+    );
+  }
   const batchMetaHash = hashCanonicalJson({
     chainId: params.chainId,
     count: unanchored.length,
@@ -108,11 +117,16 @@ export async function runDisclosureAnchorBatch(
 
   throwIfAborted(params.signal);
   if (!recoveredPending && params.store.markReceiptsPendingAnchor) {
-    await params.store.markReceiptsPendingAnchor({
+    const marked = await params.store.markReceiptsPendingAnchor({
       chainId: params.chainId,
       anchorRoot: tree.root,
       receiptIds: leaves,
     });
+    if (marked !== leaves.length) {
+      throw new Error(
+        `concurrent anchor batch conflict: expected to mark ${leaves.length} receipts pending, marked ${marked}`,
+      );
+    }
   }
 
   throwIfAborted(params.signal);
@@ -122,7 +136,18 @@ export async function runDisclosureAnchorBatch(
     const existing = await params.findAnchoredRootOnChain(tree.root);
     if (existing && existing.anchoredAt > 0) {
       anchored = true;
-      anchorTxHash = existing.transactionHash ?? pendingTxHash;
+      if (existing.transactionHash !== undefined) {
+        anchorTxHash = existing.transactionHash;
+      } else if (pendingTxHash !== undefined && params.waitForPendingTransaction) {
+        throwIfAborted(params.signal);
+        const pendingStatus = await params.waitForPendingTransaction(
+          pendingTxHash,
+          params.signal !== undefined ? { signal: params.signal } : undefined,
+        );
+        if (pendingStatus === "confirmed") {
+          anchorTxHash = pendingTxHash;
+        }
+      }
     }
   }
   if (!anchored && pendingTxHash !== undefined && params.waitForPendingTransaction) {
@@ -147,13 +172,10 @@ export async function runDisclosureAnchorBatch(
   }
   if (!anchored) {
     throwIfAborted(params.signal);
-    const previousPendingTxHash = pendingTxHash;
-    let submittedTxHash: Hex | undefined;
     try {
       anchorTxHash = await params.anchorRootOnChain(tree.root, batchMetaHash, {
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
         onTransactionSubmitted: async (txHash) => {
-          submittedTxHash = txHash;
           pendingTxHash = txHash;
           if (params.store.recordPendingAnchorTxHash) {
             await params.store.recordPendingAnchorTxHash({
@@ -177,10 +199,8 @@ export async function runDisclosureAnchorBatch(
         throw error;
       }
       anchored = true;
-      // Never persist a newly submitted transaction hash that just failed/reverted.
-      anchorTxHash =
-        existing.transactionHash ??
-        (submittedTxHash === undefined ? previousPendingTxHash : undefined);
+      // Never persist an unverified or failed/reverted transaction hash.
+      anchorTxHash = existing.transactionHash;
     }
   }
 

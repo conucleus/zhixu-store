@@ -13,7 +13,6 @@ export {
 } from "./canonical.js";
 export {
   createViemEip1271Verifier,
-  isContractRevertError,
   verifyDisclosureRequestSignature,
   type Eip1271SignatureVerifier,
   type SignatureVerifyOptions,
