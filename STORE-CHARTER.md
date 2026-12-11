@@ -6,12 +6,12 @@
 
 ## 1. 定位
 
-**`zhixu-store` 是遵循开源 `@uvp-eth/store-spec` 规范的独立联邦 Store 实现仓，承载私有管理写契约与客户端、Postgres 数据登记层、只读/披露/策略镜像薄服务与无样式 React UI 原语；不是事实来源，也不是身份登记表或中心化证明包服务端。**
+**`zhixu-store` 是遵循开源 `@uvp-eth/store-spec` 规范的独立联邦 Store 实现仓，承载私有管理写契约与客户端、Postgres 数据登记层与只读/披露/策略镜像薄服务；不是事实来源，也不是身份登记表或中心化证明包服务端。**
 
 | 概念 | 归属 |
 | --- | --- |
-| 开源规范与联邦客户端 | `../uvp-eth`：`@uvp-eth/store-spec`（`UVPZhixuRegistry/1` EIP-712、`uvp.zhixuDescriptor.v1`、`/.well-known/uvp-store`、403 `StoreDisclosureChallenge`、公开 `/store/*` wire DTO 与解码器）、`@uvp-eth/store-client`（联邦读/验真/KYB 信任/多商店拼包）、`@uvp-eth/uvp-client/core`（Layer 1 链上注册读取） |
-| 私有管理写契约与客户端 | `@zhixu-store/contract`（`ZHIXU_ADMIN_TOKEN_HEADER`、4 个私有 `Signed*WireInput`、5 套 `StoreAdmin*` DTO 与解码器）与 `@zhixu-store/client`（`/store-admin` 管理写客户端与托管入驻路由跳转） |
+| 开源规范与联邦客户端 | `../uvp-eth`：`@uvp-eth/store-spec`（`UVPZhixuRegistry/1` EIP-712、`ZhixuDescriptorDocument`、`/.well-known/uvp-store`、Store Portal URL 构造、403 `StoreDisclosureChallenge`、公开 `/store/*` wire DTO 与解码器）、`@uvp-eth/store-client`（联邦读/验真/KYB 信任/多商店拼包/托管 Portal 跳转）、`@uvp-eth/uvp-client/core`（Layer 1 链上注册读取） |
+| 私有管理写契约与客户端 | `@zhixu-store/contract`（`ZHIXU_ADMIN_TOKEN_HEADER`、4 个私有 `Signed*WireInput`、5 套 `StoreAdmin*` DTO 与解码器）与 `@zhixu-store/client`（`/store-admin` 管理写客户端） |
 | 登记对象 | `@zhixu-store/registry`：`ZhixuRecord`、`ZhixuAttestationRecord`、`SupplierProfileRecord`、`SupplierKybAttestationRecord`、`VisibilityPolicyRecord`、`DisclosureReceiptRecord` |
 | 事实来源 | 链上合约与事件（经 `uvp-chain-services` HTTP 只读，客户端可选 Light-RPC 直读复核）；本仓只存自述、签名、联邦 CA 背书摘要、策略、披露回执与 content refs |
 | 可信性与拼包 | 由签名、独立联邦 CA 的 KYB/KYZ 背书摘要与客户端可插拔 `FilePayloadVerifier` / Light-RPC 链事实核验表达；不做裁定、不做主观评分、不提供服务端 `compliance-proof-packs` 聚合 |

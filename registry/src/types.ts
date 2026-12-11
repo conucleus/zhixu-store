@@ -144,6 +144,10 @@ export interface ListLatestSupplierProfilesQuery {
 export interface ListStoreSupplierSidsQuery {
   readonly chainId: number;
   readonly afterSid?: string;
+  readonly region?: string;
+  readonly category?: string;
+  readonly capability?: string;
+  readonly visibility?: SupplierProfileVisibility;
   readonly limit?: number;
 }
 

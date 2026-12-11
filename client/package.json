@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Browser-safe private Zhixu Store admin HTTP client and hosted onboarding redirect/popup helpers; open federated Store read/compliance clients live in @uvp-eth/store-client.",
+  "description": "Browser-safe private Zhixu Store admin HTTP client; open federated Store read/compliance/portal clients live in @uvp-eth/store-client and @uvp-eth/store-spec.",
   "exports": {
     ".": "./src/index.ts",
     "./store-admin": "./src/store-admin/client.ts"

@@ -14,9 +14,10 @@ import {
 import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import { isSha256HexDigest } from "./admin-auth.js";
 
-export type StoreServiceRuntimeEnv = "local" | "testnet" | "staging" | "production";
+export type StoreServiceRuntimeEnv = "local" | "remote";
 
 export const DEFAULT_STORE_SERVICE_PORT = 8789;
+export const CHAIN_SERVICES_READ_TIMEOUT_MS = 10_000;
 
 export interface StoreServiceConfig {
   readonly runtimeEnvironment: StoreServiceRuntimeEnv;
@@ -26,13 +27,11 @@ export interface StoreServiceConfig {
   };
   readonly chainRead: {
     readonly baseUrl: string;
-    readonly timeoutMs?: number;
   };
   readonly chain: {
     readonly chainId?: number;
     readonly rpcUrl?: string;
     readonly complianceAnchorAddress?: Address;
-    readonly stageViewDelegateEnabled: boolean;
   };
   readonly admin: {
     readonly tokenHashes: readonly string[];
@@ -40,6 +39,7 @@ export interface StoreServiceConfig {
   readonly api: {
     readonly host: string;
     readonly port: number;
+    readonly portalUrl?: string;
     readonly corsAllowedOrigins: readonly string[];
     readonly trustedProxyIps?: readonly string[];
   };
@@ -64,10 +64,6 @@ export function loadStoreServiceConfigFromEnv(
     "CHAIN_SERVICES_READ_URL",
     runtimeEnvironment,
   );
-  const chainReadTimeoutMs = parseOptionalPositiveInteger(
-    env,
-    "CHAIN_SERVICES_READ_TIMEOUT_MS",
-  );
   const chainId = parseOptionalPositiveInteger(env, "UVP_CHAIN_ID");
   const rpcUrl = parseOptionalHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment);
   const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
@@ -78,18 +74,9 @@ export function loadStoreServiceConfigFromEnv(
   if (complianceAnchorAddress === ZERO_ADDRESS) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS must not be the zero address");
   }
-  const stageViewDelegateEnabled = parseBoolean(
-    env,
-    "UVP_STAGE_VIEW_DELEGATE_ENABLED",
-    false,
-  );
-  if (stageViewDelegateEnabled && rpcUrl === undefined) {
-    throw new ConfigError(
-      "UVP_RPC_URL is required when UVP_STAGE_VIEW_DELEGATE_ENABLED is true",
-    );
-  }
   const adminTokenHashes = parseAdminTokenHashes(env, "ZHIXU_STORE_ADMIN_TOKEN_HASHES");
   const port = parsePort(env, "ZHIXU_STORE_PORT", DEFAULT_STORE_SERVICE_PORT);
+  const portalUrl = parseOptionalHttpUrl(env, "ZHIXU_STORE_PORTAL_URL", runtimeEnvironment, true);
   const corsAllowedOrigins = [
     ...parseAllowedOrigins(
       optionalEnv(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS"),
@@ -116,13 +103,11 @@ export function loadStoreServiceConfigFromEnv(
     },
     chainRead: {
       baseUrl: chainReadBaseUrl,
-      ...(chainReadTimeoutMs !== undefined ? { timeoutMs: chainReadTimeoutMs } : {}),
     },
     chain: {
       ...(chainId !== undefined ? { chainId } : {}),
       ...(rpcUrl !== undefined ? { rpcUrl } : {}),
       ...(complianceAnchorAddress !== undefined ? { complianceAnchorAddress } : {}),
-      stageViewDelegateEnabled,
     },
     admin: {
       tokenHashes: adminTokenHashes,
@@ -130,6 +115,7 @@ export function loadStoreServiceConfigFromEnv(
     api: {
       host,
       port,
+      ...(portalUrl !== undefined ? { portalUrl } : {}),
       corsAllowedOrigins,
       ...(trustedProxyIps.length > 0 ? { trustedProxyIps } : {}),
     },
@@ -147,17 +133,10 @@ export function optionalEnv(env: ServiceEnv, name: string): string | undefined {
 
 export function parseRuntimeEnv(env: ServiceEnv): StoreServiceRuntimeEnv {
   const raw = optionalEnv(env, "ZHIXU_STORE_RUNTIME_ENV") ?? "local";
-  if (
-    raw === "local" ||
-    raw === "testnet" ||
-    raw === "staging" ||
-    raw === "production"
-  ) {
+  if (raw === "local" || raw === "remote") {
     return raw;
   }
-  throw new ConfigError(
-    "ZHIXU_STORE_RUNTIME_ENV must be local, testnet, staging, or production",
-  );
+  throw new ConfigError("ZHIXU_STORE_RUNTIME_ENV must be local or remote");
 }
 
 export function parseRequiredPostgresUrl(env: ServiceEnv, name: string): string {
@@ -184,13 +163,14 @@ export function parseRequiredHttpUrl(
   return validateHttpEndpointUrl(value, name, runtimeEnvironment, strictEndpoint);
 }
 
-function parseOptionalHttpUrl(
+export function parseOptionalHttpUrl(
   env: ServiceEnv,
   name: string,
   runtimeEnvironment: StoreServiceRuntimeEnv,
+  strictEndpoint = false,
 ): string | undefined {
   const value = optionalEnv(env, name);
-  return value ? validateHttpEndpointUrl(value, name, runtimeEnvironment, false) : undefined;
+  return value ? validateHttpEndpointUrl(value, name, runtimeEnvironment, strictEndpoint) : undefined;
 }
 
 function validateHttpEndpointUrl(

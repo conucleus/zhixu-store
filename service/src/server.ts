@@ -45,6 +45,7 @@ import {
   type Eip1271SignatureVerifier,
 } from "@zhixu-store/registry";
 import {
+  CHAIN_SERVICES_READ_TIMEOUT_MS,
   loadStoreServiceConfigFromEnv,
   type StoreServiceConfig,
 } from "./config.js";
@@ -188,15 +189,6 @@ export async function startStoreApiServer(
   const publicClient = config.chain.rpcUrl
     ? createPublicClient({ transport: http(config.chain.rpcUrl) })
     : undefined;
-  if (
-    config.chain.stageViewDelegateEnabled &&
-    !options.stageViewDelegateChecker &&
-    !publicClient
-  ) {
-    throw new ConfigError(
-      "UVP_RPC_URL is required when UVP_STAGE_VIEW_DELEGATE_ENABLED is true",
-    );
-  }
   if (publicClient && config.chain.chainId !== undefined) {
     const rpcChainId = await publicClient.getChainId();
     if (rpcChainId !== config.chain.chainId) {
@@ -210,17 +202,13 @@ export async function startStoreApiServer(
     (publicClient ? createViemEip1271Verifier(publicClient) : undefined);
   const stageViewDelegateChecker =
     options.stageViewDelegateChecker ??
-    (config.chain.stageViewDelegateEnabled && publicClient
-      ? createViemStageViewDelegateChecker(publicClient, logger)
-      : undefined);
+    (publicClient ? createViemStageViewDelegateChecker(publicClient, logger) : undefined);
 
   const chainReadClient =
     options.chainReadClient ??
     createChainReadClient({
       baseUrl: config.chainRead.baseUrl,
-      ...(config.chainRead.timeoutMs !== undefined
-        ? { timeoutMs: config.chainRead.timeoutMs }
-        : {}),
+      timeoutMs: CHAIN_SERVICES_READ_TIMEOUT_MS,
     });
 
   let registryPool: Pool | undefined;
@@ -276,6 +264,7 @@ export async function startStoreApiServer(
       ...(config.chain.complianceAnchorAddress !== undefined
         ? { complianceAnchorAddress: config.chain.complianceAnchorAddress }
         : {}),
+      ...(config.api.portalUrl !== undefined ? { portalUrl: config.api.portalUrl } : {}),
       ...(eip1271Verifier ? { eip1271Verifier } : {}),
       ...(stageViewDelegateChecker ? { stageViewDelegateChecker } : {}),
       ...(checkHealth ? { checkHealth } : {}),

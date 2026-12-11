@@ -7,7 +7,7 @@
 // finalized on-chain plan state. Store wire DTOs are single-sourced in
 // @uvp-eth/store-spec.
 
-import type { ChainOnChainPlan } from "@uvp-eth/chain-read-contract";
+import type { ChainOnChainPlan, ChainReadMeta } from "@uvp-eth/chain-read-contract";
 import type { Address, Hex } from "@uvp-eth/service-runtime";
 import type { ChainReadFreshnessOptions } from "@uvp-eth/uvp-client/chain-read";
 import {
@@ -24,6 +24,7 @@ import {
 } from "@uvp-eth/store-spec";
 import {
   REGISTRY_DEFAULT_MAX_VISIBILITY_POLICY_VERSIONS,
+  REGISTRY_DEFAULT_QUERY_LIMIT,
   REGISTRY_MAX_QUERY_LIMIT,
   validateVisibilityPolicyRecordInput,
   type SignedVisibilityPolicyRecordInput,
@@ -35,6 +36,7 @@ import {
   DEFAULT_BATCH_CONCURRENCY,
   MAX_QUERY_LIST_ITEMS,
   attestationRevocationKey,
+  buildPagedResponseHeaders,
   chunkArray,
   computeFilteredBatchSize,
   decodePathParameter,
@@ -45,10 +47,12 @@ import {
   matchesCatalogTags,
   methodNotAllowedPost,
   normalizeOptionalNonZeroBytes32,
+  parseBytes32,
   parseBytes32PathParam,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
+  parseOptionalQueryLimit,
   queryBatchesWithBisect,
   readMetaHeaders,
   requireJsonObjectBody,
@@ -80,6 +84,8 @@ interface ParsedPlansQuery extends ParsedPlanDetailQuery {
   readonly category?: string;
   readonly capability?: string;
   readonly attestedOnly?: boolean;
+  readonly limit?: number;
+  readonly cursor?: Hex;
 }
 
 interface PreparedZhixuAttestation {
@@ -145,9 +151,14 @@ async function listPlansRead(
     ...(freshness ?? {}),
   });
 
+  const limit = query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT;
   const candidates = onChainPlans
     .filter((plan) => {
-      if (query.planIds !== undefined && !query.planIds.has(plan.planId.toLowerCase())) {
+      const normalizedPlanId = plan.planId.toLowerCase();
+      if (query.cursor !== undefined && normalizedPlanId <= query.cursor) {
+        return false;
+      }
+      if (query.planIds !== undefined && !query.planIds.has(normalizedPlanId)) {
         return false;
       }
       if (query.publishers !== undefined) {
@@ -160,87 +171,114 @@ async function listPlansRead(
     .sort(comparePlans);
 
   if (candidates.length === 0) {
+    const pagination = { hasMore: false };
+    const headers = buildPagedResponseHeaders(undefined, pagination);
     const response: StorePlansResponse = {
       plans: [],
+      hasMore: false,
     };
-    return { status: 200, body: response };
+    return { status: 200, ...(headers ? { headers } : {}), body: response };
   }
-
-  const [descriptorsByKey, attestationsByKey] = await loadPlanRegistryEnrichment(
-    context,
-    candidates,
-    query.attesters,
-    query,
-  );
 
   const hasDescriptorFilter = Boolean(query.region || query.category || query.capability);
-  const selectedEntries: Array<{
-    readonly plan: ChainOnChainPlan;
-    readonly verifiedDescriptor: StoreZhixuDescriptor | undefined;
-    readonly preparedAttestations: readonly PreparedZhixuAttestation[];
-  }> = [];
-  const revocationTargets: AttestationRevocationLookupTarget[] = [];
+  const hasPostFilter = hasDescriptorFilter || query.attestedOnly === true;
+  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
+  const windowSize = hasPostFilter
+    ? Math.min(Math.max(limit + 1, MAX_QUERY_LIST_ITEMS), REGISTRY_MAX_QUERY_LIMIT)
+    : limit + 1;
+  const matchedPlans: StorePlanCatalogEntry[] = [];
+  let meta: ChainReadMeta | undefined;
 
-  for (const plan of candidates) {
-    const rawDescriptor = plan.publisher
-      ? descriptorsByKey.get(
-          descriptorLookupKey(plan.chainId, plan.planId, plan.planHash, plan.publisher),
-        )
-      : undefined;
-    const verifiedDescriptor = verifyDescriptorAgainstPublisher(rawDescriptor, plan);
-    if (hasDescriptorFilter && !matchesCatalogTags(verifiedDescriptor, query)) {
-      continue;
-    }
+  for (let offset = 0; offset < candidates.length && matchedPlans.length <= limit; offset += windowSize) {
+    const batchCandidates = candidates.slice(offset, offset + windowSize);
+    const [descriptorsByKey, attestationsByKey] = await loadPlanRegistryEnrichment(
+      context,
+      batchCandidates,
+      query.attesters,
+      query,
+    );
 
-    const rawAttestations =
-      attestationsByKey.get(planAttestationKey(plan.chainId, plan.planId, plan.planHash)) ?? [];
-    const preparedAttestations = prepareZhixuAttestations(rawAttestations);
-    for (const item of preparedAttestations) {
-      revocationTargets.push({
-        revoker: item.record.attesterAccount.toLowerCase() as Address,
-        uid: item.attestationUid,
+    const selectedEntries: Array<{
+      readonly plan: ChainOnChainPlan;
+      readonly verifiedDescriptor: StoreZhixuDescriptor | undefined;
+      readonly preparedAttestations: readonly PreparedZhixuAttestation[];
+    }> = [];
+    const revocationTargets: AttestationRevocationLookupTarget[] = [];
+
+    for (const plan of batchCandidates) {
+      const rawDescriptor = plan.publisher
+        ? descriptorsByKey.get(
+            descriptorLookupKey(plan.chainId, plan.planId, plan.planHash, plan.publisher),
+          )
+        : undefined;
+      const verifiedDescriptor = verifyDescriptorAgainstPublisher(rawDescriptor, plan);
+      if (hasDescriptorFilter && !matchesCatalogTags(verifiedDescriptor, query)) {
+        continue;
+      }
+
+      const rawAttestations =
+        attestationsByKey.get(planAttestationKey(plan.chainId, plan.planId, plan.planHash)) ?? [];
+      const preparedAttestations = prepareZhixuAttestations(rawAttestations);
+      for (const item of preparedAttestations) {
+        revocationTargets.push({
+          revoker: item.record.attesterAccount.toLowerCase() as Address,
+          uid: item.attestationUid,
+        });
+      }
+      selectedEntries.push({
+        plan,
+        verifiedDescriptor,
+        preparedAttestations,
       });
     }
-    selectedEntries.push({
-      plan,
-      verifiedDescriptor,
-      preparedAttestations,
-    });
-  }
 
-  const revocationsResult = await lookupAttestationRevocations(
-    context.chainReadClient,
-    revocationTargets,
-    freshness,
-  );
-
-  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
-  const plans: StorePlanCatalogEntry[] = [];
-  for (const entry of selectedEntries) {
-    const attestations = mapZhixuAttestations(
-      entry.preparedAttestations,
-      revocationsResult.revokedAtByKey,
-      entry.verifiedDescriptor,
-      query.asOf,
+    const revocationsResult = await lookupAttestationRevocations(
+      context.chainReadClient,
+      revocationTargets,
+      freshness,
     );
-    if (
-      query.attestedOnly === true &&
-      !attestations.some((attestation) => isAttestationActive(attestation, effectiveNowMs))
-    ) {
-      continue;
+    if (revocationsResult.meta && !meta) {
+      meta = revocationsResult.meta;
     }
 
-    plans.push({
-      ...entry.plan,
-      ...(entry.verifiedDescriptor !== undefined ? { descriptor: entry.verifiedDescriptor } : {}),
-      attestations,
-    });
+    for (const entry of selectedEntries) {
+      const attestations = mapZhixuAttestations(
+        entry.preparedAttestations,
+        revocationsResult.revokedAtByKey,
+        entry.verifiedDescriptor,
+        query.asOf,
+      );
+      if (
+        query.attestedOnly === true &&
+        !attestations.some((attestation) => isAttestationActive(attestation, effectiveNowMs))
+      ) {
+        continue;
+      }
+
+      matchedPlans.push({
+        ...entry.plan,
+        ...(entry.verifiedDescriptor !== undefined ? { descriptor: entry.verifiedDescriptor } : {}),
+        attestations,
+      });
+      if (matchedPlans.length > limit) {
+        break;
+      }
+    }
   }
 
-  const meta = revocationsResult.meta;
-  const headers = readMetaHeaders(meta);
+  const hasMore = matchedPlans.length > limit;
+  const plans = hasMore ? matchedPlans.slice(0, limit) : matchedPlans;
+  const nextCursor =
+    hasMore && plans.length > 0 ? (plans[plans.length - 1]!.planId.toLowerCase() as Hex) : undefined;
+  const pagination = {
+    hasMore,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
+  };
+  const headers = buildPagedResponseHeaders(meta, pagination);
   const response: StorePlansResponse = {
     plans,
+    hasMore,
+    ...(nextCursor !== undefined ? { nextCursor } : {}),
     ...(meta ? { meta } : {}),
   };
   return { status: 200, ...(headers ? { headers } : {}), body: response };
@@ -784,6 +822,21 @@ function parsePlansQuery(
     attestedOnly = query.attestedOnly === "true";
   }
 
+  const parsedLimit = parseOptionalQueryLimit(query?.limit);
+  if (!parsedLimit.ok) {
+    return parsedLimit;
+  }
+
+  const rawCursor = trimmedOptional(query?.cursor);
+  let cursor: Hex | undefined;
+  if (rawCursor !== undefined) {
+    const parsedCursor = parseBytes32(rawCursor, "cursor");
+    if (!parsedCursor) {
+      return invalidQuery("cursor must be a 32-byte hex planId");
+    }
+    cursor = parsedCursor;
+  }
+
   const region = trimmedOptional(query?.region);
   const category = trimmedOptional(query?.category);
   const capability = trimmedOptional(query?.capability);
@@ -798,6 +851,8 @@ function parsePlansQuery(
       ...(category !== undefined ? { category } : {}),
       ...(capability !== undefined ? { capability } : {}),
       ...(attestedOnly !== undefined ? { attestedOnly } : {}),
+      ...(parsedLimit.value !== undefined ? { limit: parsedLimit.value } : {}),
+      ...(cursor !== undefined ? { cursor } : {}),
     },
   };
 }

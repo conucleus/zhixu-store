@@ -4,7 +4,14 @@
 // runDisclosureAnchorBatch in one-shot (--once) or polling (--interval-ms) mode.
 
 import { Pool } from "pg";
-import { createPublicClient, createWalletClient, defineChain, http } from "viem";
+import {
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
+  createPublicClient,
+  createWalletClient,
+  defineChain,
+  http,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { COMPLIANCE_ANCHOR_ABI } from "@uvp-eth/protocol-bindings";
 import {
@@ -21,11 +28,17 @@ import {
 } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import {
+  createChainReadClient,
+  type ChainReadClient,
+} from "@uvp-eth/uvp-client/chain-read";
+import {
   PostgresZhixuRegistryStore,
   REGISTRY_MAX_QUERY_LIMIT,
 } from "@zhixu-store/registry";
 import {
+  CHAIN_SERVICES_READ_TIMEOUT_MS,
   optionalEnv,
+  parseOptionalHttpUrl,
   parseOptionalPositiveInteger,
   parsePositiveSafeInteger,
   parseRequiredHttpUrl,
@@ -47,6 +60,7 @@ const DEFAULT_POOL_CONNECTION_TIMEOUT_MS = 5_000;
 const DEFAULT_POOL_STATEMENT_TIMEOUT_MS = 30_000;
 const DEFAULT_POOL_QUERY_TIMEOUT_MS = 30_000;
 const DEFAULT_RECEIPT_TIMEOUT_MS = 120_000;
+const DEFAULT_LOG_LOOKBACK_BLOCKS = 10_000n;
 const ADVISORY_LOCK_ACQUIRE_SQL =
   "SELECT pg_try_advisory_lock(hashtext('zhixu_store_disclosure_anchor_keeper'), $1::int4) AS acquired";
 const ADVISORY_LOCK_RELEASE_SQL =
@@ -56,6 +70,7 @@ export interface AnchorKeeperCliConfig {
   readonly runtimeEnvironment: StoreServiceRuntimeEnv;
   readonly registryDatabaseUrl: string;
   readonly rpcUrl: string;
+  readonly chainReadBaseUrl?: string;
   readonly complianceAnchorAddress: Address;
   readonly anchorerPrivateKey: Hex;
   readonly chainId?: number;
@@ -71,6 +86,12 @@ export function loadAnchorKeeperConfig(
   const runtimeEnvironment = parseRuntimeEnv(env);
   const registryDatabaseUrl = parseRequiredPostgresUrl(env, "ZHIXU_REGISTRY_DATABASE_URL");
   const rpcUrl = parseRequiredHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment, false);
+  const chainReadBaseUrl = parseOptionalHttpUrl(
+    env,
+    "CHAIN_SERVICES_READ_URL",
+    runtimeEnvironment,
+    true,
+  );
   const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
   if (!rawAnchorAddress) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS is required");
@@ -120,6 +141,7 @@ export function loadAnchorKeeperConfig(
     runtimeEnvironment,
     registryDatabaseUrl,
     rpcUrl,
+    ...(chainReadBaseUrl !== undefined ? { chainReadBaseUrl } : {}),
     complianceAnchorAddress,
     anchorerPrivateKey,
     ...(chainId !== undefined ? { chainId } : {}),
@@ -151,8 +173,10 @@ export async function createViemDisclosureAnchorClient(params: {
   readonly complianceAnchorAddress: Address;
   readonly anchorerPrivateKey: Hex;
   readonly chainId?: number;
+  readonly chainReadClient?: ChainReadClient;
 }): Promise<ViemDisclosureAnchorClient> {
   const account = privateKeyToAccount(params.anchorerPrivateKey);
+  const anchorerAddress = account.address.toLowerCase() as Address;
   const publicClient = createPublicClient({ transport: http(params.rpcUrl) });
   const rpcChainId = await publicClient.getChainId();
   if (params.chainId !== undefined && params.chainId !== rpcChainId) {
@@ -173,9 +197,69 @@ export async function createViemDisclosureAnchorClient(params: {
     transport: http(params.rpcUrl),
   });
 
+  const lookupAnchoredRootTxHash = async (merkleRoot: Hex): Promise<Hex | undefined> => {
+    const normalizedRoot = merkleRoot.toLowerCase() as Hex;
+    if (params.chainReadClient) {
+      try {
+        const indexed = await params.chainReadClient.listComplianceAnchoredRoots({
+          anchorers: [anchorerAddress],
+          roots: [normalizedRoot],
+          limit: 1,
+        });
+        const match = indexed.roots.find(
+          (entry) =>
+            entry.anchorer.toLowerCase() === anchorerAddress &&
+            entry.merkleRoot.toLowerCase() === normalizedRoot,
+        );
+        if (match?.transactionHash) {
+          return match.transactionHash.toLowerCase() as Hex;
+        }
+      } catch {
+        // Fall through to direct RPC event log lookup when chain-read is unavailable.
+      }
+    }
+
+    const queryEventWindow = async (
+      fromBlock: bigint,
+      toBlock: bigint | "latest",
+    ): Promise<Hex | undefined> => {
+      const logs = await publicClient.getContractEvents({
+        address: params.complianceAnchorAddress,
+        abi: COMPLIANCE_ANCHOR_ABI,
+        eventName: "DisclosureRootAnchored",
+        args: {
+          merkleRoot: normalizedRoot,
+          anchorer: account.address,
+        },
+        fromBlock,
+        toBlock,
+      });
+      const txHash = logs[logs.length - 1]?.transactionHash;
+      return txHash ? (txHash.toLowerCase() as Hex) : undefined;
+    };
+
+    try {
+      const latestBlock = await publicClient.getBlockNumber();
+      const recentFromBlock =
+        latestBlock > DEFAULT_LOG_LOOKBACK_BLOCKS
+          ? latestBlock - DEFAULT_LOG_LOOKBACK_BLOCKS
+          : 0n;
+      const recentTxHash = await queryEventWindow(recentFromBlock, "latest");
+      if (recentTxHash) {
+        return recentTxHash;
+      }
+      if (recentFromBlock > 0n) {
+        return await queryEventWindow(0n, recentFromBlock - 1n);
+      }
+    } catch {
+      // Best-effort log lookup: avoid blocking crash recovery if RPC refuses log scan.
+    }
+    return undefined;
+  };
+
   return {
     chainId,
-    anchorerAddress: account.address.toLowerCase() as Address,
+    anchorerAddress,
     async findAnchoredRootOnChain(merkleRoot: Hex): Promise<AnchoredRootOnChainInfo | undefined> {
       const rawAnchoredAt = await publicClient.readContract({
         address: params.complianceAnchorAddress,
@@ -187,7 +271,11 @@ export async function createViemDisclosureAnchorClient(params: {
       if (!Number.isSafeInteger(anchoredAt) || anchoredAt <= 0) {
         return undefined;
       }
-      return { anchoredAt };
+      const transactionHash = await lookupAnchoredRootTxHash(merkleRoot);
+      return {
+        anchoredAt,
+        ...(transactionHash !== undefined ? { transactionHash } : {}),
+      };
     },
     async waitForPendingTransaction(
       txHash: Hex,
@@ -203,8 +291,14 @@ export async function createViemDisclosureAnchorClient(params: {
       options?.signal?.throwIfAborted();
       try {
         await publicClient.getTransaction({ hash: txHash });
-      } catch {
-        return "not_found";
+      } catch (error) {
+        if (
+          error instanceof TransactionNotFoundError ||
+          error instanceof TransactionReceiptNotFoundError
+        ) {
+          return "not_found";
+        }
+        throw error;
       }
       const receipt = await raceWithAbort(
         publicClient.waitForTransactionReceipt({
@@ -268,6 +362,12 @@ export async function runAnchorKeeperCli(
 ): Promise<readonly RunDisclosureAnchorBatchResult[]> {
   const config = loadAnchorKeeperConfig(options?.env, options?.argv);
   const logger = createRedactingLogger(options?.logger ?? consoleLogger, true);
+  const chainReadClient = config.chainReadBaseUrl
+    ? createChainReadClient({
+        baseUrl: config.chainReadBaseUrl,
+        timeoutMs: CHAIN_SERVICES_READ_TIMEOUT_MS,
+      })
+    : undefined;
   const anchorClient =
     options?.anchorClient ??
     (await createViemDisclosureAnchorClient({
@@ -275,6 +375,7 @@ export async function runAnchorKeeperCli(
       complianceAnchorAddress: config.complianceAnchorAddress,
       anchorerPrivateKey: config.anchorerPrivateKey,
       ...(config.chainId !== undefined ? { chainId: config.chainId } : {}),
+      ...(chainReadClient ? { chainReadClient } : {}),
     }));
 
   let ownedPool: Pool | undefined;

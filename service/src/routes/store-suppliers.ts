@@ -43,6 +43,7 @@ import {
   DEFAULT_BATCH_CONCURRENCY,
   MAX_QUERY_LIST_ITEMS,
   attestationRevocationKey,
+  buildPagedResponseHeaders,
   chunkArray,
   computeFilteredBatchSize,
   decodePathParameter,
@@ -58,6 +59,7 @@ import {
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
+  parseOptionalQueryLimit,
   queryBatchesWithBisect,
   readApiHeader,
   readMetaHeaders,
@@ -157,6 +159,11 @@ async function listSuppliersRead(
   let candidates: readonly ChainOnChainSupplier[];
   let contextOrderResp: Awaited<typeof orderRespPromise>;
   let pagination: { readonly hasMore: boolean; readonly nextCursor?: Hex } | undefined;
+  const hasDisclosureHeader =
+    readApiHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
+  const hasProfileFilter = Boolean(
+    parsed.query.region || parsed.query.category || parsed.query.capability,
+  );
 
   if (parsed.query.sids !== undefined) {
     [candidates, contextOrderResp] = await Promise.all([
@@ -169,20 +176,18 @@ async function listSuppliersRead(
     const sidQuery = {
       chainId: resolvedChainId,
       ...(parsed.query.cursor !== undefined ? { afterSid: parsed.query.cursor } : {}),
+      ...(parsed.query.region !== undefined ? { region: parsed.query.region } : {}),
+      ...(parsed.query.category !== undefined ? { category: parsed.query.category } : {}),
+      ...(parsed.query.capability !== undefined ? { capability: parsed.query.capability } : {}),
+      ...(hasProfileFilter ? { visibility: "public" as const } : {}),
       limit: parsed.query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT,
     };
-    let storeSids: readonly Hex[];
-    if (typeof context.registry.listStoreSupplierSidsPage === "function") {
-      const page = await context.registry.listStoreSupplierSidsPage(sidQuery);
-      storeSids = page.sids;
-      pagination = {
-        hasMore: page.hasMore,
-        ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
-      };
-    } else {
-      storeSids = await context.registry.listStoreSupplierSids(sidQuery);
-      pagination = { hasMore: false };
-    }
+    const page = await context.registry.listStoreSupplierSidsPage(sidQuery);
+    const storeSids = page.sids;
+    pagination = {
+      hasMore: page.hasMore,
+      ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+    };
     candidates =
       storeSids.length > 0
         ? await lookupSuppliersBySids(context.chainReadClient, storeSids, freshness)
@@ -190,8 +195,6 @@ async function listSuppliersRead(
   }
 
   const contextOrder = contextOrderResp?.order;
-  const hasDisclosureHeader =
-    readApiHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
   const chainId =
     resolvedChainId ??
     (candidates.length > 0 || contextOrder?.chainId !== undefined || hasDisclosureHeader
@@ -216,11 +219,8 @@ async function listSuppliersRead(
 
   if (candidates.length === 0) {
     const meta = contextOrderResp?.meta;
-    const headers = buildSuppliersResponseHeaders(meta, pagination);
-    const response: StoreSuppliersResponse & {
-      readonly hasMore?: boolean;
-      readonly nextCursor?: Hex;
-    } = {
+    const headers = buildPagedResponseHeaders(meta, pagination);
+    const response: StoreSuppliersResponse = {
       suppliers: [],
       ...(pagination !== undefined ? { hasMore: pagination.hasMore } : {}),
       ...(pagination?.nextCursor !== undefined ? { nextCursor: pagination.nextCursor } : {}),
@@ -248,9 +248,6 @@ async function listSuppliersRead(
     ),
   ]);
 
-  const hasProfileFilter = Boolean(
-    parsed.query.region || parsed.query.category || parsed.query.capability,
-  );
   const disclosedPrivateSids: string[] = [];
   const selectedEntries: Array<{
     readonly onChain: ChainOnChainSupplier;
@@ -342,11 +339,8 @@ async function listSuppliersRead(
     return disclosed.response;
   }
 
-  const headers = buildSuppliersResponseHeaders(disclosed.meta, pagination);
-  const response: StoreSuppliersResponse & {
-    readonly hasMore?: boolean;
-    readonly nextCursor?: Hex;
-  } = {
+  const headers = buildPagedResponseHeaders(disclosed.meta, pagination);
+  const response: StoreSuppliersResponse = {
     suppliers,
     ...(pagination !== undefined ? { hasMore: pagination.hasMore } : {}),
     ...(pagination?.nextCursor !== undefined ? { nextCursor: pagination.nextCursor } : {}),
@@ -526,18 +520,11 @@ async function supplierDisclosureReceiptsRead(
   }
   const freshness = parsedMinBlock.freshness;
 
-  const rawLimit = request.query?.limit?.trim();
-  let limit: number | undefined;
-  if (rawLimit !== undefined && rawLimit !== "") {
-    if (!/^[1-9]\d*$/u.test(rawLimit) || !Number.isSafeInteger(Number(rawLimit))) {
-      return invalidQuery("limit must be a positive integer").response;
-    }
-    const parsedLimit = Number(rawLimit);
-    if (parsedLimit > REGISTRY_MAX_QUERY_LIMIT) {
-      return invalidQuery(`limit must not exceed ${REGISTRY_MAX_QUERY_LIMIT}`).response;
-    }
-    limit = parsedLimit;
+  const parsedLimit = parseOptionalQueryLimit(request.query?.limit);
+  if (!parsedLimit.ok) {
+    return parsedLimit.response;
   }
+  const limit = parsedLimit.value;
 
   const onChain = await context.chainReadClient.getSupplier(sid, freshness);
   const chainId = await resolveRouteChainId(context, onChain?.chainId);
@@ -1008,21 +995,6 @@ function buildSupplierProjection(
   };
 }
 
-function buildSuppliersResponseHeaders(
-  meta: ChainReadMeta | undefined,
-  pagination: { readonly hasMore: boolean; readonly nextCursor?: Hex } | undefined,
-): Readonly<Record<string, string>> | undefined {
-  const metaHeaders = readMetaHeaders(meta);
-  if (!metaHeaders && !pagination) {
-    return undefined;
-  }
-  return {
-    ...(metaHeaders ?? {}),
-    ...(pagination !== undefined ? { "x-uvp-has-more": String(pagination.hasMore) } : {}),
-    ...(pagination?.nextCursor !== undefined ? { "x-uvp-next-cursor": pagination.nextCursor } : {}),
-  };
-}
-
 interface ParsedSuppliersQuery {
   readonly sids?: readonly Hex[];
   readonly registrars?: readonly Address[];
@@ -1055,22 +1027,11 @@ function parseSuppliersQuery(
     return registrars;
   }
 
-  const rawLimit = trimmedOptional(query?.limit);
-  let limit: number | undefined;
-  if (rawLimit !== undefined) {
-    if (!/^[1-9]\d*$/u.test(rawLimit)) {
-      return invalidQuery(`limit must be an integer between 1 and ${REGISTRY_MAX_QUERY_LIMIT}`);
-    }
-    const parsedLimit = Number(rawLimit);
-    if (
-      !Number.isSafeInteger(parsedLimit) ||
-      parsedLimit < 1 ||
-      parsedLimit > REGISTRY_MAX_QUERY_LIMIT
-    ) {
-      return invalidQuery(`limit must be an integer between 1 and ${REGISTRY_MAX_QUERY_LIMIT}`);
-    }
-    limit = parsedLimit;
+  const parsedLimit = parseOptionalQueryLimit(query?.limit);
+  if (!parsedLimit.ok) {
+    return parsedLimit;
   }
+  const limit = parsedLimit.value;
 
   const rawCursor = trimmedOptional(query?.cursor);
   let cursor: Hex | undefined;

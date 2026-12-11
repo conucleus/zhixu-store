@@ -3,4 +3,3 @@ packages:
   - "registry"
   - "service"
   - "client"
-  - "ui"

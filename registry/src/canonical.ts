@@ -288,17 +288,39 @@ export function normalizeListLatestSupplierProfilesQuery(query: ListLatestSuppli
 
 export function normalizeListStoreSupplierSidsQuery(
   query: ListStoreSupplierSidsQuery
-): { readonly chainId: number; readonly afterSid?: Hex; readonly limit: number } {
+): {
+  readonly chainId: number;
+  readonly afterSid?: Hex;
+  readonly region?: string;
+  readonly category?: string;
+  readonly capability?: string;
+  readonly visibility?: SupplierProfileVisibility;
+  readonly limit: number;
+} {
   return asRegistryValidation(() => {
     const chainId = normalizeZhixuRegistryChainId(query.chainId);
     const afterSid =
       query.afterSid !== undefined
         ? normalizeZhixuRegistryBytes32(query.afterSid, "afterSid")
         : undefined;
+    const region = optionalFilterText(query.region, "region");
+    const category = optionalFilterText(query.category, "category");
+    const capability = optionalFilterText(query.capability, "capability");
+    assertTextBounds(region, "region");
+    assertTextBounds(category, "category");
+    assertTextBounds(capability, "capability");
+    const visibility =
+      query.visibility !== undefined
+        ? normalizeSupplierProfileVisibility(query.visibility)
+        : undefined;
     const limit = normalizeQueryLimit(query.limit);
     return {
       chainId,
       ...(afterSid !== undefined ? { afterSid } : {}),
+      ...(region !== undefined ? { region } : {}),
+      ...(category !== undefined ? { category } : {}),
+      ...(capability !== undefined ? { capability } : {}),
+      ...(visibility !== undefined ? { visibility } : {}),
       limit,
     };
   });

@@ -72,6 +72,7 @@ export interface StoreRouteContext {
   readonly adminAuth: AdminAuthPolicy;
   readonly fallbackChainId?: number;
   readonly complianceAnchorAddress?: Address;
+  readonly portalUrl?: string;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
@@ -453,6 +454,41 @@ export function parseMinBlockQuery(
     return invalidQuery("minBlock must be a non-negative integer");
   }
   return { ok: true, freshness: { minBlock: BigInt(raw) } };
+}
+
+export function parseOptionalQueryLimit(
+  raw: string | undefined,
+  maxLimit = REGISTRY_MAX_QUERY_LIMIT,
+):
+  | { readonly ok: true; readonly value?: number }
+  | { readonly ok: false; readonly response: StoreApiResponse } {
+  const trimmed = trimmedOptional(raw);
+  if (trimmed === undefined) {
+    return { ok: true };
+  }
+  if (!/^[1-9]\d*$/u.test(trimmed)) {
+    return invalidQuery(`limit must be an integer between 1 and ${maxLimit}`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxLimit) {
+    return invalidQuery(`limit must be an integer between 1 and ${maxLimit}`);
+  }
+  return { ok: true, value: parsed };
+}
+
+export function buildPagedResponseHeaders(
+  meta: ChainReadMeta | undefined,
+  pagination: { readonly hasMore: boolean; readonly nextCursor?: Hex } | undefined,
+): Readonly<Record<string, string>> | undefined {
+  const metaHeaders = readMetaHeaders(meta);
+  if (!metaHeaders && !pagination) {
+    return undefined;
+  }
+  return {
+    ...(metaHeaders ?? {}),
+    ...(pagination !== undefined ? { "x-uvp-has-more": String(pagination.hasMore) } : {}),
+    ...(pagination?.nextCursor !== undefined ? { "x-uvp-next-cursor": pagination.nextCursor } : {}),
+  };
 }
 
 export function readMetaHeaders(

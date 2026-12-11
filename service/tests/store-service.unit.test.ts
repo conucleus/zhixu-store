@@ -75,17 +75,17 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       loadStoreServiceConfigFromEnv({
         ZHIXU_REGISTRY_DATABASE_URL: "postgres://postgres:test@127.0.0.1:5432/postgres",
         CHAIN_SERVICES_READ_URL: "http://chain.example.com",
-        ZHIXU_STORE_RUNTIME_ENV: "production",
+        ZHIXU_STORE_RUNTIME_ENV: "remote",
       }),
-    ).toThrow(/https in production/i);
+    ).toThrow(/https in remote/i);
 
     expect(() =>
       loadStoreServiceConfigFromEnv({
         ZHIXU_REGISTRY_DATABASE_URL: "postgres://postgres:test@127.0.0.1:5432/postgres",
         CHAIN_SERVICES_READ_URL: "http://chain.local:8787",
-        ZHIXU_STORE_RUNTIME_ENV: "production",
+        ZHIXU_STORE_RUNTIME_ENV: "remote",
       }),
-    ).toThrow(/https in production/i);
+    ).toThrow(/https in remote/i);
 
     const defaultCfg = loadStoreServiceConfigFromEnv({
       ZHIXU_REGISTRY_DATABASE_URL: "postgresql://postgres:test@127.0.0.1:5432/postgres",
@@ -110,52 +110,23 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       }),
     ).toThrow(/ZHIXU_STORE_RUNTIME_ENV must be explicitly set/i);
 
-    expect(() =>
-      loadStoreServiceConfigFromEnv({
-        ZHIXU_REGISTRY_DATABASE_URL: "postgres://postgres:test@127.0.0.1:5432/postgres",
-        CHAIN_SERVICES_READ_URL: "http://127.0.0.1:8787",
-        UVP_STAGE_VIEW_DELEGATE_ENABLED: "true",
-      }),
-    ).toThrow(/UVP_RPC_URL is required/i);
-
-    await expect(
-      startStoreApiServer({
-        config: {
-          runtimeEnvironment: "local",
-          database: {
-            registryUrl: "postgres://postgres:test@127.0.0.1:5432/postgres",
-            migrationsAutoRun: false,
-          },
-          chainRead: { baseUrl: "http://127.0.0.1:8787" },
-          chain: { chainId: 31337, stageViewDelegateEnabled: true },
-          admin: { tokenHashes: [] },
-          api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
-        },
-        registry: {} as PostgresZhixuRegistryStore,
-        chainReadClient: {} as ChainReadClient,
-        logger: noopLogger,
-      }),
-    ).rejects.toThrow(/UVP_RPC_URL is required/i);
-
     const tokenHash = hashAdminToken("ops-admin-secret");
     const cfg = loadStoreServiceConfigFromEnv({
       ZHIXU_REGISTRY_DATABASE_URL: "postgresql://postgres:test@127.0.0.1:5432/postgres",
       CHAIN_SERVICES_READ_URL: "http://127.0.0.1:8787/",
-      ZHIXU_STORE_RUNTIME_ENV: "staging",
+      ZHIXU_STORE_RUNTIME_ENV: "remote",
       UVP_CHAIN_ID: "84532",
       UVP_RPC_URL: "https://sepolia.base.org",
       ZHIXU_STORE_PORT: "8799",
+      ZHIXU_STORE_PORTAL_URL: "https://store.example.com/portal/",
       ZHIXU_STORE_ADMIN_TOKEN_HASHES: `${tokenHash.toUpperCase()}, ${tokenHash}`,
       ZHIXU_STORE_CORS_ALLOWED_ORIGINS: "https://app.example.com, https://admin.example.com",
-      UVP_STAGE_VIEW_DELEGATE_ENABLED: "true",
-      CHAIN_SERVICES_READ_TIMEOUT_MS: "2500",
     });
     expect(cfg.chainRead.baseUrl).toBe("http://127.0.0.1:8787");
-    expect(cfg.chainRead.timeoutMs).toBe(2500);
     expect(cfg.chain.chainId).toBe(84532);
-    expect(cfg.chain.stageViewDelegateEnabled).toBe(true);
     expect(cfg.admin.tokenHashes).toEqual([tokenHash]);
     expect(cfg.api.port).toBe(8799);
+    expect(cfg.api.portalUrl).toBe("https://store.example.com/portal");
     expect(cfg.api.corsAllowedOrigins).toEqual([
       "https://app.example.com",
       "https://admin.example.com",
@@ -628,6 +599,9 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       async listStoreSupplierSids() {
         return [privateSid];
       },
+      async listStoreSupplierSidsPage() {
+        return { sids: [privateSid], hasMore: false };
+      },
       async listLatestSupplierProfiles() {
         return [privateProfile];
       },
@@ -691,7 +665,6 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
         chain: {
           chainId,
           complianceAnchorAddress: ANCHOR_ADDR,
-          stageViewDelegateEnabled: false,
         },
         admin: { tokenHashes: [] },
         api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
@@ -882,7 +855,7 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
           migrationsAutoRun: false,
         },
         chainRead: { baseUrl: "http://127.0.0.1:8787" },
-        chain: { chainId: 31337, stageViewDelegateEnabled: false },
+        chain: { chainId: 31337 },
         admin: { tokenHashes: [] },
         api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
       },

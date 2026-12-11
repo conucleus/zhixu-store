@@ -6,7 +6,6 @@
 import { redactEndpointErrorMessage, type Address } from "@uvp-eth/service-runtime";
 import {
   STORE_DISCOVERY_PATH,
-  STORE_SPEC_VERSION,
   type StoreDiscoveryDocument,
 } from "@uvp-eth/store-spec";
 import { ChainReadError, type ChainReadClient } from "@uvp-eth/uvp-client/chain-read";
@@ -47,6 +46,7 @@ export interface CreateStoreApiRouterOptions {
   readonly adminAuth?: AdminAuthPolicy;
   readonly fallbackChainId?: number;
   readonly complianceAnchorAddress?: Address;
+  readonly portalUrl?: string;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
   readonly stageViewDelegateChecker?: StageViewDelegateChecker;
   readonly checkHealth?: () => Promise<StoreHealthCheckResult>;
@@ -62,6 +62,7 @@ export function createStoreApiRouter(options: CreateStoreApiRouterOptions): Stor
     ...(options.complianceAnchorAddress !== undefined
       ? { complianceAnchorAddress: options.complianceAnchorAddress }
       : {}),
+    ...(options.portalUrl !== undefined ? { portalUrl: options.portalUrl } : {}),
     ...(options.eip1271Verifier ? { eip1271Verifier: options.eip1271Verifier } : {}),
     ...(options.stageViewDelegateChecker
       ? { stageViewDelegateChecker: options.stageViewDelegateChecker }
@@ -120,11 +121,11 @@ async function handleHealthz(context: StoreRouteContext): Promise<StoreApiRespon
 async function handleDiscovery(context: StoreRouteContext): Promise<StoreApiResponse> {
   const chainId = await resolveRouteChainId(context);
   const document: StoreDiscoveryDocument = {
-    specVersion: STORE_SPEC_VERSION,
     chainIds: [chainId],
     ...(context.complianceAnchorAddress !== undefined
       ? { complianceAnchorAddress: context.complianceAnchorAddress }
       : {}),
+    ...(context.portalUrl !== undefined ? { portalUrl: context.portalUrl } : {}),
     capabilities: {
       visibilityPolicyMirror: true,
       onChainDisclosureCommitment: true,

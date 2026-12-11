@@ -9,7 +9,7 @@
     "check": "pnpm -r --if-present run typecheck",
     "build": "pnpm -r --if-present run build",
     "test": "bash ./scripts/with-postgres.sh pnpm -r --if-present run test",
-    "test:unit": "pnpm --filter @zhixu-store/contract run test && pnpm --filter @zhixu-store/registry run test:unit && pnpm --filter @zhixu-store/service run test:unit && pnpm --filter @zhixu-store/client run test:unit && pnpm --filter @zhixu-store/ui run test:unit"
+    "test:unit": "pnpm --filter @zhixu-store/contract run test && pnpm --filter @zhixu-store/registry run test:unit && pnpm --filter @zhixu-store/service run test:unit && pnpm --filter @zhixu-store/client run test:unit"
   },
   "engines": {
     "node": ">=20"

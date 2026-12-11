@@ -859,7 +859,7 @@ beforeAll(async () => {
       runtimeEnvironment: "local",
       database: { registryUrl: testDatabaseUrl, migrationsAutoRun: false },
       chainRead: { baseUrl: "http://127.0.0.1:8787" },
-      chain: { chainId: CHAIN_ID, stageViewDelegateEnabled: false },
+      chain: { chainId: CHAIN_ID },
       admin: { tokenHashes: [] },
       api: {
         host: "127.0.0.1",
@@ -1871,7 +1871,7 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
         runtimeEnvironment: "local",
         database: { registryUrl: testDatabaseUrl, migrationsAutoRun: false },
         chainRead: { baseUrl: "http://127.0.0.1:8787" },
-        chain: { chainId: CHAIN_ID, stageViewDelegateEnabled: false },
+        chain: { chainId: CHAIN_ID },
         admin: { tokenHashes: [] },
         api: { host: "0.0.0.0", port: 0, corsAllowedOrigins: [] },
       },
@@ -1914,10 +1914,10 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
 
       const securedServer = await startStoreApiServer({
         config: {
-          runtimeEnvironment: "production",
+          runtimeEnvironment: "remote",
           database: { registryUrl: testDatabaseUrl, migrationsAutoRun: false },
           chainRead: { baseUrl: "http://127.0.0.1:8787" },
-          chain: { chainId: CHAIN_ID, stageViewDelegateEnabled: false },
+          chain: { chainId: CHAIN_ID },
           admin: { tokenHashes: [tokenHash] },
           api: { host: "127.0.0.1", port: 0, corsAllowedOrigins: [] },
         },

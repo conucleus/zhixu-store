@@ -217,7 +217,7 @@ interface ZhixuAttestationRow extends QueryResultRow {
   readonly attester_name: string;
   readonly level: string;
   readonly status: AttestationStatus;
-  readonly attested_at: string;
+  readonly attested_at: Date;
   readonly expires_at: string | null;
   readonly proof_hash: string;
   readonly proof_uri: string | null;
@@ -252,7 +252,7 @@ interface SupplierKybAttestationRow extends QueryResultRow {
   readonly registrar_name: string;
   readonly level: string;
   readonly status: AttestationStatus;
-  readonly attested_at: string;
+  readonly attested_at: Date;
   readonly expires_at: string | null;
   readonly proof_hash: string;
   readonly proof_uri: string | null;
@@ -489,15 +489,15 @@ export class PostgresZhixuRegistryStore {
     const outerConditions: string[] = [];
     if (normalized.region !== undefined) {
       params.push(normalized.region);
-      outerConditions.push(`$${params.length} = ANY(latest.regions)`);
+      outerConditions.push(`latest.regions @> ARRAY[$${params.length}]::text[]`);
     }
     if (normalized.category !== undefined) {
       params.push(normalized.category);
-      outerConditions.push(`$${params.length} = ANY(latest.categories)`);
+      outerConditions.push(`latest.categories @> ARRAY[$${params.length}]::text[]`);
     }
     if (normalized.capability !== undefined) {
       params.push(normalized.capability);
-      outerConditions.push(`$${params.length} = ANY(latest.capabilities)`);
+      outerConditions.push(`latest.capabilities @> ARRAY[$${params.length}]::text[]`);
     }
 
     params.push(normalized.limit);
@@ -595,7 +595,7 @@ export class PostgresZhixuRegistryStore {
     }
     if (normalized.asOf !== undefined) {
       params.push(normalized.asOf);
-      conditions.push(`attested_at::timestamptz <= $${params.length}::timestamptz`);
+      conditions.push(`attested_at <= $${params.length}`);
     }
     params.push(normalized.limit);
     const limitParam = params.length;
@@ -716,15 +716,15 @@ export class PostgresZhixuRegistryStore {
     const outerConditions: string[] = [];
     if (normalized.region !== undefined) {
       params.push(normalized.region);
-      outerConditions.push(`$${params.length} = ANY(latest.regions)`);
+      outerConditions.push(`latest.regions @> ARRAY[$${params.length}]::text[]`);
     }
     if (normalized.category !== undefined) {
       params.push(normalized.category);
-      outerConditions.push(`$${params.length} = ANY(latest.categories)`);
+      outerConditions.push(`latest.categories @> ARRAY[$${params.length}]::text[]`);
     }
     if (normalized.capability !== undefined) {
       params.push(normalized.capability);
-      outerConditions.push(`$${params.length} = ANY(latest.capabilities)`);
+      outerConditions.push(`latest.capabilities @> ARRAY[$${params.length}]::text[]`);
     }
     if (normalized.visibility !== undefined) {
       params.push(normalized.visibility);
@@ -756,24 +756,10 @@ export class PostgresZhixuRegistryStore {
     query: ListStoreSupplierSidsQuery
   ): Promise<readonly Hex[]> {
     const normalized = normalizeListStoreSupplierSidsQuery(query);
-    const params: unknown[] = [normalized.chainId];
-    let afterClause = "";
-    if (normalized.afterSid !== undefined) {
-      params.push(normalized.afterSid);
-      afterClause = ` AND sid > $${params.length}`;
-    }
-    params.push(normalized.limit);
-    const limitParam = params.length;
+    const { sql, params } = buildStoreSupplierSidsQuery(normalized, normalized.limit);
     const result = await this.#query<{ readonly sid: string }>(
       "listStoreSupplierSids",
-      `SELECT sid
-       FROM (
-         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1${afterClause}
-         UNION
-         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1${afterClause}
-       ) AS sids
-       ORDER BY sid ASC
-       LIMIT $${limitParam}`,
+      sql,
       params
     );
     return result.rows.map((row) => row.sid as Hex);
@@ -783,24 +769,10 @@ export class PostgresZhixuRegistryStore {
     query: ListStoreSupplierSidsQuery
   ): Promise<StoreSupplierSidsPage> {
     const normalized = normalizeListStoreSupplierSidsQuery(query);
-    const params: unknown[] = [normalized.chainId];
-    let afterClause = "";
-    if (normalized.afterSid !== undefined) {
-      params.push(normalized.afterSid);
-      afterClause = ` AND sid > $${params.length}`;
-    }
-    params.push(normalized.limit + 1);
-    const limitParam = params.length;
+    const { sql, params } = buildStoreSupplierSidsQuery(normalized, normalized.limit + 1);
     const result = await this.#query<{ readonly sid: string }>(
       "listStoreSupplierSidsPage",
-      `SELECT sid
-       FROM (
-         SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1${afterClause}
-         UNION
-         SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1${afterClause}
-       ) AS sids
-       ORDER BY sid ASC
-       LIMIT $${limitParam}`,
+      sql,
       params
     );
     const hasMore = result.rows.length > normalized.limit;
@@ -1194,6 +1166,70 @@ export class PostgresZhixuRegistryStore {
   }
 }
 
+function buildStoreSupplierSidsQuery(
+  normalized: ReturnType<typeof normalizeListStoreSupplierSidsQuery>,
+  rowLimit: number
+): { readonly sql: string; readonly params: unknown[] } {
+  const params: unknown[] = [normalized.chainId];
+  let afterClause = "";
+  if (normalized.afterSid !== undefined) {
+    params.push(normalized.afterSid);
+    afterClause = ` AND sid > $${params.length}`;
+  }
+  const hasProfileFilter =
+    normalized.region !== undefined ||
+    normalized.category !== undefined ||
+    normalized.capability !== undefined ||
+    normalized.visibility !== undefined;
+  if (hasProfileFilter) {
+    const outerConditions: string[] = [];
+    if (normalized.visibility !== undefined) {
+      params.push(normalized.visibility);
+      outerConditions.push(`latest.visibility = $${params.length}`);
+    }
+    if (normalized.region !== undefined) {
+      params.push(normalized.region);
+      outerConditions.push(`latest.regions @> ARRAY[$${params.length}]::text[]`);
+    }
+    if (normalized.category !== undefined) {
+      params.push(normalized.category);
+      outerConditions.push(`latest.categories @> ARRAY[$${params.length}]::text[]`);
+    }
+    if (normalized.capability !== undefined) {
+      params.push(normalized.capability);
+      outerConditions.push(`latest.capabilities @> ARRAY[$${params.length}]::text[]`);
+    }
+    params.push(rowLimit);
+    const limitParam = params.length;
+    return {
+      sql: `SELECT DISTINCT latest.sid
+       FROM (
+         SELECT DISTINCT ON (sid, registered_by) sid, regions, categories, capabilities, visibility
+         FROM zhixu_registry_supplier_profiles
+         WHERE chain_id = $1${afterClause}
+         ORDER BY sid ASC, registered_by ASC, version DESC
+       ) AS latest
+       WHERE ${outerConditions.join(" AND ")}
+       ORDER BY latest.sid ASC
+       LIMIT $${limitParam}`,
+      params,
+    };
+  }
+  params.push(rowLimit);
+  const limitParam = params.length;
+  return {
+    sql: `SELECT sid
+     FROM (
+       SELECT sid FROM zhixu_registry_supplier_profiles WHERE chain_id = $1${afterClause}
+       UNION
+       SELECT sid FROM zhixu_registry_supplier_kyb_attestations WHERE chain_id = $1${afterClause}
+     ) AS sids
+     ORDER BY sid ASC
+     LIMIT $${limitParam}`,
+    params,
+  };
+}
+
 function assertVisibilityPolicyVersionGuardrails(
   fields: {
     readonly chainId: number;
@@ -1293,7 +1329,7 @@ function zhixuAttestationFromRow(row: ZhixuAttestationRow): ZhixuAttestationReco
     attesterName: row.attester_name,
     level: row.level,
     status: row.status,
-    attestedAt: row.attested_at,
+    attestedAt: row.attested_at.toISOString(),
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
@@ -1332,7 +1368,7 @@ function supplierKybAttestationFromRow(row: SupplierKybAttestationRow): Supplier
     registrarName: row.registrar_name,
     level: row.level,
     status: row.status,
-    attestedAt: row.attested_at,
+    attestedAt: row.attested_at.toISOString(),
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
