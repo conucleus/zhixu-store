@@ -176,10 +176,16 @@ async function listSuppliersRead(
     const sidQuery = {
       chainId: resolvedChainId,
       ...(parsed.query.cursor !== undefined ? { afterSid: parsed.query.cursor } : {}),
-      ...(parsed.query.region !== undefined ? { region: parsed.query.region } : {}),
-      ...(parsed.query.category !== undefined ? { category: parsed.query.category } : {}),
-      ...(parsed.query.capability !== undefined ? { capability: parsed.query.capability } : {}),
-      ...(hasProfileFilter ? { visibility: "public" as const } : {}),
+      ...(!hasDisclosureHeader && parsed.query.region !== undefined
+        ? { region: parsed.query.region }
+        : {}),
+      ...(!hasDisclosureHeader && parsed.query.category !== undefined
+        ? { category: parsed.query.category }
+        : {}),
+      ...(!hasDisclosureHeader && parsed.query.capability !== undefined
+        ? { capability: parsed.query.capability }
+        : {}),
+      ...(!hasDisclosureHeader && hasProfileFilter ? { visibility: "public" as const } : {}),
       limit: parsed.query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT,
     };
     const page = await context.registry.listStoreSupplierSidsPage(sidQuery);

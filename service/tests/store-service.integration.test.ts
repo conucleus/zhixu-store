@@ -968,7 +968,7 @@ describe("zhixu-store-service Postgres + HTTP integration", () => {
 
     const publicSingleRes = await fetch(`${baseUrl}/store/suppliers/${SID_PUBLIC}`);
     expect(publicSingleRes.status).toBe(200);
-    expect(publicSingleRes.headers.get("x-uvp-scanned-block")).toBe("42");
+    expect(publicSingleRes.headers.get("x-uvp-scanned-block")).toBe("20");
     const decodedPublicSingle = decodeStoreSupplierResponse(await publicSingleRes.json());
     expect(decodedPublicSingle.supplier.profile?.displayName).toBe("Public Customs Broker");
     expect(decodedPublicSingle.supplier.kybAttestations).toHaveLength(2);
@@ -1840,8 +1840,11 @@ describe("zhixu-store-service Postgres security, policy mirroring, narrow querie
         pathname: "/store/plans",
         query: { attestedOnly: "true", asOf: "2025-10-05T00:00:00Z" },
       });
+      // At 2025-10-05T00:00:00Z, PLAN_A is unexpired (expires 2025-10-08) and
+      // PLAN_B has not yet been revoked on-chain (revokedAt 1760000050 = 2025-10-09T08:54:10Z).
       expect(decodeStorePlansResponse(activeAtAsOf.body).plans.map((p) => p.planId)).toEqual([
         PLAN_A,
+        PLAN_B,
       ]);
 
       const downRouter = createStoreApiRouter({

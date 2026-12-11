@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_zhixu_attestations (
   attester_name TEXT NOT NULL CHECK (octet_length(attester_name) > 0 AND octet_length(attester_name) <= 2048),
   level TEXT NOT NULL CHECK (octet_length(level) > 0 AND octet_length(level) <= 2048),
   status TEXT NOT NULL CHECK (status IN ('attested', 'revoked')),
-  attested_at TIMESTAMPTZ NOT NULL,
+  attested_at TEXT NOT NULL CHECK (octet_length(attested_at) > 0 AND octet_length(attested_at) <= 2048),
+  attested_at_ts TIMESTAMPTZ NOT NULL,
   expires_at TEXT CHECK (expires_at IS NULL OR octet_length(expires_at) <= 2048),
   proof_hash TEXT NOT NULL CHECK (octet_length(proof_hash) = 66),
   proof_uri TEXT CHECK (proof_uri IS NULL OR octet_length(proof_uri) <= 2048),
@@ -53,6 +54,9 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_zhixu_attestations (
 
 CREATE INDEX IF NOT EXISTS zhixu_registry_zhixu_attestations_latest_idx
   ON zhixu_registry_zhixu_attestations (chain_id, plan_id, plan_hash, attester_account, version DESC);
+
+CREATE INDEX IF NOT EXISTS zhixu_registry_zhixu_attestations_attested_at_ts_idx
+  ON zhixu_registry_zhixu_attestations (chain_id, plan_id, plan_hash, attested_at_ts);
 
 CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_profiles (
   chain_id BIGINT NOT NULL,
@@ -93,7 +97,7 @@ CREATE TABLE IF NOT EXISTS zhixu_registry_supplier_kyb_attestations (
   registrar_name TEXT NOT NULL CHECK (octet_length(registrar_name) > 0 AND octet_length(registrar_name) <= 2048),
   level TEXT NOT NULL CHECK (octet_length(level) > 0 AND octet_length(level) <= 2048),
   status TEXT NOT NULL CHECK (status IN ('attested', 'revoked')),
-  attested_at TIMESTAMPTZ NOT NULL,
+  attested_at TEXT NOT NULL CHECK (octet_length(attested_at) > 0 AND octet_length(attested_at) <= 2048),
   expires_at TEXT CHECK (expires_at IS NULL OR octet_length(expires_at) <= 2048),
   proof_hash TEXT NOT NULL CHECK (octet_length(proof_hash) = 66),
   proof_uri TEXT CHECK (proof_uri IS NULL OR octet_length(proof_uri) <= 2048),

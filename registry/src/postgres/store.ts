@@ -217,7 +217,7 @@ interface ZhixuAttestationRow extends QueryResultRow {
   readonly attester_name: string;
   readonly level: string;
   readonly status: AttestationStatus;
-  readonly attested_at: Date;
+  readonly attested_at: string;
   readonly expires_at: string | null;
   readonly proof_hash: string;
   readonly proof_uri: string | null;
@@ -252,7 +252,7 @@ interface SupplierKybAttestationRow extends QueryResultRow {
   readonly registrar_name: string;
   readonly level: string;
   readonly status: AttestationStatus;
-  readonly attested_at: Date;
+  readonly attested_at: string;
   readonly expires_at: string | null;
   readonly proof_hash: string;
   readonly proof_uri: string | null;
@@ -532,8 +532,8 @@ export class PostgresZhixuRegistryStore {
 
     const result = await this.#query<ZhixuAttestationRow>(
       "registerZhixuAttestation",
-      `INSERT INTO zhixu_registry_zhixu_attestations (${ZHIXU_ATTESTATION_COLUMNS})
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      `INSERT INTO zhixu_registry_zhixu_attestations (${ZHIXU_ATTESTATION_COLUMNS}, attested_at_ts)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
        ON CONFLICT (chain_id, plan_id, plan_hash, attester_account, version) DO NOTHING
        RETURNING ${ZHIXU_ATTESTATION_COLUMNS}`,
       [
@@ -552,7 +552,8 @@ export class PostgresZhixuRegistryStore {
         fields.proofUri ?? null,
         fields.attesterAccount,
         signature,
-        this.#now().toISOString()
+        this.#now().toISOString(),
+        fields.attestedAt
       ]
     );
     const row = result.rows[0];
@@ -595,7 +596,7 @@ export class PostgresZhixuRegistryStore {
     }
     if (normalized.asOf !== undefined) {
       params.push(normalized.asOf);
-      conditions.push(`attested_at <= $${params.length}`);
+      conditions.push(`attested_at_ts <= $${params.length}`);
     }
     params.push(normalized.limit);
     const limitParam = params.length;
@@ -1342,7 +1343,7 @@ function zhixuAttestationFromRow(row: ZhixuAttestationRow): ZhixuAttestationReco
     attesterName: row.attester_name,
     level: row.level,
     status: row.status,
-    attestedAt: row.attested_at.toISOString(),
+    attestedAt: row.attested_at,
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),
@@ -1381,7 +1382,7 @@ function supplierKybAttestationFromRow(row: SupplierKybAttestationRow): Supplier
     registrarName: row.registrar_name,
     level: row.level,
     status: row.status,
-    attestedAt: row.attested_at.toISOString(),
+    attestedAt: row.attested_at,
     ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
     proofHash: row.proof_hash as Hex,
     ...(row.proof_uri !== null ? { proofUri: row.proof_uri } : {}),

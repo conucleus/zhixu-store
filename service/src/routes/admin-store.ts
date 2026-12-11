@@ -15,6 +15,7 @@ import {
   mapRegistryWriteError,
   methodNotAllowedPost,
   requireJsonObjectBody,
+  resolveRouteChainId,
   type StoreApiRequest,
   type StoreRouteContext,
   type StoreRouteModule,
@@ -52,6 +53,22 @@ export function createAdminStoreRouteModule(): StoreRouteModule {
       const bodyCheck = requireJsonObjectBody(request.body);
       if (!bodyCheck.ok) {
         return bodyCheck.response;
+      }
+
+      const rawChainId = bodyCheck.body["chainId"];
+      if (typeof rawChainId === "number" && Number.isSafeInteger(rawChainId) && rawChainId > 0) {
+        const expectedChainId = await resolveRouteChainId(context);
+        if (rawChainId !== expectedChainId) {
+          return {
+            status: 400,
+            body: {
+              error: "chain_id_mismatch",
+              message: `request chainId (${rawChainId}) does not match store chainId (${expectedChainId})`,
+              expectedChainId,
+              actualChainId: rawChainId,
+            },
+          };
+        }
       }
 
       try {

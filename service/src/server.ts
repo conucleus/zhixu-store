@@ -191,13 +191,15 @@ export async function startStoreApiServer(
   const publicClient = config.chain.rpcUrl
     ? createPublicClient({ transport: http(config.chain.rpcUrl) })
     : undefined;
-  if (publicClient && config.chain.chainId !== undefined) {
+  let resolvedFallbackChainId = config.chain.chainId;
+  if (publicClient) {
     const rpcChainId = await publicClient.getChainId();
-    if (rpcChainId !== config.chain.chainId) {
+    if (config.chain.chainId !== undefined && rpcChainId !== config.chain.chainId) {
       throw new ConfigError(
         `UVP_CHAIN_ID (${config.chain.chainId}) does not match RPC chainId (${rpcChainId})`,
       );
     }
+    resolvedFallbackChainId ??= rpcChainId;
   }
   const eip1271Verifier =
     options.eip1271Verifier ??
@@ -262,7 +264,9 @@ export async function startStoreApiServer(
           isLoopbackBindHost(config.api.host) &&
           config.admin.tokenHashes.length === 0,
       },
-      ...(config.chain.chainId !== undefined ? { fallbackChainId: config.chain.chainId } : {}),
+      ...(resolvedFallbackChainId !== undefined
+        ? { fallbackChainId: resolvedFallbackChainId }
+        : {}),
       ...(config.chain.complianceAnchorAddress !== undefined
         ? { complianceAnchorAddress: config.chain.complianceAnchorAddress }
         : {}),
