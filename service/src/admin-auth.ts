@@ -3,11 +3,11 @@
 // token hashes are unset outside local runtime, and never exposes token values.
 
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readCaseInsensitiveHeader } from "@uvp-eth/service-runtime";
 import { ZHIXU_ADMIN_TOKEN_HEADER } from "@zhixu-store/contract";
-import {
-  readApiHeader,
-  type StoreApiRequest,
-  type StoreApiResponse,
+import type {
+  StoreApiRequest,
+  StoreApiResponse,
 } from "./route-context.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-fA-F]{64}$/u;
@@ -21,10 +21,6 @@ export interface AdminAuthPolicy {
 export type AdminAuthResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly response: StoreApiResponse };
-
-export function isSha256HexDigest(value: string): boolean {
-  return SHA256_HEX_PATTERN.test(value);
-}
 
 export function hashAdminToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
@@ -104,8 +100,8 @@ function extractAdminToken(
 ):
   | { readonly ok: true; readonly token: string }
   | { readonly ok: false; readonly response: StoreApiResponse } {
-  const directHeader = readApiHeader(headers, ZHIXU_ADMIN_TOKEN_HEADER)?.trim();
-  const authHeader = readApiHeader(headers, "authorization")?.trim();
+  const directHeader = readCaseInsensitiveHeader(headers, ZHIXU_ADMIN_TOKEN_HEADER)?.trim();
+  const authHeader = readCaseInsensitiveHeader(headers, "authorization")?.trim();
 
   let bearerToken: string | undefined;
   if (authHeader !== undefined && authHeader.length > 0) {

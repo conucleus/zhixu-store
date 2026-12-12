@@ -4,7 +4,6 @@
 // public rate limiting and RPC concurrency gating, bounded JSON request
 // bodies, CORS, and graceful shutdown.
 
-import { randomUUID } from "node:crypto";
 import {
   createServer,
   type IncomingMessage,
@@ -16,6 +15,10 @@ import { createPublicClient, http } from "viem";
 import { STAGE_VIEWER_AUTHORIZER_ABI } from "@uvp-eth/protocol-bindings";
 import {
   ConfigError,
+  DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  applyCorsHeaders,
+  applyHttpServerTimeouts,
   consoleLogger,
   createConcurrencyGate,
   createRedactingLogger,
@@ -23,9 +26,15 @@ import {
   extractClientIp,
   isDirectCliEntry,
   isLoopbackBindHost,
+  normalizeIncomingHeaders,
+  parseRequestUrl,
+  readJsonBody,
   redactEndpointErrorMessage,
+  resolveRequestId,
+  writeJsonResponse,
   type Address,
   type ConcurrencyGate,
+  type CorsPolicy,
   type Hex,
   type Logger,
   type RateLimitDecision,
@@ -53,19 +62,32 @@ import {
 } from "./config.js";
 import {
   StageViewDelegateRpcError,
-  normalizeCorrelationId,
   type StageViewDelegateChecker,
   type StoreApiResponse,
 } from "./route-context.js";
 import { createStoreApiRouter } from "./router.js";
 
-const DEFAULT_HEADERS_TIMEOUT_MS = 15_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 65_000;
-const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 10_000;
-const MAX_REQUEST_BODY_BYTES = 1_048_576;
 const PUBLIC_STORE_PATH_PREFIX = "/store/";
 const PUBLIC_VISIBILITY_POLICY_PATH = "/store/visibility-policies";
+const STORE_CORS_ALLOW_METHODS = ["GET", "POST", "OPTIONS"] as const;
+const STORE_CORS_ALLOW_HEADERS = [
+  "authorization",
+  "content-type",
+  "x-request-id",
+  "x-uvp-request-id",
+  "x-uvp-disclosure-request",
+  ZHIXU_ADMIN_TOKEN_HEADER,
+] as const;
+const STORE_CORS_EXPOSE_HEADERS = [
+  "retry-after",
+  "x-request-id",
+  "x-uvp-scanned-block",
+  "x-uvp-sync-status",
+  "x-uvp-scope",
+  "x-uvp-served-by",
+  "x-uvp-next-cursor",
+  "x-uvp-has-more",
+] as const;
 const DEFAULT_PUBLIC_WRITE_RATE_LIMIT = {
   maxRequests: 30,
   windowMs: 60_000,
@@ -277,7 +299,12 @@ export async function startStoreApiServer(
       ...(options.now ? { now: options.now } : {}),
     });
 
-    const allowedOrigins = new Set(config.api.corsAllowedOrigins);
+    const corsPolicy: CorsPolicy = {
+      allowedOrigins: new Set(config.api.corsAllowedOrigins),
+      allowMethods: STORE_CORS_ALLOW_METHODS,
+      allowHeaders: STORE_CORS_ALLOW_HEADERS,
+      exposeHeaders: STORE_CORS_EXPOSE_HEADERS,
+    };
     const trustedProxyIps = new Set(config.api.trustedProxyIps ?? []);
     const publicWriteRateLimiter =
       options.publicWriteRateLimiter ??
@@ -289,12 +316,11 @@ export async function startStoreApiServer(
       options.rpcConcurrencyGate ?? createConcurrencyGate(DEFAULT_RPC_CONCURRENCY_LIMIT);
 
     server = createServer((request, response) => {
-      const requestId = requestIdFromHeaders(request);
+      const requestId = resolveRequestId(request.headers);
       if (shuttingDown) {
-        setCorsHeaders(response, request, allowedOrigins);
+        applyCorsHeaders(response, request, corsPolicy);
         response.setHeader("x-request-id", requestId);
-        response.setHeader("connection", "close");
-        sendJsonResponse(
+        writeJsonResponse(
           response,
           {
             status: 503,
@@ -304,7 +330,7 @@ export async function startStoreApiServer(
               retryable: true,
             },
           },
-          requestId,
+          { requestId, closeConnection: true },
         );
         return;
       }
@@ -315,14 +341,12 @@ export async function startStoreApiServer(
       });
 
       void (async () => {
-        setCorsHeaders(response, request, allowedOrigins);
+        applyCorsHeaders(response, request, corsPolicy);
         response.setHeader("x-request-id", requestId);
 
-        let url: URL;
-        try {
-          url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
-        } catch {
-          sendJsonResponse(
+        const url = parseRequestUrl(request);
+        if (!url) {
+          writeJsonResponse(
             response,
             {
               status: 400,
@@ -331,8 +355,7 @@ export async function startStoreApiServer(
                 message: "malformed request URL or Host header",
               },
             },
-            requestId,
-            shuttingDown,
+            { requestId, closeConnection: shuttingDown },
           );
           return;
         }
@@ -360,12 +383,10 @@ export async function startStoreApiServer(
             rateLimitDecision.retryAfterSeconds,
             "too many requests",
           );
-          const responseBody = sendJsonResponse(
-            response,
-            rejectedResponse,
+          const responseBody = writeJsonResponse(response, rejectedResponse, {
             requestId,
-            shuttingDown,
-          );
+            closeConnection: shuttingDown,
+          });
           logger.info("store api request completed", {
             requestId,
             method,
@@ -378,9 +399,23 @@ export async function startStoreApiServer(
 
         let body: unknown;
         if (method === "POST") {
-          const parsedBody = await readJsonBody(request, MAX_REQUEST_BODY_BYTES);
+          const parsedBody = await readJsonBody(request, {
+            maxBytes: DEFAULT_MAX_JSON_BODY_BYTES,
+            requireJsonContentType: true,
+            drainOnTooLarge: true,
+          });
           if (!parsedBody.ok) {
-            sendJsonResponse(response, parsedBody.response, requestId, shuttingDown);
+            writeJsonResponse(
+              response,
+              {
+                status: parsedBody.status,
+                body: {
+                  error: parsedBody.code,
+                  message: parsedBody.message,
+                },
+              },
+              { requestId, closeConnection: shuttingDown },
+            );
             return;
           }
           body = parsedBody.body;
@@ -394,12 +429,10 @@ export async function startStoreApiServer(
               1,
               "too many concurrent requests",
             );
-            const responseBody = sendJsonResponse(
-              response,
-              rejectedResponse,
+            const responseBody = writeJsonResponse(response, rejectedResponse, {
               requestId,
-              shuttingDown,
-            );
+              closeConnection: shuttingDown,
+            });
             logger.info("store api request completed", {
               requestId,
               method,
@@ -417,11 +450,14 @@ export async function startStoreApiServer(
             method,
             pathname: url.pathname,
             query: Object.fromEntries(url.searchParams),
-            headers: normalizeHeaders(request.headers),
+            headers: normalizeIncomingHeaders(request.headers),
             ...(body !== undefined ? { body } : {}),
           });
 
-          const responseBody = sendJsonResponse(response, apiResponse, requestId, shuttingDown);
+          const responseBody = writeJsonResponse(response, apiResponse, {
+            requestId,
+            closeConnection: shuttingDown,
+          });
           logger.info("store api request completed", {
             requestId,
             method,
@@ -449,9 +485,9 @@ export async function startStoreApiServer(
             }
             return;
           }
-          setCorsHeaders(response, request, allowedOrigins);
+          applyCorsHeaders(response, request, corsPolicy);
           response.setHeader("x-request-id", requestId);
-          sendJsonResponse(
+          writeJsonResponse(
             response,
             {
               status: 500,
@@ -460,8 +496,7 @@ export async function startStoreApiServer(
                 message,
               },
             },
-            requestId,
-            shuttingDown,
+            { requestId, closeConnection: shuttingDown },
           );
         })
         .finally(() => {
@@ -469,9 +504,7 @@ export async function startStoreApiServer(
         });
     });
 
-    server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
-    server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
-    server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+    applyHttpServerTimeouts(server);
 
     await new Promise<void>((resolveListen, rejectListen) => {
       const onError = (error: Error): void => {
@@ -528,155 +561,6 @@ export async function startStoreApiServer(
   return server;
 }
 
-type JsonBodyReadResult =
-  | { readonly ok: true; readonly body: unknown }
-  | { readonly ok: false; readonly response: StoreApiResponse };
-
-function isJsonContentType(contentTypeHeader: string | string[] | undefined): boolean {
-  if (typeof contentTypeHeader !== "string") {
-    return false;
-  }
-  const mediaType = contentTypeHeader.split(";", 1)[0]?.trim().toLowerCase();
-  return mediaType === "application/json";
-}
-
-async function readJsonBody(
-  request: IncomingMessage,
-  maxBytes: number,
-): Promise<JsonBodyReadResult> {
-  if (!isJsonContentType(request.headers["content-type"])) {
-    return {
-      ok: false,
-      response: {
-        status: 415,
-        body: {
-          error: "unsupported_media_type",
-          message: "content-type must be application/json",
-        },
-      },
-    };
-  }
-
-  const rawContentLength = request.headers["content-length"];
-  if (typeof rawContentLength === "string" && /^\d+$/u.test(rawContentLength.trim())) {
-    if (Number(rawContentLength.trim()) > maxBytes) {
-      return {
-        ok: false,
-        response: {
-          status: 413,
-          body: {
-            error: "payload_too_large",
-            message: `request body must not exceed ${maxBytes} bytes`,
-          },
-        },
-      };
-    }
-  }
-
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-  let exceeded = false;
-
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string, "utf8");
-    totalBytes += buffer.length;
-    if (totalBytes > maxBytes) {
-      exceeded = true;
-      break;
-    }
-    chunks.push(buffer);
-  }
-
-  if (exceeded) {
-    request.resume();
-    return {
-      ok: false,
-      response: {
-        status: 413,
-        body: {
-          error: "payload_too_large",
-          message: `request body must not exceed ${maxBytes} bytes`,
-        },
-      },
-    };
-  }
-
-  const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (text.length === 0) {
-    return {
-      ok: false,
-      response: {
-        status: 400,
-        body: {
-          error: "invalid_json",
-          message: "request body must be valid JSON",
-        },
-      },
-    };
-  }
-
-  try {
-    return { ok: true, body: JSON.parse(text) as unknown };
-  } catch {
-    return {
-      ok: false,
-      response: {
-        status: 400,
-        body: {
-          error: "invalid_json",
-          message: "request body must be valid JSON",
-        },
-      },
-    };
-  }
-}
-
-function sendJsonResponse(
-  response: ServerResponse,
-  apiResponse: StoreApiResponse,
-  requestId: string,
-  closeConnection = false,
-): unknown {
-  response.statusCode = apiResponse.status;
-  if (closeConnection && !response.headersSent) {
-    response.setHeader("connection", "close");
-  }
-  if (apiResponse.headers) {
-    for (const [headerName, headerValue] of Object.entries(apiResponse.headers)) {
-      response.setHeader(headerName, headerValue);
-    }
-  }
-  response.setHeader("content-type", "application/json; charset=utf-8");
-  const responseBody =
-    apiResponse.status >= 400
-      ? withErrorMetadata(apiResponse.body, requestId)
-      : apiResponse.body;
-  response.end(JSON.stringify(responseBody, jsonReplacer));
-  return responseBody;
-}
-
-function setCorsHeaders(
-  response: ServerResponse,
-  request: IncomingMessage,
-  allowedOrigins: ReadonlySet<string>,
-): void {
-  response.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
-  response.setHeader(
-    "access-control-allow-headers",
-    `authorization, content-type, x-request-id, x-uvp-request-id, x-uvp-disclosure-request, ${ZHIXU_ADMIN_TOKEN_HEADER}`,
-  );
-  response.setHeader(
-    "access-control-expose-headers",
-    "retry-after, x-request-id, x-uvp-scanned-block, x-uvp-sync-status, x-uvp-scope, x-uvp-served-by, x-uvp-next-cursor, x-uvp-has-more",
-  );
-  response.setHeader("access-control-max-age", "86400");
-  const origin = request.headers.origin?.trim() ?? "";
-  if (origin !== "" && allowedOrigins.has(origin)) {
-    response.setHeader("access-control-allow-origin", origin);
-    response.setHeader("vary", "Origin");
-  }
-}
-
 function checkPublicRateLimit(
   method: string,
   pathname: string,
@@ -729,37 +613,6 @@ function rateLimitExceededResponse(
   };
 }
 
-function normalizeHeaders(
-  headers: IncomingMessage["headers"],
-): Record<string, string | undefined> {
-  return Object.fromEntries(
-    Object.entries(headers).map(([key, value]) => [
-      key.toLowerCase(),
-      Array.isArray(value) ? value.join(",") : value,
-    ]),
-  );
-}
-
-function requestIdFromHeaders(request: IncomingMessage): string {
-  const header = request.headers["x-request-id"] ?? request.headers["x-uvp-request-id"];
-  const value = Array.isArray(header) ? header[0] : header;
-  return normalizeCorrelationId(value) ?? randomUUID();
-}
-
-function withErrorMetadata(body: unknown, requestId: string): unknown {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
-    return {
-      error: "request_failed",
-      message: redactEndpointErrorMessage(body),
-      requestId,
-    };
-  }
-  return {
-    ...(body as Record<string, unknown>),
-    requestId,
-  };
-}
-
 function extractResponseLogFields(body: unknown): Record<string, unknown> {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return {};
@@ -770,10 +623,6 @@ function extractResponseLogFields(body: unknown): Record<string, unknown> {
     fields["errorCode"] = record["error"];
   }
   return fields;
-}
-
-function jsonReplacer(_key: string, value: unknown): unknown {
-  return typeof value === "bigint" ? value.toString() : value;
 }
 
 function installGracefulShutdown(server: Server): void {
@@ -790,7 +639,7 @@ function installGracefulShutdown(server: Server): void {
     const forceExitTimer = setTimeout(() => {
       logger.warn("zhixu store api server forced shutdown after timeout", { signal });
       process.exit(1);
-    }, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+    }, DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_MS);
     forceExitTimer.unref();
     server.close((error) => {
       void (async () => {

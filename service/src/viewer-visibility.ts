@@ -9,7 +9,11 @@ import type {
   ChainOrderProjection,
   ChainStageSupplierAssignment,
 } from "@uvp-eth/chain-read-contract";
-import type { Address, Hex } from "@uvp-eth/service-runtime";
+import {
+  readCaseInsensitiveHeader,
+  type Address,
+  type Hex,
+} from "@uvp-eth/service-runtime";
 import type {
   ChainReadClient,
   ChainReadFreshnessOptions,
@@ -33,7 +37,6 @@ import {
 } from "@zhixu-store/registry";
 import {
   lookupSupplierByAccount,
-  readApiHeader,
   type StageViewDelegateChecker,
   type StoreApiRequest,
   type StoreApiResponse,
@@ -91,7 +94,7 @@ export async function authenticateDisclosureRequestHeader(params: {
   readonly now: () => Date;
   readonly eip1271Verifier?: Eip1271SignatureVerifier;
 }): Promise<DisclosureRequestAuthResult> {
-  const rawHeader = readApiHeader(params.headers, UVP_DISCLOSURE_REQUEST_HEADER);
+  const rawHeader = readCaseInsensitiveHeader(params.headers, UVP_DISCLOSURE_REQUEST_HEADER);
   if (rawHeader === undefined) {
     if (params.required === true) {
       return invalidDisclosureRequestResponse("x-uvp-disclosure-request header is required");
@@ -319,21 +322,27 @@ export async function resolveOrderVisibility(
   const requesterSid = requesterSupplier.sid;
   const normalizedRequesterSid = requesterSid.toLowerCase();
   const stageSupplierCache = new Map<string, ChainOnChainSupplier | undefined>();
+  const viewerAuthorizedCache = new Map<string, boolean>();
 
   for (const rule of policy.rules) {
-    const viewerMatched = await isViewerAuthorizedForStage({
-      order,
-      plan,
-      viewerStageId: rule.viewerStageId,
-      requesterSid,
-      normalizedRequesterSid,
-      chainReadClient: context.chainReadClient,
-      ...(freshness ? { freshness } : {}),
-      stageSupplierCache,
-      ...(context.stageViewDelegateChecker
-        ? { stageViewDelegateChecker: context.stageViewDelegateChecker }
-        : {}),
-    });
+    const viewerStageKey = rule.viewerStageId.toLowerCase();
+    let viewerMatched = viewerAuthorizedCache.get(viewerStageKey);
+    if (viewerMatched === undefined) {
+      viewerMatched = await isViewerAuthorizedForStage({
+        order,
+        plan,
+        viewerStageId: rule.viewerStageId,
+        requesterSid,
+        normalizedRequesterSid,
+        chainReadClient: context.chainReadClient,
+        ...(freshness ? { freshness } : {}),
+        stageSupplierCache,
+        ...(context.stageViewDelegateChecker
+          ? { stageViewDelegateChecker: context.stageViewDelegateChecker }
+          : {}),
+      });
+      viewerAuthorizedCache.set(viewerStageKey, viewerMatched);
+    }
     if (!viewerMatched) {
       continue;
     }

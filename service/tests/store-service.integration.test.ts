@@ -351,6 +351,10 @@ function makeChainReadStub(initial: {
         return true;
       });
     },
+    async listPlansPage(query?: ChainOnChainPlansQuery) {
+      const filtered = await client.listPlans(query);
+      return { plans: filtered, meta };
+    },
     async getPlan(planId: string, options?: ChainReadFreshnessOptions) {
       guard(options?.minBlock);
       getPlanCalls.push(planId);

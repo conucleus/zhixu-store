@@ -21,10 +21,17 @@ import {
   isDirectCliEntry,
   normalizeAddress,
   normalizeBytes32,
+  parseOptionalHttpUrlEnv,
+  parsePositiveIntEnv,
+  parsePostgresUrlEnv,
+  parseRequiredHttpUrlEnv,
+  parseRuntimeEnvironment,
+  readEnvString,
   redactEndpointErrorMessage,
   type Address,
   type Hex,
   type Logger,
+  type ServiceEnv,
 } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
 import {
@@ -37,14 +44,6 @@ import {
 } from "@zhixu-store/registry";
 import {
   CHAIN_SERVICES_READ_TIMEOUT_MS,
-  optionalEnv,
-  parseOptionalHttpUrl,
-  parseOptionalPositiveInteger,
-  parsePositiveSafeInteger,
-  parseRequiredHttpUrl,
-  parseRequiredPostgresUrl,
-  parseRuntimeEnv,
-  type ServiceEnv,
   type StoreServiceRuntimeEnv,
 } from "../config.js";
 import {
@@ -83,16 +82,18 @@ export function loadAnchorKeeperConfig(
   env: ServiceEnv = process.env,
   argv: readonly string[] = process.argv.slice(2),
 ): AnchorKeeperCliConfig {
-  const runtimeEnvironment = parseRuntimeEnv(env);
-  const registryDatabaseUrl = parseRequiredPostgresUrl(env, "ZHIXU_REGISTRY_DATABASE_URL");
-  const rpcUrl = parseRequiredHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment, false);
-  const chainReadBaseUrl = parseOptionalHttpUrl(
+  const runtimeEnvironment = parseRuntimeEnvironment(env, "ZHIXU_STORE_RUNTIME_ENV", "local");
+  const registryDatabaseUrl = parsePostgresUrlEnv(env, "ZHIXU_REGISTRY_DATABASE_URL");
+  const rpcUrl = parseRequiredHttpUrlEnv(env, "UVP_RPC_URL", runtimeEnvironment, {
+    strictEndpoint: false,
+  });
+  const chainReadBaseUrl = parseOptionalHttpUrlEnv(
     env,
     "CHAIN_SERVICES_READ_URL",
     runtimeEnvironment,
-    true,
+    { strictEndpoint: true },
   );
-  const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
+  const rawAnchorAddress = readEnvString(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
   if (!rawAnchorAddress) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS is required");
   }
@@ -103,15 +104,15 @@ export function loadAnchorKeeperConfig(
   if (complianceAnchorAddress === ZERO_ADDRESS) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS must not be the zero address");
   }
-  const rawPrivateKey = optionalEnv(env, "ZHIXU_ANCHORER_PRIVATE_KEY");
+  const rawPrivateKey = readEnvString(env, "ZHIXU_ANCHORER_PRIVATE_KEY");
   if (!rawPrivateKey) {
     throw new ConfigError("ZHIXU_ANCHORER_PRIVATE_KEY is required");
   }
   const anchorerPrivateKey = normalizeBytes32(rawPrivateKey, "ZHIXU_ANCHORER_PRIVATE_KEY");
-  const chainId = parseOptionalPositiveInteger(env, "UVP_CHAIN_ID");
-  let batchSize = parseOptionalPositiveInteger(env, "ZHIXU_ANCHOR_BATCH_SIZE");
+  const chainId = parsePositiveIntEnv(env, "UVP_CHAIN_ID");
+  let batchSize = parsePositiveIntEnv(env, "ZHIXU_ANCHOR_BATCH_SIZE");
   let intervalMs =
-    parseOptionalPositiveInteger(env, "ZHIXU_ANCHOR_INTERVAL_MS") ?? DEFAULT_ANCHOR_INTERVAL_MS;
+    parsePositiveIntEnv(env, "ZHIXU_ANCHOR_INTERVAL_MS") ?? DEFAULT_ANCHOR_INTERVAL_MS;
   let once = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -122,12 +123,12 @@ export function loadAnchorKeeperConfig(
     }
     if (arg === "--interval-ms" || arg.startsWith("--interval-ms=")) {
       const value = arg === "--interval-ms" ? argv[++i] : arg.slice("--interval-ms=".length);
-      intervalMs = parsePositiveSafeInteger(value, "--interval-ms");
+      intervalMs = parsePositiveSafeIntegerArg(value, "--interval-ms");
       continue;
     }
     if (arg === "--batch-size" || arg.startsWith("--batch-size=")) {
       const value = arg === "--batch-size" ? argv[++i] : arg.slice("--batch-size=".length);
-      batchSize = parsePositiveSafeInteger(value, "--batch-size");
+      batchSize = parsePositiveSafeIntegerArg(value, "--batch-size");
       continue;
     }
     throw new ConfigError(`unknown anchor-keeper argument: ${arg}`);
@@ -149,6 +150,18 @@ export function loadAnchorKeeperConfig(
     intervalMs,
     ...(batchSize !== undefined ? { batchSize } : {}),
   };
+}
+
+function parsePositiveSafeIntegerArg(raw: string | undefined, label: string): number {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^[1-9][0-9]*$/u.test(trimmed)) {
+    throw new ConfigError(`${label} must be a positive safe integer`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(`${label} must be a positive safe integer`);
+  }
+  return parsed;
 }
 
 export interface ViemDisclosureAnchorClient {

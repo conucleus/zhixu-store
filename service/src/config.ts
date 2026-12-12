@@ -8,13 +8,24 @@ import {
   isLoopbackBindHost,
   normalizeAddress,
   parseAllowedOrigins,
+  parseBooleanEnv,
+  parseOptionalHttpUrlEnv,
+  parsePortEnv,
+  parsePositiveIntEnv,
+  parsePostgresUrlEnv,
+  parseRequiredHttpUrlEnv,
+  parseRuntimeEnvironment,
+  parseSha256HexListEnv,
   parseTrustedProxyIps,
+  readEnvString,
   type Address,
+  type RuntimeEnvironment,
+  type ServiceEnv,
 } from "@uvp-eth/service-runtime";
 import { ZERO_ADDRESS } from "@uvp-eth/store-spec";
-import { isSha256HexDigest } from "./admin-auth.js";
 
-export type StoreServiceRuntimeEnv = "local" | "remote";
+export type StoreServiceRuntimeEnv = RuntimeEnvironment;
+export type { ServiceEnv };
 
 export const DEFAULT_STORE_SERVICE_PORT = 8789;
 export const CHAIN_SERVICES_READ_TIMEOUT_MS = 10_000;
@@ -45,28 +56,27 @@ export interface StoreServiceConfig {
   };
 }
 
-export type ServiceEnv = Readonly<Record<string, string | undefined>>;
-
 export function loadStoreServiceConfigFromEnv(
   env: ServiceEnv = process.env,
 ): StoreServiceConfig {
-  const host = optionalEnv(env, "ZHIXU_STORE_HOST") ?? "127.0.0.1";
-  const explicitRuntimeEnv = optionalEnv(env, "ZHIXU_STORE_RUNTIME_ENV");
+  const host = readEnvString(env, "ZHIXU_STORE_HOST") ?? "127.0.0.1";
+  const explicitRuntimeEnv = readEnvString(env, "ZHIXU_STORE_RUNTIME_ENV");
   if (explicitRuntimeEnv === undefined && !isLoopbackBindHost(host)) {
     throw new ConfigError(
       "ZHIXU_STORE_RUNTIME_ENV must be explicitly set when ZHIXU_STORE_HOST is not a loopback host",
     );
   }
-  const runtimeEnvironment = parseRuntimeEnv(env);
-  const registryUrl = parseRequiredPostgresUrl(env, "ZHIXU_REGISTRY_DATABASE_URL");
-  const chainReadBaseUrl = parseRequiredHttpUrl(
+  const runtimeEnvironment = parseRuntimeEnvironment(env, "ZHIXU_STORE_RUNTIME_ENV", "local");
+  const registryUrl = parsePostgresUrlEnv(env, "ZHIXU_REGISTRY_DATABASE_URL");
+  const chainReadBaseUrl = parseRequiredHttpUrlEnv(
     env,
     "CHAIN_SERVICES_READ_URL",
     runtimeEnvironment,
+    { strictEndpoint: true },
   );
-  const chainId = parseOptionalPositiveInteger(env, "UVP_CHAIN_ID");
-  const rpcUrl = parseOptionalHttpUrl(env, "UVP_RPC_URL", runtimeEnvironment);
-  const rawAnchorAddress = optionalEnv(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
+  const chainId = parsePositiveIntEnv(env, "UVP_CHAIN_ID");
+  const rpcUrl = parseOptionalHttpUrlEnv(env, "UVP_RPC_URL", runtimeEnvironment);
+  const rawAnchorAddress = readEnvString(env, "UVP_COMPLIANCE_ANCHOR_ADDRESS");
   const complianceAnchorAddress =
     rawAnchorAddress !== undefined
       ? normalizeAddress(rawAnchorAddress, "UVP_COMPLIANCE_ANCHOR_ADDRESS")
@@ -74,22 +84,27 @@ export function loadStoreServiceConfigFromEnv(
   if (complianceAnchorAddress === ZERO_ADDRESS) {
     throw new ConfigError("UVP_COMPLIANCE_ANCHOR_ADDRESS must not be the zero address");
   }
-  const adminTokenHashes = parseAdminTokenHashes(env, "ZHIXU_STORE_ADMIN_TOKEN_HASHES");
-  const port = parsePort(env, "ZHIXU_STORE_PORT", DEFAULT_STORE_SERVICE_PORT);
-  const portalUrl = parseOptionalHttpUrl(env, "ZHIXU_STORE_PORTAL_URL", runtimeEnvironment, true);
+  const adminTokenHashes = parseSha256HexListEnv(env, "ZHIXU_STORE_ADMIN_TOKEN_HASHES");
+  const port = parsePortEnv(env, "ZHIXU_STORE_PORT", DEFAULT_STORE_SERVICE_PORT);
+  const portalUrl = parseOptionalHttpUrlEnv(
+    env,
+    "ZHIXU_STORE_PORTAL_URL",
+    runtimeEnvironment,
+    { strictEndpoint: true },
+  );
   const corsAllowedOrigins = [
     ...parseAllowedOrigins(
-      optionalEnv(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS"),
+      readEnvString(env, "ZHIXU_STORE_CORS_ALLOWED_ORIGINS"),
       "ZHIXU_STORE_CORS_ALLOWED_ORIGINS",
     ),
   ];
   const trustedProxyIps = [
     ...parseTrustedProxyIps(
-      optionalEnv(env, "ZHIXU_STORE_TRUSTED_PROXY_IPS"),
+      readEnvString(env, "ZHIXU_STORE_TRUSTED_PROXY_IPS"),
       "ZHIXU_STORE_TRUSTED_PROXY_IPS",
     ),
   ];
-  const migrationsAutoRun = parseBoolean(
+  const migrationsAutoRun = parseBooleanEnv(
     env,
     "ZHIXU_STORE_MIGRATIONS_AUTO_RUN",
     false,
@@ -120,162 +135,4 @@ export function loadStoreServiceConfigFromEnv(
       ...(trustedProxyIps.length > 0 ? { trustedProxyIps } : {}),
     },
   };
-}
-
-export function optionalEnv(env: ServiceEnv, name: string): string | undefined {
-  const value = env[name];
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function parseRuntimeEnv(env: ServiceEnv): StoreServiceRuntimeEnv {
-  const raw = optionalEnv(env, "ZHIXU_STORE_RUNTIME_ENV") ?? "local";
-  if (raw === "local" || raw === "remote") {
-    return raw;
-  }
-  throw new ConfigError("ZHIXU_STORE_RUNTIME_ENV must be local or remote");
-}
-
-export function parseRequiredPostgresUrl(env: ServiceEnv, name: string): string {
-  const value = optionalEnv(env, name);
-  if (!value) {
-    throw new ConfigError(`${name} is required and must be a postgres:// or postgresql:// DSN`);
-  }
-  if (!/^postgres(?:ql)?:\/\//.test(value)) {
-    throw new ConfigError(`${name} must be a postgres:// (or postgresql://) DSN`);
-  }
-  return value;
-}
-
-export function parseRequiredHttpUrl(
-  env: ServiceEnv,
-  name: string,
-  runtimeEnvironment: StoreServiceRuntimeEnv,
-  strictEndpoint = true,
-): string {
-  const value = optionalEnv(env, name);
-  if (!value) {
-    throw new ConfigError(`${name} is required and must be an absolute http(s) URL`);
-  }
-  return validateHttpEndpointUrl(value, name, runtimeEnvironment, strictEndpoint);
-}
-
-export function parseOptionalHttpUrl(
-  env: ServiceEnv,
-  name: string,
-  runtimeEnvironment: StoreServiceRuntimeEnv,
-  strictEndpoint = false,
-): string | undefined {
-  const value = optionalEnv(env, name);
-  return value ? validateHttpEndpointUrl(value, name, runtimeEnvironment, strictEndpoint) : undefined;
-}
-
-function validateHttpEndpointUrl(
-  raw: string,
-  envName: string,
-  runtimeEnvironment: StoreServiceRuntimeEnv,
-  strictEndpoint: boolean,
-): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new ConfigError(`${envName} must be an absolute http(s) URL`);
-  }
-  if (
-    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
-    parsed.hostname.length === 0
-  ) {
-    throw new ConfigError(`${envName} must use http or https`);
-  }
-  if (strictEndpoint) {
-    if (parsed.username !== "" || parsed.password !== "") {
-      throw new ConfigError(`${envName} must not contain credentials`);
-    }
-    if (parsed.search !== "" || parsed.hash !== "") {
-      throw new ConfigError(`${envName} must not contain query parameters or hash fragments`);
-    }
-  }
-  if (
-    runtimeEnvironment !== "local" &&
-    parsed.protocol !== "https:" &&
-    !isLoopbackBindHost(parsed.hostname.toLowerCase())
-  ) {
-    throw new ConfigError(
-      `${envName} must use https in ${runtimeEnvironment} (http is only allowed for loopback hosts)`,
-    );
-  }
-  return strictEndpoint ? raw.replace(/\/+$/u, "") : raw;
-}
-
-export function parsePositiveSafeInteger(raw: string | undefined, label: string): number {
-  const trimmed = raw?.trim();
-  if (!trimmed || !/^[1-9][0-9]*$/u.test(trimmed)) {
-    throw new ConfigError(`${label} must be a positive safe integer`);
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new ConfigError(`${label} must be a positive safe integer`);
-  }
-  return parsed;
-}
-
-export function parseOptionalPositiveInteger(env: ServiceEnv, name: string): number | undefined {
-  const raw = optionalEnv(env, name);
-  return raw === undefined ? undefined : parsePositiveSafeInteger(raw, name);
-}
-
-function parsePort(env: ServiceEnv, name: string, fallback: number): number {
-  const raw = optionalEnv(env, name);
-  if (!raw) {
-    return fallback;
-  }
-  if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) {
-    throw new ConfigError(`${name} must be an integer between 0 and 65535`);
-  }
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
-    throw new ConfigError(`${name} must be an integer between 0 and 65535`);
-  }
-  return parsed;
-}
-
-function parseBoolean(env: ServiceEnv, name: string, fallback: boolean): boolean {
-  const raw = optionalEnv(env, name);
-  if (!raw) {
-    return fallback;
-  }
-  switch (raw.toLowerCase()) {
-    case "1":
-    case "true":
-    case "yes":
-      return true;
-    case "0":
-    case "false":
-    case "no":
-      return false;
-    default:
-      throw new ConfigError(`${name} must be true or false`);
-  }
-}
-
-function parseAdminTokenHashes(env: ServiceEnv, name: string): readonly string[] {
-  const raw = optionalEnv(env, name);
-  if (!raw) {
-    return [];
-  }
-  const parts = raw.split(",").map((entry) => entry.trim());
-  const hashes = new Set<string>();
-  for (const part of parts) {
-    if (!isSha256HexDigest(part)) {
-      throw new ConfigError(
-        `${name} must contain comma-separated 64-character hex SHA-256 hashes`,
-      );
-    }
-    hashes.add(part.toLowerCase());
-  }
-  return [...hashes];
 }

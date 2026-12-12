@@ -620,6 +620,9 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       async listPlans() {
         return [onChainPlan];
       },
+      async listPlansPage() {
+        return { plans: [onChainPlan] };
+      },
       async getPlan(requestedPlanId: string) {
         return requestedPlanId.toLowerCase() === planId.toLowerCase() ? onChainPlan : undefined;
       },
@@ -803,6 +806,14 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
             makeOnChainPlan(planAttestedAfterT, planAttestedAfterTHash),
           ];
         },
+        async listPlansPage() {
+          return {
+            plans: [
+              makeOnChainPlan(planRevokedAfterT, planRevokedAfterTHash),
+              makeOnChainPlan(planAttestedAfterT, planAttestedAfterTHash),
+            ],
+          };
+        },
         async listComplianceRevocations() {
           return {
             revocations: [
@@ -868,6 +879,14 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
             await inFlightGate;
           }
           return [];
+        },
+        async listPlansPage() {
+          listPlansCalls += 1;
+          if (listPlansCalls === 1) {
+            signalInFlight();
+            await inFlightGate;
+          }
+          return { plans: [] };
         },
       } as unknown as ChainReadClient,
       publicReadRateLimiter: createSlidingWindowRateLimiter({ maxRequests: 2, windowMs: 60_000 }),

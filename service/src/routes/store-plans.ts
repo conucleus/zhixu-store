@@ -8,8 +8,19 @@
 // @uvp-eth/store-spec.
 
 import type { ChainOnChainPlan, ChainReadMeta } from "@uvp-eth/chain-read-contract";
-import type { Address, Hex } from "@uvp-eth/service-runtime";
-import type { ChainReadFreshnessOptions } from "@uvp-eth/uvp-client/chain-read";
+import {
+  decodePathParameter,
+  invalidQuery,
+  parseBytes32,
+  parseBytes32PathParam,
+  trimmedOptional,
+  type Address,
+  type Hex,
+} from "@uvp-eth/service-runtime";
+import {
+  ChainReadError,
+  type ChainReadFreshnessOptions,
+} from "@uvp-eth/uvp-client/chain-read";
 import {
   computeZhixuAttestationUid,
   parseIsoTimestamp,
@@ -39,16 +50,12 @@ import {
   buildPagedResponseHeaders,
   chunkArray,
   computeFilteredBatchSize,
-  decodePathParameter,
-  invalidQuery,
   lookupAttestationRevocations,
   mapRegistryWriteError,
   mapWithConcurrency,
   matchesCatalogTags,
   methodNotAllowedPost,
   normalizeOptionalNonZeroBytes32,
-  parseBytes32,
-  parseBytes32PathParam,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
@@ -56,7 +63,6 @@ import {
   queryBatchesWithBisect,
   readMetaHeaders,
   requireJsonObjectBody,
-  trimmedOptional,
   type AttestationRevocationLookupTarget,
   type StoreApiRequest,
   type StoreApiResponse,
@@ -70,6 +76,7 @@ const PLAN_PATH = /^\/store\/plans\/([^/]+)$/;
 const VISIBILITY_POLICIES_PATH = "/store/visibility-policies";
 
 const MAX_UNFILTERED_ATTESTATION_PLAN_BATCH = 100;
+const MAX_CHAIN_PLAN_PAGES = 100;
 
 interface ParsedPlanDetailQuery {
   readonly attesters?: readonly Address[];
@@ -145,11 +152,44 @@ async function listPlansRead(
   const query = parsed.query;
   const freshness = query.freshness;
 
-  const onChainPlans = await context.chainReadClient.listPlans({
-    ...(query.planIds !== undefined ? { planIds: [...query.planIds] } : {}),
-    ...(query.publishers !== undefined ? { publishers: [...query.publishers] } : {}),
-    ...(freshness ?? {}),
-  });
+  const onChainPlans: ChainOnChainPlan[] = [];
+  let meta: ChainReadMeta | undefined;
+  let chainCursor: string | undefined;
+  let chainPages = 0;
+  const seenCursors = new Set<string>();
+
+  for (;;) {
+    chainPages += 1;
+    if (chainPages > MAX_CHAIN_PLAN_PAGES) {
+      throw new ChainReadError(
+        "invalid_response",
+        `chain plans pagination exceeded ${MAX_CHAIN_PLAN_PAGES} pages`,
+        { retryable: false },
+      );
+    }
+    const page = await context.chainReadClient.listPlansPage({
+      ...(query.planIds !== undefined ? { planIds: [...query.planIds] } : {}),
+      ...(query.publishers !== undefined ? { publishers: [...query.publishers] } : {}),
+      ...(chainCursor !== undefined ? { cursor: chainCursor } : {}),
+      limit: REGISTRY_MAX_QUERY_LIMIT,
+      ...(freshness ?? {}),
+    });
+    meta = meta ?? page.meta;
+    onChainPlans.push(...page.plans);
+    const nextCursor = page.nextCursor;
+    if (nextCursor === undefined) {
+      break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      throw new ChainReadError(
+        "invalid_response",
+        "chain plans pagination returned a repeated nextCursor",
+        { retryable: false },
+      );
+    }
+    seenCursors.add(nextCursor);
+    chainCursor = nextCursor;
+  }
 
   const limit = query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT;
   const candidates = onChainPlans
@@ -172,10 +212,11 @@ async function listPlansRead(
 
   if (candidates.length === 0) {
     const pagination = { hasMore: false };
-    const headers = buildPagedResponseHeaders(undefined, pagination);
+    const headers = buildPagedResponseHeaders(meta, pagination);
     const response: StorePlansResponse = {
       plans: [],
       hasMore: false,
+      ...(meta ? { meta } : {}),
     };
     return { status: 200, ...(headers ? { headers } : {}), body: response };
   }
@@ -187,7 +228,6 @@ async function listPlansRead(
     ? Math.min(Math.max(limit + 1, MAX_QUERY_LIST_ITEMS), REGISTRY_MAX_QUERY_LIMIT)
     : limit + 1;
   const matchedPlans: StorePlanCatalogEntry[] = [];
-  let meta: ChainReadMeta | undefined;
 
   for (let offset = 0; offset < candidates.length && matchedPlans.length <= limit; offset += windowSize) {
     const batchCandidates = candidates.slice(offset, offset + windowSize);

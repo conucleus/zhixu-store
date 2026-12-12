@@ -3,7 +3,12 @@
 // authenticated /admin/store/* write routes, propagating ChainReadError and
 // registry storage/validation failures explicitly.
 
-import { redactEndpointErrorMessage, type Address } from "@uvp-eth/service-runtime";
+import {
+  InvalidPathParameterError,
+  invalidPathParameterResponse,
+  redactEndpointErrorMessage,
+  type Address,
+} from "@uvp-eth/service-runtime";
 import {
   STORE_DISCOVERY_PATH,
   type StoreDiscoveryDocument,
@@ -18,10 +23,8 @@ import {
 } from "@zhixu-store/registry";
 import type { AdminAuthPolicy } from "./admin-auth.js";
 import {
-  InvalidPathParameterError,
   RegistryAttestationLimitExceededError,
   StageViewDelegateRpcError,
-  invalidPathParameterResponse,
   resolveRouteChainId,
   type StageViewDelegateChecker,
   type StoreApiRequest,

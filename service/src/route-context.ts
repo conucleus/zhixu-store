@@ -8,10 +8,16 @@ import type {
 } from "@uvp-eth/chain-read-contract";
 import {
   ConfigError,
-  normalizeAddress,
-  normalizeBytes32,
+  parseBytes32,
+  parseOptionalAddressListQuery as parseRuntimeOptionalAddressListQuery,
+  parseOptionalBytes32ListQuery as parseRuntimeOptionalBytes32ListQuery,
+  parseOptionalNonNegativeBigIntQuery,
+  parseOptionalQueryLimit as parseRuntimeOptionalQueryLimit,
+  trimmedOptional,
   type Address,
   type Hex,
+  type HttpJsonResponse,
+  type QueryParseResult,
 } from "@uvp-eth/service-runtime";
 import {
   ChainReadError,
@@ -43,11 +49,7 @@ export interface StoreApiRequest {
   readonly body?: unknown;
 }
 
-export interface StoreApiResponse {
-  readonly status: number;
-  readonly body: unknown;
-  readonly headers?: Readonly<Record<string, string>>;
-}
+export type StoreApiResponse = HttpJsonResponse;
 
 export interface StoreApiRouter {
   handle(request: StoreApiRequest): Promise<StoreApiResponse>;
@@ -86,15 +88,6 @@ export interface StoreRouteModule {
   ): Promise<StoreApiResponse | undefined>;
 }
 
-export class InvalidPathParameterError extends Error {
-  override readonly name = "InvalidPathParameterError";
-  readonly status = 400;
-
-  constructor(readonly rawValue: string) {
-    super("path parameter is not a valid percent-encoded value");
-  }
-}
-
 export class RegistryAttestationLimitExceededError extends Error {
   override readonly name = "RegistryAttestationLimitExceededError";
   readonly code = "registry_attestation_limit_exceeded" as const;
@@ -117,65 +110,6 @@ export class StageViewDelegateRpcError extends Error {
 
   constructor(message: string, options?: { readonly cause?: unknown }) {
     super(message, options);
-  }
-}
-
-export function decodePathParameter(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch (error) {
-    if (error instanceof URIError) {
-      throw new InvalidPathParameterError(value);
-    }
-    throw error;
-  }
-}
-
-export function invalidPathParameterResponse(): StoreApiResponse {
-  return {
-    status: 400,
-    body: {
-      error: "invalid_path_parameter",
-      message: "path parameter is not a valid percent-encoded value",
-    },
-  };
-}
-
-export function invalidQuery(message: string): {
-  readonly ok: false;
-  readonly response: StoreApiResponse;
-} {
-  return {
-    ok: false,
-    response: {
-      status: 400,
-      body: {
-        error: "invalid_query",
-        message,
-      },
-    },
-  };
-}
-
-export function parseBytes32(value: string, field: string): Hex | undefined {
-  try {
-    return normalizeBytes32(value, field);
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-export function parseAddress(value: string, field: string): Address | undefined {
-  try {
-    return normalizeAddress(value, field);
-  } catch (error) {
-    if (error instanceof ConfigError) {
-      return undefined;
-    }
-    throw error;
   }
 }
 
@@ -208,27 +142,6 @@ export function requireJsonObjectBody(
     };
   }
   return { ok: true, body: body as Record<string, unknown> };
-}
-
-export function parseBytes32PathParam(
-  rawValue: string,
-  field: string,
-  errorCode: string,
-): { readonly ok: true; readonly value: Hex } | { readonly ok: false; readonly response: StoreApiResponse } {
-  const value = parseBytes32(rawValue, field);
-  if (!value) {
-    return {
-      ok: false,
-      response: {
-        status: 400,
-        body: {
-          error: errorCode,
-          message: `${field} must be a 32-byte hex value`,
-        },
-      },
-    };
-  }
-  return { ok: true, value };
 }
 
 export function matchesCatalogTags(
@@ -267,54 +180,18 @@ export function computeFilteredBatchSize(filterBatchLength: number): number {
   );
 }
 
-function parseOptionalCsvListQuery<T extends string>(
-  raw: string | undefined,
-  field: string,
-  parseItem: (value: string, field: string) => T | undefined,
-  itemLabel: string,
-):
-  | { readonly ok: true; readonly value?: readonly T[] }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  if (raw === undefined) {
-    return { ok: true };
-  }
-  const parts = raw.split(",").map((part) => part.trim());
-  if (
-    parts.length === 0 ||
-    parts.length > MAX_QUERY_LIST_ITEMS ||
-    parts.some((part) => part.length === 0)
-  ) {
-    return invalidQuery(
-      `${field} must contain 1 to ${MAX_QUERY_LIST_ITEMS} comma-separated ${itemLabel}`,
-    );
-  }
-  const unique = new Set<T>();
-  for (const part of parts) {
-    const normalized = parseItem(part, field);
-    if (!normalized) {
-      return invalidQuery(`${field} must contain valid ${itemLabel}`);
-    }
-    unique.add(normalized);
-  }
-  return { ok: true, value: [...unique] };
-}
-
 export function parseOptionalBytes32ListQuery(
   raw: string | undefined,
   field: string,
-):
-  | { readonly ok: true; readonly value?: readonly Hex[] }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  return parseOptionalCsvListQuery(raw, field, parseBytes32, "32-byte hex values");
+): QueryParseResult<readonly Hex[]> {
+  return parseRuntimeOptionalBytes32ListQuery(raw, field, MAX_QUERY_LIST_ITEMS);
 }
 
 export function parseOptionalAddressListQuery(
   raw: string | undefined,
   field: string,
-):
-  | { readonly ok: true; readonly value?: readonly Address[] }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  return parseOptionalCsvListQuery(raw, field, parseAddress, "EVM addresses");
+): QueryParseResult<readonly Address[]> {
+  return parseRuntimeOptionalAddressListQuery(raw, field, MAX_QUERY_LIST_ITEMS);
 }
 
 export function normalizeOptionalNonZeroBytes32(value: string | undefined): Hex | undefined {
@@ -326,11 +203,6 @@ export function normalizeOptionalNonZeroBytes32(value: string | undefined): Hex 
     return undefined;
   }
   return normalized;
-}
-
-export function trimmedOptional(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function chunkArray<T>(items: readonly T[], size: number): readonly (readonly T[])[] {
@@ -425,20 +297,6 @@ export async function queryBatchesWithBisect<TId extends Hex, TRow>(params: {
   return batchResults.flat();
 }
 
-export function readApiHeader(
-  headers: StoreApiRequest["headers"],
-  name: string,
-): string | undefined {
-  if (!headers) {
-    return undefined;
-  }
-  return (
-    headers[name] ??
-    headers[name.toLowerCase()] ??
-    Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
-  );
-}
-
 export type MinBlockQueryResult =
   | { readonly ok: true; readonly freshness?: ChainReadFreshnessOptions }
   | { readonly ok: false; readonly response: StoreApiResponse };
@@ -446,34 +304,20 @@ export type MinBlockQueryResult =
 export function parseMinBlockQuery(
   query?: Readonly<Record<string, string>>,
 ): MinBlockQueryResult {
-  const raw = query?.minBlock;
-  if (raw === undefined) {
-    return { ok: true };
+  const parsed = parseOptionalNonNegativeBigIntQuery(query?.minBlock, "minBlock");
+  if (!parsed.ok) {
+    return parsed;
   }
-  if (!/^(?:0|[1-9][0-9]*)$/u.test(raw)) {
-    return invalidQuery("minBlock must be a non-negative integer");
-  }
-  return { ok: true, freshness: { minBlock: BigInt(raw) } };
+  return parsed.value !== undefined
+    ? { ok: true, freshness: { minBlock: parsed.value } }
+    : { ok: true };
 }
 
 export function parseOptionalQueryLimit(
   raw: string | undefined,
   maxLimit = REGISTRY_MAX_QUERY_LIMIT,
-):
-  | { readonly ok: true; readonly value?: number }
-  | { readonly ok: false; readonly response: StoreApiResponse } {
-  const trimmed = trimmedOptional(raw);
-  if (trimmed === undefined) {
-    return { ok: true };
-  }
-  if (!/^[1-9]\d*$/u.test(trimmed)) {
-    return invalidQuery(`limit must be an integer between 1 and ${maxLimit}`);
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxLimit) {
-    return invalidQuery(`limit must be an integer between 1 and ${maxLimit}`);
-  }
-  return { ok: true, value: parsed };
+): QueryParseResult<number> {
+  return parseRuntimeOptionalQueryLimit(trimmedOptional(raw), maxLimit);
 }
 
 export function buildPagedResponseHeaders(
@@ -719,14 +563,4 @@ export async function resolveRouteChainId(
   }
   const syncState = await context.chainReadClient.getSyncState();
   return syncState.chainId;
-}
-
-const CORRELATION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
-
-export function normalizeCorrelationId(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed || !CORRELATION_ID_PATTERN.test(trimmed)) {
-    return undefined;
-  }
-  return trimmed;
 }

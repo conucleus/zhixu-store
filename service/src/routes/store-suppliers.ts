@@ -11,7 +11,16 @@ import type {
   ChainOnChainSupplier,
   ChainReadMeta,
 } from "@uvp-eth/chain-read-contract";
-import type { Address, Hex } from "@uvp-eth/service-runtime";
+import {
+  decodePathParameter,
+  invalidQuery,
+  parseBytes32,
+  parseBytes32PathParam,
+  readCaseInsensitiveHeader,
+  trimmedOptional,
+  type Address,
+  type Hex,
+} from "@uvp-eth/service-runtime";
 import type {
   ChainReadClient,
   ChainReadFreshnessOptions,
@@ -46,25 +55,19 @@ import {
   buildPagedResponseHeaders,
   chunkArray,
   computeFilteredBatchSize,
-  decodePathParameter,
-  invalidQuery,
   lookupAttestationRevocations,
   lookupOptionalOrderResponse,
   lookupSuppliersBySids,
   mapWithConcurrency,
   matchesCatalogTags,
   normalizeOptionalNonZeroBytes32,
-  parseBytes32,
-  parseBytes32PathParam,
   parseMinBlockQuery,
   parseOptionalAddressListQuery,
   parseOptionalBytes32ListQuery,
   parseOptionalQueryLimit,
   queryBatchesWithBisect,
-  readApiHeader,
   readMetaHeaders,
   resolveRouteChainId,
-  trimmedOptional,
   type AttestationRevocationLookupTarget,
   type StoreApiRequest,
   type StoreApiResponse,
@@ -160,7 +163,7 @@ async function listSuppliersRead(
   let contextOrderResp: Awaited<typeof orderRespPromise>;
   let pagination: { readonly hasMore: boolean; readonly nextCursor?: Hex } | undefined;
   const hasDisclosureHeader =
-    readApiHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
+    readCaseInsensitiveHeader(request.headers, UVP_DISCLOSURE_REQUEST_HEADER) !== undefined;
   const hasProfileFilter = Boolean(
     parsed.query.region || parsed.query.category || parsed.query.capability,
   );
