@@ -37,6 +37,7 @@ export interface AnchoredRootOnChainInfo {
 
 export interface StuckPendingTransactionInfo {
   readonly nonce: number;
+  readonly gas?: bigint;
   readonly maxFeePerGas?: bigint;
   readonly maxPriorityFeePerGas?: bigint;
   readonly gasPrice?: bigint;

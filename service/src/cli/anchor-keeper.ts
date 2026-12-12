@@ -361,6 +361,7 @@ export async function createViemDisclosureAnchorClient(params: {
         return {
           status: "stuck",
           nonce: pendingTx.nonce,
+          ...(pendingTx.gas > 0n ? { gas: pendingTx.gas } : {}),
           ...(pendingTx.maxFeePerGas !== undefined
             ? { maxFeePerGas: pendingTx.maxFeePerGas }
             : {}),
@@ -380,13 +381,16 @@ export async function createViemDisclosureAnchorClient(params: {
       let writeOverrides:
         | {
             readonly nonce: number;
+            readonly gas?: bigint;
             readonly maxFeePerGas: bigint;
             readonly maxPriorityFeePerGas: bigint;
           }
-        | { readonly nonce: number; readonly gasPrice: bigint }
-        | { readonly nonce: number };
+        | { readonly nonce: number; readonly gas?: bigint; readonly gasPrice: bigint }
+        | { readonly nonce: number; readonly gas?: bigint };
       const replacePendingTx = options?.replacePendingTx;
       if (replacePendingTx !== undefined) {
+        const gasOverride =
+          replacePendingTx.gas !== undefined ? { gas: replacePendingTx.gas } : {};
         if (
           replacePendingTx.maxFeePerGas !== undefined ||
           replacePendingTx.maxPriorityFeePerGas !== undefined
@@ -411,6 +415,7 @@ export async function createViemDisclosureAnchorClient(params: {
           );
           writeOverrides = {
             nonce: replacePendingTx.nonce,
+            ...gasOverride,
             maxFeePerGas,
             maxPriorityFeePerGas,
           };
@@ -427,11 +432,13 @@ export async function createViemDisclosureAnchorClient(params: {
           );
           writeOverrides = {
             nonce: replacePendingTx.nonce,
+            ...gasOverride,
             gasPrice,
           };
         } else {
           writeOverrides = {
             nonce: replacePendingTx.nonce,
+            ...gasOverride,
           };
         }
       } else {
