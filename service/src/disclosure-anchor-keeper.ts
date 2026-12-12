@@ -35,9 +35,23 @@ export interface AnchoredRootOnChainInfo {
   readonly transactionHash?: Hex;
 }
 
+export interface StuckPendingTransactionInfo {
+  readonly nonce: number;
+  readonly maxFeePerGas?: bigint;
+  readonly maxPriorityFeePerGas?: bigint;
+  readonly gasPrice?: bigint;
+}
+
+export type PendingTransactionWaitResult =
+  | "confirmed"
+  | "reverted"
+  | "not_found"
+  | ({ readonly status: "stuck" } & StuckPendingTransactionInfo);
+
 export interface AnchorRootOnChainOptions {
   readonly signal?: AbortSignal;
   readonly onTransactionSubmitted?: (txHash: Hex) => Promise<void> | void;
+  readonly replacePendingTx?: StuckPendingTransactionInfo;
 }
 
 export interface RunDisclosureAnchorBatchParams {
@@ -55,7 +69,7 @@ export interface RunDisclosureAnchorBatchParams {
   readonly waitForPendingTransaction?: (
     txHash: Hex,
     options?: { readonly signal?: AbortSignal },
-  ) => Promise<"confirmed" | "reverted" | "not_found">;
+  ) => Promise<PendingTransactionWaitResult>;
   readonly batchSize?: number;
   readonly signal?: AbortSignal;
 }
@@ -75,7 +89,7 @@ export async function runDisclosureAnchorBatch(
   if (anchorer === ZERO_ADDRESS) {
     throw new ConfigError("anchorer must not be the zero address");
   }
-  throwIfAborted(params.signal);
+  params.signal?.throwIfAborted();
 
   let unanchored: readonly DisclosureReceiptRecord[];
   let pendingTxHash: Hex | undefined;
@@ -115,7 +129,7 @@ export async function runDisclosureAnchorBatch(
     lastReceiptId: leaves[leaves.length - 1],
   });
 
-  throwIfAborted(params.signal);
+  params.signal?.throwIfAborted();
   if (!recoveredPending && params.store.markReceiptsPendingAnchor) {
     const marked = await params.store.markReceiptsPendingAnchor({
       chainId: params.chainId,
@@ -129,7 +143,7 @@ export async function runDisclosureAnchorBatch(
     }
   }
 
-  throwIfAborted(params.signal);
+  params.signal?.throwIfAborted();
   let anchored = false;
   let anchorTxHash: Hex | undefined;
   if (params.findAnchoredRootOnChain) {
@@ -139,7 +153,7 @@ export async function runDisclosureAnchorBatch(
       if (existing.transactionHash !== undefined) {
         anchorTxHash = existing.transactionHash;
       } else if (pendingTxHash !== undefined && params.waitForPendingTransaction) {
-        throwIfAborted(params.signal);
+        params.signal?.throwIfAborted();
         const pendingStatus = await params.waitForPendingTransaction(
           pendingTxHash,
           params.signal !== undefined ? { signal: params.signal } : undefined,
@@ -150,8 +164,9 @@ export async function runDisclosureAnchorBatch(
       }
     }
   }
+  let replacePendingTx: StuckPendingTransactionInfo | undefined;
   if (!anchored && pendingTxHash !== undefined && params.waitForPendingTransaction) {
-    throwIfAborted(params.signal);
+    params.signal?.throwIfAborted();
     const pendingStatus = await params.waitForPendingTransaction(
       pendingTxHash,
       params.signal !== undefined ? { signal: params.signal } : undefined,
@@ -160,6 +175,18 @@ export async function runDisclosureAnchorBatch(
       anchored = true;
       anchorTxHash = pendingTxHash;
     } else {
+      if (typeof pendingStatus === "object" && pendingStatus.status === "stuck") {
+        replacePendingTx = {
+          nonce: pendingStatus.nonce,
+          ...(pendingStatus.maxFeePerGas !== undefined
+            ? { maxFeePerGas: pendingStatus.maxFeePerGas }
+            : {}),
+          ...(pendingStatus.maxPriorityFeePerGas !== undefined
+            ? { maxPriorityFeePerGas: pendingStatus.maxPriorityFeePerGas }
+            : {}),
+          ...(pendingStatus.gasPrice !== undefined ? { gasPrice: pendingStatus.gasPrice } : {}),
+        };
+      }
       pendingTxHash = undefined;
       if (params.findAnchoredRootOnChain) {
         const existing = await params.findAnchoredRootOnChain(tree.root);
@@ -171,10 +198,11 @@ export async function runDisclosureAnchorBatch(
     }
   }
   if (!anchored) {
-    throwIfAborted(params.signal);
+    params.signal?.throwIfAborted();
     try {
       anchorTxHash = await params.anchorRootOnChain(tree.root, batchMetaHash, {
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        ...(replacePendingTx !== undefined ? { replacePendingTx } : {}),
         onTransactionSubmitted: async (txHash) => {
           pendingTxHash = txHash;
           if (params.store.recordPendingAnchorTxHash) {
@@ -191,7 +219,10 @@ export async function runDisclosureAnchorBatch(
       if (params.signal?.aborted) {
         throw error;
       }
-      if (!isRootAlreadyAnchoredError(error) || !params.findAnchoredRootOnChain) {
+      if (
+        (!isRootAlreadyAnchoredError(error) && replacePendingTx === undefined) ||
+        !params.findAnchoredRootOnChain
+      ) {
         throw error;
       }
       const existing = await params.findAnchoredRootOnChain(tree.root);
@@ -199,12 +230,11 @@ export async function runDisclosureAnchorBatch(
         throw error;
       }
       anchored = true;
-      // Never persist an unverified or failed/reverted transaction hash.
       anchorTxHash = existing.transactionHash;
     }
   }
 
-  throwIfAborted(params.signal);
+  params.signal?.throwIfAborted();
   const entries = unanchored.map((receipt, index) => ({
     receiptId: receipt.receiptId,
     merkleProof: tree.proofs[index]!,
@@ -224,14 +254,6 @@ export async function runDisclosureAnchorBatch(
     ...(anchorTxHash !== undefined ? { anchorTxHash } : {}),
     batchMetaHash,
   };
-}
-
-function throwIfAborted(signal: AbortSignal | undefined): void {
-  if (!signal?.aborted) {
-    return;
-  }
-  const reason: unknown = signal.reason;
-  throw reason instanceof Error ? reason : new Error("disclosure anchor batch aborted");
 }
 
 function isRootAlreadyAnchoredError(error: unknown): boolean {

@@ -28,11 +28,12 @@ import {
   computeZhixuAttestationUid,
   type StorePlansResponse,
 } from "@uvp-eth/store-spec";
-import type {
-  PostgresZhixuRegistryStore,
-  SupplierProfileRecord,
-  VisibilityPolicyRecord,
-  ZhixuAttestationRecord,
+import {
+  RegistrySignatureError,
+  type PostgresZhixuRegistryStore,
+  type SupplierProfileRecord,
+  type VisibilityPolicyRecord,
+  type ZhixuAttestationRecord,
 } from "@zhixu-store/registry";
 import {
   DEFAULT_STORE_SERVICE_PORT,
@@ -552,6 +553,7 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       hookCount: "1",
       publisher: publisher.address.toLowerCase() as Address,
       finalized: true,
+      finalizedAt: planProvenance,
       selectorBindings: [],
       signalCapabilities: [],
       supplierBindings: [],
@@ -613,6 +615,9 @@ describe("store service config, auth, and narrow chain lookup helpers", () => {
       },
       async getLatestVisibilityPolicy() {
         return visibilityPolicy;
+      },
+      async registerVisibilityPolicy() {
+        throw new RegistrySignatureError("invalid visibility policy signature");
       },
     } as unknown as PostgresZhixuRegistryStore;
 

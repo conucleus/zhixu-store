@@ -77,6 +77,9 @@ const VISIBILITY_POLICIES_PATH = "/store/visibility-policies";
 
 const MAX_UNFILTERED_ATTESTATION_PLAN_BATCH = 100;
 const MAX_CHAIN_PLAN_PAGES = 100;
+const MAX_ADDRESS = "0xffffffffffffffffffffffffffffffffffffffff" as Address;
+const MAX_BYTES32 =
+  "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" as Hex;
 
 interface ParsedPlanDetailQuery {
   readonly attesters?: readonly Address[];
@@ -152,11 +155,21 @@ async function listPlansRead(
   const query = parsed.query;
   const freshness = query.freshness;
 
-  const onChainPlans: ChainOnChainPlan[] = [];
+  const limit = query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT;
+  const hasDescriptorFilter = Boolean(query.region || query.category || query.capability);
+  const hasPostFilter = hasDescriptorFilter || query.attestedOnly === true;
+  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
+  const windowSize = hasPostFilter
+    ? Math.min(Math.max(limit + 1, MAX_QUERY_LIST_ITEMS), REGISTRY_MAX_QUERY_LIMIT)
+    : limit + 1;
+
   let meta: ChainReadMeta | undefined;
-  let chainCursor: string | undefined;
+  let chainCursor: string | undefined =
+    query.cursor !== undefined ? encodeChainPlansCursorAfterPlanId(query.cursor) : undefined;
   let chainPages = 0;
-  const seenCursors = new Set<string>();
+  const seenCursors = new Set<string>(chainCursor !== undefined ? [chainCursor] : []);
+  const seenPlanKeys = new Set<string>();
+  const matchedPlans: StorePlanCatalogEntry[] = [];
 
   for (;;) {
     chainPages += 1;
@@ -175,7 +188,117 @@ async function listPlansRead(
       ...(freshness ?? {}),
     });
     meta = meta ?? page.meta;
-    onChainPlans.push(...page.plans);
+
+    const pageCandidates: ChainOnChainPlan[] = [];
+    for (const plan of page.plans) {
+      const normalizedPlanId = plan.planId.toLowerCase();
+      const dedupeKey = `${plan.chainId}:${normalizedPlanId}:${plan.planHash.toLowerCase()}`;
+      if (seenPlanKeys.has(dedupeKey)) {
+        continue;
+      }
+      seenPlanKeys.add(dedupeKey);
+      if (query.cursor !== undefined && normalizedPlanId <= query.cursor) {
+        continue;
+      }
+      if (query.planIds !== undefined && !query.planIds.has(normalizedPlanId)) {
+        continue;
+      }
+      if (query.publishers !== undefined) {
+        if (!plan.publisher || !query.publishers.has(plan.publisher.toLowerCase())) {
+          continue;
+        }
+      }
+      pageCandidates.push(plan);
+    }
+    pageCandidates.sort(comparePlans);
+
+    for (
+      let offset = 0;
+      offset < pageCandidates.length && matchedPlans.length <= limit;
+      offset += windowSize
+    ) {
+      const batchCandidates = pageCandidates.slice(offset, offset + windowSize);
+      const [descriptorsByKey, attestationsByKey] = await loadPlanRegistryEnrichment(
+        context,
+        batchCandidates,
+        query.attesters,
+        query,
+      );
+
+      const selectedEntries: Array<{
+        readonly plan: ChainOnChainPlan;
+        readonly verifiedDescriptor: StoreZhixuDescriptor | undefined;
+        readonly preparedAttestations: readonly PreparedZhixuAttestation[];
+      }> = [];
+      const revocationTargets: AttestationRevocationLookupTarget[] = [];
+
+      for (const plan of batchCandidates) {
+        const rawDescriptor = plan.publisher
+          ? descriptorsByKey.get(
+              descriptorLookupKey(plan.chainId, plan.planId, plan.planHash, plan.publisher),
+            )
+          : undefined;
+        const verifiedDescriptor = verifyDescriptorAgainstPublisher(rawDescriptor, plan);
+        if (hasDescriptorFilter && !matchesCatalogTags(verifiedDescriptor, query)) {
+          continue;
+        }
+
+        const rawAttestations =
+          attestationsByKey.get(planAttestationKey(plan.chainId, plan.planId, plan.planHash)) ?? [];
+        const preparedAttestations = prepareZhixuAttestations(rawAttestations);
+        for (const item of preparedAttestations) {
+          revocationTargets.push({
+            revoker: item.record.attesterAccount.toLowerCase() as Address,
+            uid: item.attestationUid,
+          });
+        }
+        selectedEntries.push({
+          plan,
+          verifiedDescriptor,
+          preparedAttestations,
+        });
+      }
+
+      const revocationsResult = await lookupAttestationRevocations(
+        context.chainReadClient,
+        revocationTargets,
+        freshness,
+      );
+      if (revocationsResult.meta && !meta) {
+        meta = revocationsResult.meta;
+      }
+
+      for (const entry of selectedEntries) {
+        const attestations = mapZhixuAttestations(
+          entry.preparedAttestations,
+          revocationsResult.revokedAtByKey,
+          entry.verifiedDescriptor,
+          query.asOf,
+        );
+        if (
+          query.attestedOnly === true &&
+          !attestations.some((attestation) => isAttestationActive(attestation, effectiveNowMs))
+        ) {
+          continue;
+        }
+
+        matchedPlans.push({
+          ...entry.plan,
+          ...(entry.verifiedDescriptor !== undefined
+            ? { descriptor: entry.verifiedDescriptor }
+            : {}),
+          attestations,
+        });
+        if (matchedPlans.length > limit) {
+          break;
+        }
+      }
+    }
+
+    if (matchedPlans.length > limit) {
+      break;
+    }
+
     const nextCursor = page.nextCursor;
     if (nextCursor === undefined) {
       break;
@@ -189,121 +312,6 @@ async function listPlansRead(
     }
     seenCursors.add(nextCursor);
     chainCursor = nextCursor;
-  }
-
-  const limit = query.limit ?? REGISTRY_DEFAULT_QUERY_LIMIT;
-  const candidates = onChainPlans
-    .filter((plan) => {
-      const normalizedPlanId = plan.planId.toLowerCase();
-      if (query.cursor !== undefined && normalizedPlanId <= query.cursor) {
-        return false;
-      }
-      if (query.planIds !== undefined && !query.planIds.has(normalizedPlanId)) {
-        return false;
-      }
-      if (query.publishers !== undefined) {
-        if (!plan.publisher || !query.publishers.has(plan.publisher.toLowerCase())) {
-          return false;
-        }
-      }
-      return true;
-    })
-    .sort(comparePlans);
-
-  if (candidates.length === 0) {
-    const pagination = { hasMore: false };
-    const headers = buildPagedResponseHeaders(meta, pagination);
-    const response: StorePlansResponse = {
-      plans: [],
-      hasMore: false,
-      ...(meta ? { meta } : {}),
-    };
-    return { status: 200, ...(headers ? { headers } : {}), body: response };
-  }
-
-  const hasDescriptorFilter = Boolean(query.region || query.category || query.capability);
-  const hasPostFilter = hasDescriptorFilter || query.attestedOnly === true;
-  const effectiveNowMs = query.asOf ? query.asOf.epochMs : context.now().getTime();
-  const windowSize = hasPostFilter
-    ? Math.min(Math.max(limit + 1, MAX_QUERY_LIST_ITEMS), REGISTRY_MAX_QUERY_LIMIT)
-    : limit + 1;
-  const matchedPlans: StorePlanCatalogEntry[] = [];
-
-  for (let offset = 0; offset < candidates.length && matchedPlans.length <= limit; offset += windowSize) {
-    const batchCandidates = candidates.slice(offset, offset + windowSize);
-    const [descriptorsByKey, attestationsByKey] = await loadPlanRegistryEnrichment(
-      context,
-      batchCandidates,
-      query.attesters,
-      query,
-    );
-
-    const selectedEntries: Array<{
-      readonly plan: ChainOnChainPlan;
-      readonly verifiedDescriptor: StoreZhixuDescriptor | undefined;
-      readonly preparedAttestations: readonly PreparedZhixuAttestation[];
-    }> = [];
-    const revocationTargets: AttestationRevocationLookupTarget[] = [];
-
-    for (const plan of batchCandidates) {
-      const rawDescriptor = plan.publisher
-        ? descriptorsByKey.get(
-            descriptorLookupKey(plan.chainId, plan.planId, plan.planHash, plan.publisher),
-          )
-        : undefined;
-      const verifiedDescriptor = verifyDescriptorAgainstPublisher(rawDescriptor, plan);
-      if (hasDescriptorFilter && !matchesCatalogTags(verifiedDescriptor, query)) {
-        continue;
-      }
-
-      const rawAttestations =
-        attestationsByKey.get(planAttestationKey(plan.chainId, plan.planId, plan.planHash)) ?? [];
-      const preparedAttestations = prepareZhixuAttestations(rawAttestations);
-      for (const item of preparedAttestations) {
-        revocationTargets.push({
-          revoker: item.record.attesterAccount.toLowerCase() as Address,
-          uid: item.attestationUid,
-        });
-      }
-      selectedEntries.push({
-        plan,
-        verifiedDescriptor,
-        preparedAttestations,
-      });
-    }
-
-    const revocationsResult = await lookupAttestationRevocations(
-      context.chainReadClient,
-      revocationTargets,
-      freshness,
-    );
-    if (revocationsResult.meta && !meta) {
-      meta = revocationsResult.meta;
-    }
-
-    for (const entry of selectedEntries) {
-      const attestations = mapZhixuAttestations(
-        entry.preparedAttestations,
-        revocationsResult.revokedAtByKey,
-        entry.verifiedDescriptor,
-        query.asOf,
-      );
-      if (
-        query.attestedOnly === true &&
-        !attestations.some((attestation) => isAttestationActive(attestation, effectiveNowMs))
-      ) {
-        continue;
-      }
-
-      matchedPlans.push({
-        ...entry.plan,
-        ...(entry.verifiedDescriptor !== undefined ? { descriptor: entry.verifiedDescriptor } : {}),
-        attestations,
-      });
-      if (matchedPlans.length > limit) {
-        break;
-      }
-    }
   }
 
   const hasMore = matchedPlans.length > limit;
@@ -938,6 +946,17 @@ function parseOptionalIsoTimestampQuery(
     return invalidQuery(`${field} must be a valid ISO-8601 timestamp`);
   }
   return { ok: true, value: parsed };
+}
+
+function encodeChainPlansCursorAfterPlanId(planId: Hex): string {
+  return Buffer.from(
+    JSON.stringify({
+      planId,
+      stateMachineAddress: MAX_ADDRESS,
+      planHash: MAX_BYTES32,
+    }),
+    "utf8",
+  ).toString("base64url");
 }
 
 function descriptorLookupKey(

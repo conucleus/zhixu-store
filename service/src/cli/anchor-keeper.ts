@@ -7,6 +7,7 @@ import { Pool } from "pg";
 import {
   TransactionNotFoundError,
   TransactionReceiptNotFoundError,
+  WaitForTransactionReceiptTimeoutError,
   createPublicClient,
   createWalletClient,
   defineChain,
@@ -51,6 +52,7 @@ import {
   type AnchorRootOnChainOptions,
   type AnchoredRootOnChainInfo,
   type DisclosureAnchorStore,
+  type PendingTransactionWaitResult,
   type RunDisclosureAnchorBatchResult,
 } from "../disclosure-anchor-keeper.js";
 
@@ -173,7 +175,7 @@ export interface ViemDisclosureAnchorClient {
   readonly waitForPendingTransaction?: (
     txHash: Hex,
     options?: { readonly signal?: AbortSignal },
-  ) => Promise<"confirmed" | "reverted" | "not_found">;
+  ) => Promise<PendingTransactionWaitResult>;
   readonly anchorRootOnChain: (
     merkleRoot: Hex,
     batchMetaHash: Hex,
@@ -293,47 +295,81 @@ export async function createViemDisclosureAnchorClient(params: {
     async waitForPendingTransaction(
       txHash: Hex,
       options?: { readonly signal?: AbortSignal },
-    ): Promise<"confirmed" | "reverted" | "not_found"> {
-      options?.signal?.throwIfAborted();
-      try {
-        const receipt = await publicClient.getTransactionReceipt({ hash: txHash });
+    ): Promise<PendingTransactionWaitResult> {
+      const matchesAnchorerTarget = (from: string, to: string | null | undefined): boolean =>
+        from.toLowerCase() === anchorerAddress.toLowerCase() &&
+        to?.toLowerCase() === params.complianceAnchorAddress.toLowerCase();
+      const classifyReceipt = (receipt: {
+        readonly status: string;
+        readonly from: string;
+        readonly to: string | null;
+      }): PendingTransactionWaitResult => {
         if (receipt.status !== "success") {
           return "reverted";
         }
-        return receipt.from.toLowerCase() === anchorerAddress.toLowerCase() &&
-          receipt.to?.toLowerCase() === params.complianceAnchorAddress.toLowerCase()
-          ? "confirmed"
-          : "not_found";
-      } catch {
-        // Receipt not yet available; check whether the transaction is still in mempool.
-      }
+        return matchesAnchorerTarget(receipt.from, receipt.to) ? "confirmed" : "not_found";
+      };
+      const fetchMatchingPendingTx = async () => {
+        try {
+          const tx = await publicClient.getTransaction({ hash: txHash });
+          return matchesAnchorerTarget(tx.from, tx.to) ? tx : undefined;
+        } catch (error) {
+          if (
+            error instanceof TransactionNotFoundError ||
+            error instanceof TransactionReceiptNotFoundError
+          ) {
+            return undefined;
+          }
+          throw error;
+        }
+      };
+
       options?.signal?.throwIfAborted();
       try {
-        await publicClient.getTransaction({ hash: txHash });
+        return classifyReceipt(await publicClient.getTransactionReceipt({ hash: txHash }));
+      } catch {
+        // receipt not yet available
+      }
+      options?.signal?.throwIfAborted();
+      if ((await fetchMatchingPendingTx()) === undefined) {
+        return "not_found";
+      }
+      try {
+        const receipt = await raceWithAbort(
+          publicClient.waitForTransactionReceipt({
+            hash: txHash,
+            timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
+          }),
+          options?.signal,
+        );
+        options?.signal?.throwIfAborted();
+        return classifyReceipt(receipt);
       } catch (error) {
-        if (
-          error instanceof TransactionNotFoundError ||
-          error instanceof TransactionReceiptNotFoundError
-        ) {
+        options?.signal?.throwIfAborted();
+        if (!(error instanceof WaitForTransactionReceiptTimeoutError)) {
+          throw error;
+        }
+        try {
+          return classifyReceipt(await publicClient.getTransactionReceipt({ hash: txHash }));
+        } catch {
+          // receipt still absent after timeout
+        }
+        const pendingTx = await fetchMatchingPendingTx();
+        if (pendingTx === undefined) {
           return "not_found";
         }
-        throw error;
+        return {
+          status: "stuck",
+          nonce: pendingTx.nonce,
+          ...(pendingTx.maxFeePerGas !== undefined
+            ? { maxFeePerGas: pendingTx.maxFeePerGas }
+            : {}),
+          ...(pendingTx.maxPriorityFeePerGas !== undefined
+            ? { maxPriorityFeePerGas: pendingTx.maxPriorityFeePerGas }
+            : {}),
+          ...(pendingTx.gasPrice !== undefined ? { gasPrice: pendingTx.gasPrice } : {}),
+        };
       }
-      const receipt = await raceWithAbort(
-        publicClient.waitForTransactionReceipt({
-          hash: txHash,
-          timeout: DEFAULT_RECEIPT_TIMEOUT_MS,
-        }),
-        options?.signal,
-      );
-      options?.signal?.throwIfAborted();
-      if (receipt.status !== "success") {
-        return "reverted";
-      }
-      return receipt.from.toLowerCase() === anchorerAddress.toLowerCase() &&
-        receipt.to?.toLowerCase() === params.complianceAnchorAddress.toLowerCase()
-        ? "confirmed"
-        : "not_found";
     },
     async anchorRootOnChain(
       merkleRoot: Hex,
@@ -341,13 +377,86 @@ export async function createViemDisclosureAnchorClient(params: {
       options?: AnchorRootOnChainOptions,
     ): Promise<Hex> {
       options?.signal?.throwIfAborted();
+      let writeOverrides:
+        | {
+            readonly nonce: number;
+            readonly maxFeePerGas: bigint;
+            readonly maxPriorityFeePerGas: bigint;
+          }
+        | { readonly nonce: number; readonly gasPrice: bigint }
+        | { readonly nonce: number };
+      const replacePendingTx = options?.replacePendingTx;
+      if (replacePendingTx !== undefined) {
+        if (
+          replacePendingTx.maxFeePerGas !== undefined ||
+          replacePendingTx.maxPriorityFeePerGas !== undefined
+        ) {
+          let estimatedMaxFee: bigint | undefined;
+          let estimatedMaxPriorityFee: bigint | undefined;
+          try {
+            const fees = await publicClient.estimateFeesPerGas();
+            estimatedMaxFee = fees.maxFeePerGas;
+            estimatedMaxPriorityFee = fees.maxPriorityFeePerGas;
+          } catch {
+            // fall back to bumping the stuck transaction's fee parameters directly
+          }
+          const maxPriorityFeePerGas = maxBigInt(
+            bumpFee25Percent(replacePendingTx.maxPriorityFeePerGas ?? 0n),
+            estimatedMaxPriorityFee ?? 0n,
+          );
+          const maxFeePerGas = maxBigInt(
+            bumpFee25Percent(replacePendingTx.maxFeePerGas ?? 0n),
+            estimatedMaxFee ?? 0n,
+            maxPriorityFeePerGas,
+          );
+          writeOverrides = {
+            nonce: replacePendingTx.nonce,
+            maxFeePerGas,
+            maxPriorityFeePerGas,
+          };
+        } else if (replacePendingTx.gasPrice !== undefined) {
+          let currentGasPrice: bigint | undefined;
+          try {
+            currentGasPrice = await publicClient.getGasPrice();
+          } catch {
+            // fall back to bumping the stuck transaction's gasPrice directly
+          }
+          const gasPrice = maxBigInt(
+            bumpFee25Percent(replacePendingTx.gasPrice),
+            currentGasPrice ?? 0n,
+          );
+          writeOverrides = {
+            nonce: replacePendingTx.nonce,
+            gasPrice,
+          };
+        } else {
+          writeOverrides = {
+            nonce: replacePendingTx.nonce,
+          };
+        }
+      } else {
+        const [latestNonce, pendingNonce] = await Promise.all([
+          publicClient.getTransactionCount({ address: account.address, blockTag: "latest" }),
+          publicClient.getTransactionCount({ address: account.address, blockTag: "pending" }),
+        ]);
+        if (pendingNonce > latestNonce) {
+          throw new Error(
+            `PendingMempoolNonceBlocked: anchorer ${account.address} has untracked pending tx at nonce ${latestNonce} (pending=${pendingNonce}); refusing to broadcast a new nonce`,
+          );
+        }
+        writeOverrides = {
+          nonce: latestNonce,
+        };
+      }
       const txHash = await walletClient.writeContract({
         address: params.complianceAnchorAddress,
         abi: COMPLIANCE_ANCHOR_ABI,
         functionName: "anchorDisclosureRoot",
         args: [merkleRoot, batchMetaHash],
+        ...writeOverrides,
       });
       await options?.onTransactionSubmitted?.(txHash);
+      options?.signal?.throwIfAborted();
       const receipt = await raceWithAbort(
         publicClient.waitForTransactionReceipt({
           hash: txHash,
@@ -606,11 +715,27 @@ export async function runAnchorKeeperCli(
   }
 }
 
+function bumpFee25Percent(value: bigint): bigint {
+  const bumped = (value * 125n + 99n) / 100n;
+  return bumped > value ? bumped : value + 1n;
+}
+
+function maxBigInt(...values: readonly bigint[]): bigint {
+  let current = values[0] ?? 0n;
+  for (let i = 1; i < values.length; i += 1) {
+    if (values[i]! > current) {
+      current = values[i]!;
+    }
+  }
+  return current;
+}
+
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) {
     return promise;
   }
   if (signal.aborted) {
+    promise.catch(() => {});
     const reason: unknown = signal.reason;
     return Promise.reject(reason instanceof Error ? reason : new Error("operation aborted"));
   }
